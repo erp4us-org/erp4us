@@ -5,7 +5,11 @@ use super::{
     directory::{self, Filter, Order, Sku, Sort},
     http, journal, store, usage,
 };
-use crate::{query::Inventory, shipment::instances, values::count_unit};
+use crate::{
+    query::Inventory,
+    shipment::{components, instances},
+    values::count_unit,
+};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -138,8 +142,14 @@ fn bin_spec() -> Spec {
     }
 }
 
-fn specs() -> [Spec; 4] {
-    [stock_spec(), age_spec(), bin_spec(), instances::spec()]
+fn specs() -> [Spec; 5] {
+    [
+        stock_spec(),
+        age_spec(),
+        bin_spec(),
+        instances::spec(),
+        components::spec(),
+    ]
 }
 
 /// The tools the caller may run in the requested scope.
@@ -179,6 +189,11 @@ async fn run(
         .ok()
         .and_then(|arguments| spec.arguments(&arguments).ok())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if spec.name == components::TOOL {
+        return http::bounded(components::read(&state.db, scope, &spec, arguments))
+            .await
+            .map(Json);
+    }
     if spec.name == instances::TOOL {
         return http::bounded(instances::search(&state.db, scope, &spec, arguments))
             .await

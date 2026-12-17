@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.15.0
+  version: 1.16.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1407,6 +1407,10 @@ paths:
         delivery record in the shipment transaction. When different versions ship on one line,
         supply serials instead of serial_numbers, pairing each number with its actual version.
         Counts must match the oldest-first picks from reserved_versions or the whole shipment fails.
+        For known installations only, provide components on the corresponding serial. This also
+        requires inventory.instance.read. Up to 50 components per shipment. An instance reference
+        must identify a unit of that article and version in this company; otherwise the version
+        is checked with Master Data. No parts are inferred from plans or other shipped lines.
       requestBody:
         required: true
         content:
@@ -1962,7 +1966,7 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (article_stock, stock_age, bin_usage, delivered_instances). An authenticated caller without any of their permissions gets an empty list.
+        scope (article_stock, stock_age, bin_usage, delivered_instances, instance_components). An authenticated caller without any of their permissions gets an empty list.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -1988,6 +1992,9 @@ paths:
         customer_id or shipped version_id. Returns up to 50 units (default 25), newest first,
         with instance_id, serial_number, sku, article_id, version_id, version, shipment_id,
         customer_id and shipped_at. Missing legacy evidence is omitted.
+        contains_article_id and contains_version_id filter by the same installed part at delivery.
+        instance_components requires inventory.instance.read and instance_id; it returns recorded
+        parts at delivery. An empty list means no recorded components, not proof of absence.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -2546,6 +2553,19 @@ components:
                   properties:
                     serial_number: { $ref: '#/components/schemas/SerialNumber' }
                     version_id: { $ref: '#/components/schemas/CanonicalId' }
+                    components:
+                      type: array
+                      maxItems: 50
+                      items: { $ref: '#/components/schemas/InstalledComponent' }
+    InstalledComponent:
+      type: object
+      additionalProperties: false
+      required: [article_id, version_id, quantity]
+      properties:
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        version_id: { $ref: '#/components/schemas/CanonicalId' }
+        quantity: { $ref: '../schemas/business-values-v1.json#/$defs/Quantity', description: Positive quantity; one piece if instance_id is set. }
+        instance_id: { $ref: '#/components/schemas/CanonicalId' }
     SerialNumber: { type: string, minLength: 1, maxLength: 64 }
     ShippedSerial:
       type: object

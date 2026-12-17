@@ -1,5 +1,6 @@
 //! The serial claim is also the immutable delivery record. Its existing key
 //! still prevents shipping a number again, including numbers claimed before versioning.
+use super::components::Component;
 use super::{ArticleVersion, Command, Pick, Rejected, SERIAL_NUMBERS, ShippedQuantity, reject};
 use erp4us_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table};
 use erp4us_identity::Scope;
@@ -26,6 +27,8 @@ pub(super) async fn indexes(db: &Database) -> Result<()> {
             by("_id.serialNumber"),
             by("customerId"),
             by("articleVersion.versionId"),
+            by("components.article_id"),
+            by("components.version_id"),
             IndexModel::builder()
                 .keys(doc! {"instanceId": 1})
                 .options(IndexOptions::builder().unique(true).sparse(true).build())
@@ -46,7 +49,7 @@ struct Key {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Instance {
+pub(super) struct Instance {
     #[serde(rename = "_id")]
     key: Key,
     instance_id: String,
@@ -58,9 +61,11 @@ struct Instance {
     // Old orders and unversioned stock may lack evidence. Never substitute
     // today's catalogue version or a guessed customer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    customer_id: Option<String>,
+    pub(super) customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    article_version: Option<ArticleVersion>,
+    pub(super) article_version: Option<ArticleVersion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) components: Vec<Component>,
 }
 
 pub(super) struct Delivery<'a> {
@@ -124,6 +129,7 @@ impl Delivery<'_> {
                 shipped_by: scope.actor.to_string(),
                 customer_id: self.customer.map(|id| id.to_string()),
                 article_version: version,
+                components: line.components.get(index).cloned().unwrap_or_default(),
             };
             rows.push((
                 serial.clone(),
@@ -149,6 +155,8 @@ pub(crate) fn spec() -> Spec {
             Param::new("serial_number", ParamType::Text, "Exact serial number").maximum(64),
             Param::new("customer_id", ParamType::Id, "Customer"),
             Param::new("version_id", ParamType::Id, "Shipped version"),
+            Param::new("contains_article_id", ParamType::Id, "Installed article at delivery"),
+            Param::new("contains_version_id", ParamType::Id, "Installed version at delivery"),
             Param::new("limit", ParamType::Integer, "Newest deliveries first").maximum(50),
         ],
         columns: [
@@ -178,6 +186,18 @@ pub(crate) async fn search(
         if let Some(value) = args.get(param).and_then(Value::as_str) {
             filter.insert(field, value);
         }
+    }
+    let mut installed = Document::new();
+    for (param, field) in [
+        ("contains_article_id", "article_id"),
+        ("contains_version_id", "version_id"),
+    ] {
+        if let Some(value) = args.get(param).and_then(Value::as_str) {
+            installed.insert(field, value);
+        }
+    }
+    if !installed.is_empty() {
+        filter.insert("components", doc! {"$elemMatch": installed});
     }
     let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(25);
     let collection = db.collection::<Instance>(SERIAL_NUMBERS);

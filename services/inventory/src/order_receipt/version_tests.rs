@@ -108,6 +108,7 @@ async fn ship_the_received_release_against_an_older_offer() {
             quantity: 1,
             serial_numbers: vec!["SN-1".into()],
             version_ids: vec![],
+            components: vec![],
         }],
     };
     let (view, created) = shipment::ship(&db, &ship).await.unwrap();

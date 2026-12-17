@@ -16,6 +16,7 @@
 //! stays equal to it; the line ordered `requested + shipped`. A line held by other warehouse
 //! work (admission, material plan, fulfillment) does not ship here.
 mod articles;
+pub(crate) mod components;
 pub(crate) mod events;
 pub(crate) mod http;
 pub(crate) mod instances;
@@ -92,6 +93,8 @@ pub(crate) struct ShippedQuantity {
     /// Parallel to serial_numbers only when the shipper supplied the pairing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub version_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<Vec<components::Component>>,
 }
 
 /// One shipped unit by its serial number; an object so later facts about the unit can join it.
@@ -721,6 +724,7 @@ mod tests {
                 quantity: 2,
                 serial_numbers: vec!["SN-1".into(), "SN-2".into()],
                 version_ids: vec![],
+                components: vec![],
             }],
             lines: vec![ShipmentLine {
                 versions: vec![],
