@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.11.0
+  version: 1.12.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -2260,6 +2260,7 @@ components:
               sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
               product_revision: { oneOf: [{ type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }, { type: 'null' }] }
               needed: { $ref: '#/components/schemas/CoverageQuantity' }
+              offered_version: { $ref: '#/components/schemas/OrderedArticleVersion', description: Minimum release agreed on this order line. }
               reserved: { $ref: '#/components/schemas/CoverageQuantity' }
               outstanding: { $ref: '#/components/schemas/CoverageQuantity' }
               in_stock:
@@ -2609,6 +2610,18 @@ components:
             required: [warehouse_id, in_stock, available, reserved, outstanding, on_order, orders, purchase_orders]
             properties:
               warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+              versions:
+                description: Exact releases in ascending major and minor order. Warehouse totals include all releases.
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [article_version, in_stock, available]
+                  properties:
+                    article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+                    in_stock: { oneOf: [{ $ref: '#/components/schemas/ReceiptQuantity' }, { type: 'null' }] }
+                    available: { $ref: '#/components/schemas/ReceiptQuantity' }
               in_stock:
                 description: Physical stock; null where the pool does not track it.
                 oneOf: [{ $ref: '#/components/schemas/ReceiptQuantity' }, { type: 'null' }]

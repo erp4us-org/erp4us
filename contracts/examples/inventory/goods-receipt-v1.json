@@ -140,6 +140,15 @@
     "warehouses": [
       {
         "warehouse_id": "49e7372b-0b8d-4363-b610-99ce38348825",
+        "versions": [{
+          "article_version": {
+            "article_id": "bc8d3c28-4953-410f-af87-d06e3cdab042",
+            "version_id": "da79df37-5119-4bf8-a911-bbb2626170e0",
+            "label": "v1.2"
+          },
+          "in_stock": null,
+          "available": {"value": "0", "unit": "EA"}
+        }],
         "in_stock": null,
         "available": {
           "value": "0",

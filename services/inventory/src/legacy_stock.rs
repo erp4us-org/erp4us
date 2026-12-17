@@ -11,6 +11,13 @@ pub(crate) enum BalanceError {
 }
 
 pub(crate) fn available(row: &Document) -> Result<i32, BalanceError> {
+    if row.contains_key("versionBalances") {
+        return Err(BalanceError::UnsupportedVersion);
+    }
+    aggregate(row)
+}
+
+pub(crate) fn aggregate(row: &Document) -> Result<i32, BalanceError> {
     if !matches!(row.get("schemaVersion"), None | Some(Bson::Int32(1))) {
         return Err(BalanceError::UnsupportedVersion);
     }

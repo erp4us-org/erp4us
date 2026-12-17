@@ -6,7 +6,7 @@ use super::{
     waiting_filter,
 };
 use crate::{
-    legacy_stock, preview,
+    preview,
     query::{Inventory, authorize, authorize_named},
     values::{count_unit, counted},
 };
@@ -379,8 +379,17 @@ struct ExpectedReceipt {
 }
 
 #[derive(Debug, PartialEq, Serialize)]
+struct VersionBalance {
+    article_version: VersionView,
+    in_stock: Option<Quantity>,
+    available: Quantity,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
 struct WarehouseStock {
     warehouse_id: Uuid,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<VersionBalance>,
     /// Physical stock; `null` where the pool does not track it.
     in_stock: Option<Quantity>,
     /// Stock nobody has reserved.
@@ -562,16 +571,8 @@ async fn warehouse_stock(
     else {
         return Ok(Err(BROKEN));
     };
-    let Ok(available) = legacy_stock::available(balance) else {
-        return Ok(Err(BROKEN));
-    };
-    let in_stock = match balance.get("onHand") {
-        None => None,
-        Some(value) => match value.as_i32().filter(|n| *n >= available) {
-            Some(n) => Some(n),
-            None => return Ok(Err(BROKEN)),
-        },
-    };
+    let pool = super::stock::Pool::read(balance)?;
+    let (in_stock, available) = pool.totals();
     let rows: Vec<Document> = preview::reservations(db)
         .find(waiting_filter(stock, false))
         .limit(500)
@@ -679,6 +680,19 @@ async fn warehouse_stock(
     let view = (|| {
         Ok(WarehouseStock {
             warehouse_id,
+            versions: pool
+                .layers()
+                .iter()
+                .filter_map(|layer| {
+                    layer.version.as_ref().map(|version| {
+                        Ok(VersionBalance {
+                            article_version: version.into(),
+                            in_stock: layer.on_hand.map(quantity).transpose()?,
+                            available: quantity(layer.available)?,
+                        })
+                    })
+                })
+                .collect::<Result<_, StatusCode>>()?,
             in_stock: in_stock.map(quantity).transpose()?,
             available: quantity(available)?,
             reserved: quantity(reserved)?,

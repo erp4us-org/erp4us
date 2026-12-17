@@ -133,6 +133,7 @@ impl Page {
             "_id.unit": count_unit(), "_id.catalogSku": {"$gt": self.after.as_deref().unwrap_or("")},
             "$or": [{"schemaVersion": 1}, {"schemaVersion": {"$exists": false}}],
             "articleVersion": {"$exists": false},
+            "versionBalances": {"$exists": false},
         }
     }
 

@@ -14,6 +14,7 @@
 //! books against the older plan-based purchase orders and can go with them (#663, #633).
 pub(crate) mod events;
 pub(crate) mod http;
+pub(crate) mod stock;
 
 use crate::{legacy_stock, preview, sales_order, stock_admission, values::count_unit};
 use erp4us_values::{Decimal, Quantity};
