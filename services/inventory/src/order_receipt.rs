@@ -105,7 +105,7 @@ pub(crate) struct ArticleVersion {
 }
 
 impl ArticleVersion {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         let Some((line, order)) = self.label.strip_prefix('v').and_then(|v| v.split_once('.'))
         else {
             return false;
@@ -118,6 +118,14 @@ impl ArticleVersion {
             && line > 0
             && self.label.len() <= 16
             && self.label == format!("v{line}.{order}")
+    }
+
+    pub(crate) fn document(&self) -> Document {
+        doc! {
+            "articleId": self.article_id.to_string(),
+            "versionId": self.version_id.to_string(),
+            "label": &self.label,
+        }
     }
 }
 
@@ -448,14 +456,7 @@ impl PurchaseFact {
                         "version": &line.product_revision, "pieces": line.ordered,
                     };
                     if let Some(version) = &line.article_version {
-                        row.insert(
-                            "articleVersion",
-                            doc! {
-                                "articleId": version.article_id.to_string(),
-                                "versionId": version.version_id.to_string(),
-                                "label": &version.label,
-                            },
-                        );
+                        row.insert("articleVersion", version.document());
                     }
                     row
                 })
