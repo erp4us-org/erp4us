@@ -168,6 +168,48 @@ mod optional_id {
 }
 
 impl ExpectedOrder {
+    fn amend(&mut self, fact: &PurchaseFact) -> Result<()> {
+        let PurchaseFact::Issued {
+            amended: true,
+            revision,
+            expected_date,
+            number,
+            sales_order_id,
+            lines,
+            ..
+        } = fact
+        else {
+            return Err(Error::custom(ConflictingMessage));
+        };
+        if !self.consistent()
+            || self.state == OrderState::Cancelled
+            || self.purchase_order_number.as_ref() != Some(number)
+            || self.sales_order_id != *sales_order_id
+            || self.lines.len() != lines.len()
+        {
+            return Err(Error::custom(ConflictingMessage));
+        }
+        for line in &mut self.lines {
+            let Some((_, _, _, ordered)) = lines.iter().find(|(id, sku, version, _)| {
+                *id == line.line_id && *sku == line.sku && *version == line.product_revision
+            }) else {
+                return Err(Error::custom(ConflictingMessage));
+            };
+            if *ordered < line.received || *ordered <= 0 {
+                return Err(Error::custom(ConflictingMessage));
+            }
+            line.ordered = *ordered;
+        }
+        self.state = if self.lines.iter().all(|l| l.received == l.ordered) {
+            OrderState::Received
+        } else {
+            OrderState::Open
+        };
+        self.revision = *revision;
+        self.expected_date = Some(expected_date.clone());
+        Ok(())
+    }
+
     fn consistent(&self) -> bool {
         self.schema_version == SCHEMA_VERSION
             && self
@@ -288,6 +330,7 @@ pub(crate) async fn indexes(db: &Database) -> Result<()> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PurchaseFact {
     Issued {
+        amended: bool,
         purchase_order_id: Uuid,
         number: String,
         revision: i64,
@@ -325,13 +368,32 @@ impl PurchaseFact {
 
     fn intent(&self) -> Document {
         let kind = match self {
+            Self::Issued { amended: true, .. } => "amended",
             Self::Issued { .. } => "issued",
             Self::Cancelled { .. } => "cancelled",
         };
-        doc! {
+        let mut intent = doc! {
             "kind": kind, "purchaseOrderId": self.purchase_order_id().to_string(),
             "revision": self.revision(),
+        };
+        // A redelivery of an amendment must describe exactly the same expected stock.
+        if let Self::Issued {
+            amended: true,
+            number,
+            sales_order_id,
+            expected_date,
+            lines,
+            ..
+        } = self
+        {
+            intent.insert("number", number);
+            intent.insert("salesOrderId", sales_order_id.map(|id| id.to_string()));
+            intent.insert("expectedDate", expected_date);
+            intent.insert("lines", lines.iter().map(|(id, sku, version, pieces)| {
+                doc! {"id": id.to_string(), "sku": sku, "version": version, "pieces": pieces}
+            }).collect::<Vec<_>>());
         }
+        intent
     }
 }
 
@@ -389,10 +451,26 @@ async fn apply_once(
         .await?;
     let outcome = match (fact, record) {
         (_, Some(record)) if record.revision >= fact.revision() => Applied::Ignored,
+        (PurchaseFact::Issued { amended: true, .. }, Some(mut record)) => {
+            record.amend(fact)?;
+            // Keep receipt outbox entries, including their publication metadata, untouched.
+            let set = doc! {
+                "revision": record.revision, "expectedDate": record.expected_date,
+                "lines": bson::to_bson(&record.lines).map_err(Error::custom)?,
+                "state": bson::to_bson(&record.state).map_err(Error::custom)?,
+                "updatedAt": DateTime::now(),
+            };
+            orders(db)
+                .update_one(doc! {"_id": &key}, doc! {"$set": set})
+                .session(&mut *session)
+                .await?;
+            Applied::Applied
+        }
         // An order is issued once; a later issue of the same order is not a new order.
         (PurchaseFact::Issued { .. }, Some(_)) => Applied::Ignored,
         (
             PurchaseFact::Issued {
+                amended: _,
                 purchase_order_id,
                 number,
                 revision,
@@ -1048,6 +1126,35 @@ mod tests {
             Ok(Uuid::from_u128(3).to_string().as_str())
         );
         assert_eq!(bson::from_document::<ExpectedOrder>(stored).unwrap(), order);
+        let amendment = |count| PurchaseFact::Issued {
+            amended: true,
+            purchase_order_id: Uuid::from_u128(3),
+            number: "PO-00000042".into(),
+            sales_order_id: Some(Uuid::from_u128(4)),
+            revision: 3,
+            expected_date: "2027-01-05".into(),
+            lines: vec![(
+                Uuid::from_u128(6),
+                "MB-GUIDE".into(),
+                Some("A".into()),
+                count,
+            )],
+        };
+        let mut changed = order.clone();
+        assert_ne!(amendment(2).intent(), amendment(3).intent());
+        changed.state = OrderState::Cancelled;
+        changed.cancellation = Some(Cancellation {
+            reason: "Cancelled".into(),
+            message_id: Uuid::from_u128(8),
+        });
+        assert!(changed.amend(&amendment(5)).is_err());
+        let mut changed = order.clone();
+        assert!(changed.amend(&amendment(1)).is_err());
+        changed.amend(&amendment(2)).unwrap();
+        assert_eq!(changed.state, OrderState::Received);
+        assert_eq!(changed.lines[0].received, 2);
+        assert_eq!(changed.revision, 3);
+        assert!(changed.consistent());
         order.state = OrderState::Received;
         assert!(!order.consistent());
         order.lines[0].received = 5;
