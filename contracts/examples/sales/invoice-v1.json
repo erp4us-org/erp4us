@@ -1,0 +1,49 @@
+{
+  "issue": {
+    "command_id": "00000000-0000-4000-8000-000000000101",
+    "expected_revision": 2,
+    "shipment_ids": ["00000000-0000-4000-8000-000000000201"],
+    "vat_rates": [{"line_id": "00000000-0000-4000-8000-000000000301", "percent": "19"}]
+  },
+  "invoice": {
+    "id": "00000000-0000-4000-8000-000000000101",
+    "invoice_number": "INV-00000001",
+    "order_id": "00000000-0000-4000-8000-000000000401",
+    "order_number": "SO-00000001",
+    "issued_by": "00000000-0000-4000-8000-000000000501",
+    "issued_at": "2026-12-17T09:00:00Z",
+    "letterhead_revision": 1,
+    "customer": {
+      "id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
+      "revision": 1, "code": "CUS-SYNTH", "name": "Synthetic Customer",
+      "profile": {
+        "contact": "Synthetic Buyer",
+        "address": {"street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE"},
+        "delivery_address": {"street": "Example 1", "postal_code": "10115", "city": "Berlin", "country": "DE"},
+        "payment_days": 30, "currency": "EUR", "language": "de"
+      }
+    },
+    "payment_days": 30,
+    "due_date": "2027-01-16",
+    "final_invoice": false,
+    "delivery_notes": [{
+      "shipment_id": "00000000-0000-4000-8000-000000000201",
+      "delivery_note_number": "DN-00000001",
+      "shipped_at": "2026-12-16T09:00:00Z"
+    }],
+    "lines": [{
+      "line_id": "00000000-0000-4000-8000-000000000301",
+      "sku": "NM-1000", "name": "Motor",
+      "quantity": {"value": "1", "unit": "EA"},
+      "unit_price": {"amount": "10.05", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+      "discount_percent": "10",
+      "order_discount": {"amount": "0.91", "currency": "EUR"},
+      "net": {"amount": "8.14", "currency": "EUR"},
+      "vat_percent": "19"
+    }],
+    "taxes": [{"percent": "19", "taxable": {"amount": "8.14", "currency": "EUR"}, "amount": {"amount": "1.55", "currency": "EUR"}}],
+    "net": {"amount": "8.14", "currency": "EUR"},
+    "vat": {"amount": "1.55", "currency": "EUR"},
+    "total": {"amount": "9.69", "currency": "EUR"}
+  }
+}

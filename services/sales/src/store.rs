@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub(crate) mod directory;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod dispatch;
+pub(crate) mod invoice;
 mod letterhead;
 pub(crate) mod partial;
 mod quotation;
@@ -62,6 +63,8 @@ pub(crate) struct SavedOrder {
     /// change any more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shipments: Vec<Shipment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    billed_shipments: Vec<String>,
     /// Service lines someone marked done, in the order it happened.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services_done: Vec<ServiceDone>,
@@ -268,6 +271,7 @@ impl SavedOrder {
             commands: Vec::new(),
             events: Vec::new(),
             shipments: Vec::new(),
+            billed_shipments: Vec::new(),
             services_done: Vec::new(),
         }
     }
@@ -606,6 +610,7 @@ impl Store {
             )
             .await?;
         directory::create_indexes(&orders).await?;
+        invoice::indexes(&db).await?;
         partial::index(&db).await?;
         let sequences = db.collection_with_options(
             "order_sequences",

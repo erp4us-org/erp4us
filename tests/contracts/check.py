@@ -839,6 +839,9 @@ def check_sales_values(sales):
     assert not order.is_valid({**example["order"], "total": "7471.50"})
     check_sales_order_changes(sales)
     check_sales_quotations(sales)
+    invoice = load(ROOT / "examples/sales/invoice-v1.json")
+    api_validator(sales, "IssueInvoice", path=path).validate(invoice["issue"])
+    api_validator(sales, "Invoice", path=path).validate(invoice["invoice"])
 
 
 def check_sales_order_changes(sales):

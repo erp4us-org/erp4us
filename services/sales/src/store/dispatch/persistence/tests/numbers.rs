@@ -49,6 +49,76 @@ async fn lookup(orders: &Store, scope: Scope, number: &str) -> Vec<Uuid> {
 
 #[tokio::test]
 #[ignore = "requires SALES_DISPATCH_TEST_MONGO_URI for a fresh database on a dedicated loopback replica set"]
+async fn concurrent_invoice_commands_bill_a_delivery_once() {
+    use crate::{
+        domain::{
+            invoice::{Issue, Rate},
+            shipment_fixture,
+        },
+        store::invoice::ResultOfIssue,
+    };
+    let uri = std::env::var("SALES_DISPATCH_TEST_MONGO_URI").unwrap();
+    let db = Client::with_options(fixture_options(&uri).await.unwrap())
+        .unwrap()
+        .default_database()
+        .unwrap();
+    assert!(db.list_collection_names().await.unwrap().is_empty());
+    let orders = Store::open(db.clone()).await.unwrap();
+    let caller = scope(fixture().1);
+    let id = draft(&orders, caller).await;
+    confirm(&orders, caller, id, Uuid::new_v4()).await;
+    let order = orders.get(caller, id).await.unwrap().unwrap().current();
+    let line_id = order.offer().lines()[0].id;
+    let note = shipment_fixture(100, "DN-00000001", &[(line_id, "10", "10")]);
+    orders.record_shipment(caller, id, &note).await.unwrap();
+    let first = Issue {
+        command_id: Uuid::new_v4(),
+        expected_revision: order.revision(),
+        shipment_ids: vec![note.shipment_id],
+        payment_days: None,
+        vat_rates: vec![Rate {
+            line_id,
+            percent: "19".parse().unwrap(),
+        }],
+    };
+    let other = Issue {
+        command_id: Uuid::new_v4(),
+        ..first.clone()
+    };
+    let (a, b) = tokio::join!(
+        orders.issue(caller, id, &first, None),
+        orders.issue(caller, id, &other, None)
+    );
+    let winner = match (a.unwrap(), b.unwrap()) {
+        (ResultOfIssue::Created(_), ResultOfIssue::Conflict) => first,
+        (ResultOfIssue::Conflict, ResultOfIssue::Created(_)) => other,
+        _ => panic!("expected exactly one invoice"),
+    };
+    let ResultOfIssue::Replay(saved) = orders.issue(caller, id, &winner, Some(3)).await.unwrap()
+    else {
+        panic!("same command must return its original snapshot");
+    };
+    assert_eq!(saved.invoice_number, "INV-00000001");
+    assert_eq!(saved.letterhead_revision, None);
+    assert!(saved.final_invoice);
+    assert!(
+        orders
+            .invoice(
+                Scope {
+                    organization: Uuid::new_v4(),
+                    ..caller
+                },
+                winner.command_id
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires SALES_DISPATCH_TEST_MONGO_URI for a fresh database on a dedicated loopback replica set"]
 async fn mongo_allocates_scoped_order_numbers_atomically() {
     let uri = std::env::var("SALES_DISPATCH_TEST_MONGO_URI").expect("dedicated test Mongo URI");
     let db = Client::with_options(
