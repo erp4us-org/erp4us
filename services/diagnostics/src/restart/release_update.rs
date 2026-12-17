@@ -156,7 +156,7 @@ impl Boundary {
         }
     }
 
-    fn check_deployment(&self, deployment: Uuid) -> Result<(), Reason> {
+    pub(super) fn check_deployment(&self, deployment: Uuid) -> Result<(), Reason> {
         match self.deployment {
             _ if deployment.is_nil() => Err(Reason::InvalidRequest),
             Some(id) if id == deployment => Ok(()),

@@ -1,6 +1,8 @@
 //! Diagnostics client for the authenticated socket of the installation's host agent.
 
-use super::{Host, Preview, Reason, ReleaseList, Snapshot, Target, release_update::Plan};
+use super::{
+    Host, Maintenance, Preview, Reason, ReleaseList, Snapshot, Target, release_update::Plan,
+};
 use futures_util::{FutureExt, future::BoxFuture};
 use uuid::Uuid;
 
@@ -34,6 +36,17 @@ impl LocalHost {
 }
 
 impl Host for LocalHost {
+    fn maintenance(&self, _actor: Uuid, _change: Maintenance) -> BoxFuture<'_, Result<(), Reason>> {
+        async move {
+            #[cfg(target_os = "linux")]
+            if let Some(socket) = &self.socket {
+                return socket.maintenance(_actor, _change).await;
+            }
+            Err(Reason::HostUnavailable)
+        }
+        .boxed()
+    }
+
     fn snapshot(&self, _target: Target) -> BoxFuture<'_, Result<Snapshot, Reason>> {
         async move {
             #[cfg(target_os = "linux")]
@@ -105,7 +118,7 @@ impl Host for LocalHost {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Plan, Preview, Reason, ReleaseList, Snapshot, Target};
+    use super::{Maintenance, Plan, Preview, Reason, ReleaseList, Snapshot, Target};
     use crate::restart::Progress;
     use serde::{Deserialize, Serialize};
     use std::{path::PathBuf, time::Duration};
@@ -137,6 +150,11 @@ mod linux {
     #[derive(Serialize)]
     #[serde(tag = "operation", rename_all = "snake_case")]
     enum Request {
+        Maintenance {
+            actor_id: Uuid,
+            change: Maintenance,
+            expires_at_unix_ms: u64,
+        },
         Snapshot {
             target: Target,
         },
@@ -167,6 +185,7 @@ mod linux {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Reply {
+        Maintenance { on: bool },
         Snapshot(Snapshot),
         Releases(ReleaseList),
         Progress(Progress),
@@ -193,6 +212,39 @@ mod linux {
             let path = path.filter(|path| path.is_absolute())?;
             let uid = uid?.parse().ok()?;
             Some(Self::new(path, uid, DEADLINE, UPDATE_DEADLINE))
+        }
+
+        pub(super) async fn maintenance(
+            &self,
+            actor_id: Uuid,
+            change: Maintenance,
+        ) -> Result<(), Reason> {
+            let wanted = change.on;
+            let expires_at_unix_ms = crate::unix_ms()
+                .and_then(|now| now.checked_add(15_000))
+                .ok_or(Reason::OwnerUnavailable)?;
+            match self
+                .exchange(Request::Maintenance {
+                    actor_id,
+                    change,
+                    expires_at_unix_ms,
+                })
+                .await?
+            {
+                Reply::Maintenance { on } if on == wanted => Ok(()),
+                Reply::Progress(progress)
+                    if matches!(
+                        progress.reason,
+                        Reason::TargetDenied
+                            | Reason::InvalidRequest
+                            | Reason::StateChanged
+                            | Reason::HostUnavailable
+                    ) =>
+                {
+                    Err(progress.reason)
+                }
+                _ => Err(Reason::RecoveryRequired),
+            }
         }
 
         pub(super) async fn snapshot(&self, target: Target) -> Result<Snapshot, Reason> {
@@ -314,7 +366,9 @@ mod linux {
                 Request::Snapshot { .. } | Request::Releases | Request::ReleasePlan { .. } => {
                     Reason::HostUnavailable
                 }
-                Request::Execute { .. } | Request::UpdateRelease { .. } => Reason::RecoveryRequired,
+                Request::Execute { .. }
+                | Request::UpdateRelease { .. }
+                | Request::Maintenance { .. } => Reason::RecoveryRequired,
             };
             let bytes = timeout_at(deadline, async {
                 stream.write_all(&bytes).await?;

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us service restart, update and rollback
-  version: 0.3.0
+  version: 0.4.0
   description: >
     Internal Diagnostics owner contract for restarting, updating and rolling back one
     service of the configured deployment through the installation's host agent
@@ -17,6 +17,48 @@ info:
 security:
   - AccessToken: []
 paths:
+  /v1/admin/maintenance:
+    post:
+      operationId: setMaintenance
+      description: >
+        Requires platform.service.update. Start a manual hold with a public reason,
+        or end the exact hold observed at /maintenance.json. The actor comes from
+        verified credentials. Never retry a change after an uncertain result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [deployment_id, 'on']
+              properties:
+                deployment_id: { type: string, format: uuid }
+                'on': { type: boolean }
+                reason: { type: string, minLength: 1, maxLength: 200, pattern: '\S' }
+                revision: { type: string, format: uuid }
+              oneOf:
+                - properties: { 'on': { const: true } }
+                  required: [reason]
+                  not: { required: [revision] }
+                - properties: { 'on': { const: false } }
+                  required: [revision]
+                  not: { required: [reason] }
+      responses:
+        '200':
+          description: The host confirmed the requested state.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: ['on']
+                properties: { 'on': { type: boolean } }
+        '400': { $ref: '#/components/responses/Invalid' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Progress' }
+        '503': { $ref: '#/components/responses/Progress' }
   /v1/admin/service-releases:
     get:
       operationId: listServiceReleases
