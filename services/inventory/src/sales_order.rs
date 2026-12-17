@@ -24,9 +24,10 @@ use uuid::Uuid;
 const ACTOR: &str = "inventory.sales-order";
 
 /// Reservation fields of a line no warehouse step has touched yet.
-const PLAIN_LINE: [&str; 11] = [
+const PLAIN_LINE: [&str; 12] = [
     "_id",
     "stock",
+    "articleVersion",
     "requested",
     "reserved",
     "outstanding",
