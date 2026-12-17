@@ -14,7 +14,9 @@ pub(crate) mod payment;
 mod shipment;
 
 pub(crate) use change::{Actor, CancelOrder, ChangeOrder, ReduceOrder, Rejected, price_new_lines};
-pub(crate) use document::{Heading, render as render_document, render_delivery_note};
+pub(crate) use document::{
+    Heading, render as render_document, render_delivery_note, render_invoice,
+};
 pub(crate) use letterhead::Letterhead;
 
 /// A synthetic letterhead with a logo, for store tests.
