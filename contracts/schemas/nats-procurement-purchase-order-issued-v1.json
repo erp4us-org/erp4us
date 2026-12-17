@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "A purchase order raised for a Sales order was issued: Inventory expects its lines. Deliveries are at least once; apply each purchase order once.",
   "$ref": "nats-envelope-v1.json",
+  "allOf": [{ "$ref": "#/$defs/versionedLines" }],
   "required": [
     "tenantId",
     "organizationId",
@@ -15,7 +16,7 @@
       "const": "1.0.0"
     },
     "schemaVersion": {
-      "const": "1.0.0"
+      "enum": ["1.0.0", "1.1.0"]
     },
     "sourceService": {
       "const": "erp4us.procurement"
@@ -84,6 +85,16 @@
               "productRevision": {
                 "$ref": "#/$defs/revision"
               },
+              "articleVersion": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["articleId", "versionId", "label"],
+                "properties": {
+                  "articleId": { "$ref": "nats-envelope-v1.json#/$defs/id" },
+                  "versionId": { "$ref": "nats-envelope-v1.json#/$defs/id" },
+                  "label": { "type": "string", "maxLength": 16, "pattern": "^v[1-9][0-9]*\\.(0|[1-9][0-9]*)$" }
+                }
+              },
               "quantity": {
                 "$ref": "#/$defs/pieces"
               }
@@ -94,6 +105,12 @@
     }
   },
   "$defs": {
+    "versionedLines": {
+      "if": { "properties": { "schemaVersion": { "const": "1.0.0" } } },
+      "then": { "properties": { "payload": { "properties": {
+        "lines": { "items": { "not": { "required": ["articleVersion"] } } }
+      } } } }
+    },
     "sku": {
       "type": "string",
       "minLength": 1,

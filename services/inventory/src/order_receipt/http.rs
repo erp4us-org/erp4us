@@ -81,10 +81,29 @@ async fn bounded<T>(
 }
 
 #[derive(Debug, PartialEq, Serialize)]
+struct VersionView {
+    article_id: Uuid,
+    version_id: Uuid,
+    label: String,
+}
+
+impl From<&super::ArticleVersion> for VersionView {
+    fn from(version: &super::ArticleVersion) -> Self {
+        Self {
+            article_id: version.article_id,
+            version_id: version.version_id,
+            label: version.label.clone(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct ReceiptLineView {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_version: Option<VersionView>,
     quantity: Quantity,
     received_total: Quantity,
     ordered: Quantity,
@@ -131,6 +150,7 @@ impl ReceiptView {
                 .iter()
                 .map(|line| {
                     Some(ReceiptLineView {
+                        article_version: line.article_version.as_ref().map(VersionView::from),
                         line_id: line.line_id,
                         sku: line.sku.clone(),
                         product_revision: line.product_revision.clone(),
@@ -227,6 +247,8 @@ struct ExpectedLineView {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_version: Option<VersionView>,
     ordered: Quantity,
     received: Quantity,
     open: Quantity,
@@ -255,6 +277,7 @@ fn expected_lines(order: &ExpectedOrder) -> Result<Vec<ExpectedLineView>, Status
                 line.ordered - line.received
             };
             Ok(ExpectedLineView {
+                article_version: line.article_version.as_ref().map(VersionView::from),
                 line_id: line.line_id,
                 sku: line.sku.clone(),
                 product_revision: line.product_revision.clone(),

@@ -1462,6 +1462,16 @@ def check_goods_receipt(inventory):
     amended = load(ROOT / "examples/nats/procurement-purchase-order-amended-v1.json")
     amended_wire = validator("nats-procurement-purchase-order-amended-v1.json")
     amended_wire.validate(amended)
+    versioned = load(ROOT / "examples/nats/procurement-purchase-order-issued-v1.1.json")
+    issued_wire.validate(versioned)
+    assert not issued_wire.is_valid({**versioned, "schemaVersion": "1.0.0"})
+    version = versioned["payload"]["lines"][0]["articleVersion"]
+    amended["payload"]["lines"][0]["articleVersion"] = version
+    assert not amended_wire.is_valid(amended)
+    amended_wire.validate({**amended, "schemaVersion": "1.1.0"})
+    expected = example["receipts"]["lines"][0]["article_version"]
+    assert expected == example["receipt"]["lines"][0]["article_version"]
+    assert expected == {"article_id": version["articleId"], "version_id": version["versionId"], "label": version["label"]}
     assert not amended_wire.is_valid({**amended, "payload": issued["payload"]})
     assert not amended_wire.is_valid(issued)
     cancelled_wire.validate(cancelled)
