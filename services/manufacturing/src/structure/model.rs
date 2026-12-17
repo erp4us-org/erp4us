@@ -36,6 +36,8 @@ pub(crate) enum Source {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Line {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requirement: Option<crate::bom::versions::Requirement>,
     pub(crate) position: u32,
     pub(crate) sku: String,
     pub(crate) name: String,
@@ -120,6 +122,7 @@ impl BomDoc {
             .iter()
             .enumerate()
             .map(|(index, component)| Line {
+                requirement: component.requirement,
                 position: u32::try_from(index + 1).unwrap_or(u32::MAX),
                 sku: component.sku.clone(),
                 name: component.name.clone(),
@@ -168,6 +171,7 @@ impl BomDoc {
                 .lines
                 .iter()
                 .map(|line| Component {
+                    requirement: line.requirement,
                     sku: line.sku.clone(),
                     name: line.name.clone(),
                     pieces: line.pieces,

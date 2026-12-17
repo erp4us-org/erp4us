@@ -1,4 +1,5 @@
 pub(crate) mod article;
+pub(crate) mod versions;
 
 use crate::{
     App, PLAN_READ, authorize,
@@ -40,6 +41,8 @@ struct Command {
 #[serde(deny_unknown_fields)]
 struct Pin {
     sku: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requirement: Option<versions::Requirement>,
     revision: Option<String>,
     pieces: u32,
 }
@@ -71,6 +74,7 @@ impl Revision {
                 Ok(RevisionComponent {
                     pin: Pin {
                         sku: component.sku.clone(),
+                        requirement: component.requirement,
                         revision: component.revision.clone(),
                         pieces: component.pieces,
                     },
@@ -128,7 +132,12 @@ impl Command {
         let mut components = Vec::with_capacity(self.components.len());
         for pin in self.components {
             let article = article::lookup(bearer, scope, &pin.sku).await?;
+            let versions = versions::read(bearer, scope, article.id).await?;
+            let requirement = versions
+                .select(pin.requirement)
+                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
             components.push(Component {
+                requirement: Some(requirement),
                 sku: pin.sku,
                 revision: pin.revision,
                 pieces: pin.pieces,
@@ -247,6 +256,7 @@ mod tests {
             sku: "KIT".into(),
             revision: "A".into(),
             components: vec![Component {
+                requirement: None,
                 sku: "CLIP".into(),
                 pieces: 4,
                 revision: None,
