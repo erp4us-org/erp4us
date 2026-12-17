@@ -1,7 +1,7 @@
 //! The assistant's typed read tool over orders: which customers ordered the most in a period.
 //! Registry discovers it at `GET /v1/assistant/tools`; it runs with the caller's own
 //! credentials and permission.
-use crate::{READ, Sales, domain::Draft};
+use crate::{READ, Sales, domain::Draft, invoice::VIEW};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -74,6 +74,69 @@ fn top_customers() -> Spec {
     }
 }
 
+fn invoice_tools() -> [Spec; 3] {
+    let balances = |name: &str, description: &str| Spec {
+        name: name.into(),
+        description: description.into(),
+        permission: VIEW.into(),
+        kind: "invoice".into(),
+        parameters: vec![],
+        columns: vec![
+            Column::new("invoice_number", "Invoice", ColumnType::Text),
+            Column::new("customer", "Customer", ColumnType::Text),
+            Column::new("total", "Invoice total", ColumnType::Money),
+            Column::new("remaining", "Balance", ColumnType::Money),
+            Column::new("due_date", "Due date", ColumnType::Date),
+            Column::new("status", "Status", ColumnType::Text),
+            Column::new("invoice_id", "Invoice ID", ColumnType::Id),
+        ],
+    };
+    [
+        balances("open_invoices","Unpaid invoices, including partly paid and overdue invoices. Earliest due first, up to 50."),
+        balances("overdue_invoices","Invoices with an outstanding balance after the due date. Earliest due first, up to 50."),
+        Spec {name:"monthly_revenue".into(),description:"Net revenue from invoices issued this calendar month to date in UTC, including unpaid invoices.".into(),
+            permission:VIEW.into(),kind:"revenue".into(),parameters:vec![],
+            columns:vec![Column::new("net","Net revenue",ColumnType::Money)]}
+    ]
+}
+
+async fn billing(
+    app: &Sales,
+    scope: erp4us_identity::Scope,
+    spec: &Spec,
+    today: Date,
+) -> Result<Table, StatusCode> {
+    let (rows, count) = if spec.name == "monthly_revenue" {
+        let sum = app
+            .orders
+            .monthly_revenue(scope, today)
+            .await
+            .map_err(crate::storage)?;
+        (
+            vec![Map::from_iter([(
+                "net".to_owned(),
+                money(&sum.amount(), &sum.currency().to_string()),
+            )])],
+            1,
+        )
+    } else {
+        let (items, count) = app
+            .orders
+            .outstanding(scope, today, spec.name == "overdue_invoices")
+            .await
+            .map_err(crate::storage)?;
+        let rows = items
+            .into_iter()
+            .map(|item| match serde_json::to_value(item) {
+                Ok(Value::Object(cells)) => Ok(cells),
+                _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+            })
+            .collect::<Result<Vec<_>, StatusCode>>()?;
+        (rows, count)
+    };
+    Ok(Table::new(spec, Map::new(), rows, count))
+}
+
 pub(crate) fn router() -> Router<Sales> {
     Router::new()
         .route(CATALOG_PATH, get(catalog))
@@ -85,11 +148,16 @@ async fn catalog(
     State(app): State<Sales>,
     headers: HeaderMap,
 ) -> Result<Json<Catalog>, StatusCode> {
-    let tools = match app.auth.authorize(&headers, READ) {
+    let mut tools = match app.auth.authorize(&headers, READ) {
         Ok(_) => vec![top_customers()],
         Err(Denial::Forbidden) => Vec::new(),
         Err(denial) => return Err(denial.scoped_http_status()),
     };
+    match app.auth.authorize(&headers, VIEW) {
+        Ok(_) => tools.extend(invoice_tools()),
+        Err(Denial::Forbidden) => {}
+        Err(denial) => return Err(denial.scoped_http_status()),
+    }
     Ok(Json(Catalog { tools }))
 }
 
@@ -99,15 +167,24 @@ async fn run(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Table>, StatusCode> {
-    let spec = top_customers();
-    if spec.name != name {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let scope = crate::scope(&app.auth, &headers, READ)?;
+    let spec = std::iter::once(top_customers())
+        .chain(invoice_tools())
+        .find(|spec| spec.name == name)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let scope = crate::scope(&app.auth, &headers, &spec.permission)?;
     let mut arguments = serde_json::from_slice::<Value>(&body)
         .ok()
         .and_then(|arguments| spec.arguments(&arguments).ok())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if spec.permission == VIEW {
+        return tokio::time::timeout(
+            Duration::from_secs(5),
+            billing(&app, scope, &spec, OffsetDateTime::now_utc().date()),
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map(Json);
+    }
     let (from, until) = period(&arguments, OffsetDateTime::now_utc().date())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     let orders = tokio::time::timeout(
@@ -234,6 +311,7 @@ mod tests {
     #[test]
     fn the_catalog_is_valid() {
         assert!(top_customers().valid());
+        assert!(invoice_tools().iter().all(Spec::valid));
     }
 
     #[test]

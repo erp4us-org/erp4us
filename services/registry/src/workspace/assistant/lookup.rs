@@ -28,6 +28,10 @@ pub(in crate::workspace) enum Question {
     /// Words or the SKU of an article on order.
     Arrival(String),
     TopCustomers,
+    Invoices {
+        overdue: bool,
+    },
+    MonthlyRevenue,
     Users,
     AiSpend,
 }
@@ -197,6 +201,66 @@ const ARRIVAL_SHAPES: &[(&str, &str, Language)] = &[
 
 /// Exact questions without an argument.
 const FIXED: &[(&str, Question, Language)] = &[
+    (
+        "offene rechnungen",
+        Question::Invoices { overdue: false },
+        Language::German,
+    ),
+    (
+        "welche rechnungen sind offen",
+        Question::Invoices { overdue: false },
+        Language::German,
+    ),
+    (
+        "open invoices",
+        Question::Invoices { overdue: false },
+        Language::English,
+    ),
+    (
+        "which invoices are open",
+        Question::Invoices { overdue: false },
+        Language::English,
+    ),
+    (
+        "überfällige rechnungen",
+        Question::Invoices { overdue: true },
+        Language::German,
+    ),
+    (
+        "welche rechnungen sind überfällig",
+        Question::Invoices { overdue: true },
+        Language::German,
+    ),
+    (
+        "overdue invoices",
+        Question::Invoices { overdue: true },
+        Language::English,
+    ),
+    (
+        "which invoices are overdue",
+        Question::Invoices { overdue: true },
+        Language::English,
+    ),
+    (
+        "umsatz diesen monat",
+        Question::MonthlyRevenue,
+        Language::German,
+    ),
+    (
+        "wie hoch ist der umsatz diesen monat",
+        Question::MonthlyRevenue,
+        Language::German,
+    ),
+    (
+        "revenue this month",
+        Question::MonthlyRevenue,
+        Language::English,
+    ),
+    (
+        "what is our revenue this month",
+        Question::MonthlyRevenue,
+        Language::English,
+    ),
     (
         "was steht heute an",
         Question::AttentionToday,
@@ -414,6 +478,15 @@ pub(in crate::workspace) fn examples(offered: &[Offered]) -> Vec<&'static str> {
     }
     if has("open_po_lines") {
         examples.extend(["Was kommt morgen?", "When do the motors arrive?"]);
+    }
+    if has("open_invoices") {
+        examples.extend(["Welche Rechnungen sind offen?", "Which invoices are open?"]);
+    }
+    if has("overdue_invoices") {
+        examples.extend(["Überfällige Rechnungen", "Overdue invoices"]);
+    }
+    if has("monthly_revenue") {
+        examples.extend(["Umsatz diesen Monat", "Revenue this month"]);
     }
     if has("top_customers") {
         examples.extend([
@@ -756,6 +829,62 @@ pub(in crate::workspace) async fn answer(
                 )
             };
             (text, table)
+        }
+        Question::Invoices { overdue } => {
+            let tool = if overdue {
+                "overdue_invoices"
+            } else {
+                "open_invoices"
+            };
+            let Some(table) = run.call(tool, json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let label = match (english, overdue) {
+                (true, true) => "Overdue invoices",
+                (true, false) => "Open invoices",
+                (false, true) => "Überfällige Rechnungen",
+                (false, false) => "Offene Rechnungen",
+            };
+            let mut text = format!("{label}: {}.", table.total);
+            for row in table.rows.iter().take(5) {
+                let hint = match (row.get("status").and_then(Value::as_str), english) {
+                    (Some("overdue"), true) => "overdue since",
+                    (Some("overdue"), false) => "überfällig, fällig am",
+                    (_, true) => "due",
+                    (_, false) => "fällig am",
+                };
+                let field = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("?");
+                text.push_str(&format!(
+                    " {} · {}: {}, {hint} {}.",
+                    field("invoice_number"),
+                    field("customer"),
+                    money(row.get("remaining").unwrap_or(&Value::Null)),
+                    field("due_date")
+                ));
+            }
+            if table.total > 5 {
+                text.push_str(&format!(" +{}", table.total - 5));
+            }
+            (text, table)
+        }
+        Question::MonthlyRevenue => {
+            let Some(table) = run.call("monthly_revenue", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let net = table
+                .rows
+                .first()
+                .and_then(|row| row.get("net"))
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let amount = money(net);
+            (
+                pick(
+                    english,
+                    format!("Net revenue invoiced this month: {amount}."),
+                    format!("Nettoumsatz aus Rechnungen dieses Monats: {amount}."),
+                ),
+                table,
+            )
         }
         Question::TopCustomers => {
             let Some(table) = run.call("top_customers", json!({})).await? else {
