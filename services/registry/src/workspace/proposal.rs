@@ -8,6 +8,7 @@
 //! confirmation returns the recorded answer, and when the outcome is unknown the same command
 //! ID is sent again, so the owner's idempotency decides. Proposals expire and can be cancelled.
 use super::{Workspace, assistant::Prepared};
+use crate::scope_header;
 use axum::{
     Json,
     extract::{Path, State},
@@ -152,17 +153,6 @@ fn not_found() -> Response {
 fn denied(denial: Denial) -> Response {
     let status = super::super::denial_status(denial);
     Problem::new(status).into_response()
-}
-
-fn scope_header(headers: &HeaderMap, name: &str) -> Option<Uuid> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
-    Uuid::try_parse(value)
-        .ok()
-        .filter(|id| !id.is_nil() && id.to_string() == value)
 }
 
 /// The verified person and the scope they act in. No permission is checked here: the owner
