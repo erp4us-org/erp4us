@@ -195,6 +195,7 @@ def initialize():
         "synthetic-mb-sales": {"actor_id": "2f8d5b01-6c3e-4a74-9b2f-8e0d1c4a6b32", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
                 *quote_permissions, "sales.order.read", "sales.order.draft.create", "sales.order.confirm",
+                "sales.invoice.issue", "sales.invoice.read", "sales.payment.record",
                 "sales.order.service-done", "master-data.partner.read", "master-data.article.read",
             ]},
         ]},

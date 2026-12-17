@@ -2,6 +2,7 @@ use super::{Sequence, Store, after_timestamp, duplicate_key, order_filter, scope
 use crate::domain::{
     Status,
     invoice::{Billing, Invoice, Issue},
+    payment::{Item, Payment, RecordPayment},
 };
 use erp4us_identity::Scope;
 use mongodb::{
@@ -11,7 +12,7 @@ use mongodb::{
     options::{CollectionOptions, IndexOptions, ReadConcern, ReturnDocument, WriteConcern},
 };
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
@@ -24,6 +25,22 @@ pub(crate) struct SavedInvoice {
     #[serde(with = "uuid::serde::hyphenated")]
     message_id: Uuid,
     pending: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payments: Vec<SavedPayment>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SavedPayment {
+    pub entry: Payment,
+    #[serde(with = "uuid::serde::hyphenated")]
+    message_id: Uuid,
+    pending: bool,
+}
+
+pub(crate) enum PaymentResult {
+    Saved(Payment),
+    Missing,
+    Conflict,
 }
 
 pub(crate) enum ResultOfIssue {
@@ -35,6 +52,21 @@ pub(crate) enum ResultOfIssue {
 }
 
 impl SavedInvoice {
+    pub fn item(&self, today: Date) -> Item {
+        let remaining = self
+            .payments
+            .last()
+            .map_or(self.invoice.total, |p| p.entry.remaining);
+        self.invoice.item(remaining, today)
+    }
+
+    fn replay_payment(self, scope: Scope, input: &RecordPayment) -> PaymentResult {
+        self.payments
+            .into_iter()
+            .find(|p| p.entry.recorded_by == scope.actor && p.entry.payment == *input)
+            .map_or(PaymentResult::Conflict, |p| PaymentResult::Saved(p.entry))
+    }
+
     pub fn replay(self, scope: Scope, order: Uuid, input: &Issue) -> ResultOfIssue {
         if self.invoice.issued_by == scope.actor
             && self.invoice.order_id == order
@@ -64,6 +96,23 @@ pub(super) async fn indexes(db: &Database) -> Result<(), Error> {
     db.collection::<SavedInvoice>("invoices")
         .create_indexes(indexes)
         .await?;
+    db.collection::<SavedInvoice>("invoices")
+        .create_index(
+            IndexModel::builder()
+                .keys(
+                    doc! {"tenant_id":1,"organization_id":1,"payments.entry.payment.command_id":1},
+                )
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(
+                            doc! {"payments.entry.payment.command_id":{"$exists":true}},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     Ok(())
 }
 
@@ -79,6 +128,7 @@ impl Store {
             "invoices",
             CollectionOptions::builder()
                 .read_concern(ReadConcern::majority())
+                .write_concern(WriteConcern::majority())
                 .build(),
         )
     }
@@ -89,6 +139,93 @@ impl Store {
         id: Uuid,
     ) -> Result<Option<SavedInvoice>, Error> {
         self.invoices().find_one(filter(scope, id)).await
+    }
+
+    pub(crate) async fn items(
+        &self,
+        scope: Scope,
+        after: Option<Uuid>,
+        limit: usize,
+        today: Date,
+        unpaid: bool,
+        overdue: bool,
+    ) -> Result<(Vec<Item>, Option<Uuid>), Error> {
+        let mut query = scoped(scope);
+        if let Some(after) = after {
+            query.insert("invoice.id", doc! {"$gt":after.to_string()});
+        }
+        if unpaid || overdue {
+            query.insert("invoice.total.amount", doc! {"$ne":"0.00"});
+            query.insert("payments.entry.remaining.amount", doc! {"$ne":"0.00"});
+        }
+        if overdue {
+            query.insert("invoice.due_date", doc! {"$lt":today.to_string()});
+        }
+        let mut cursor = self
+            .invoices()
+            .find(query)
+            .sort(doc! {"invoice.id":1})
+            .limit((limit + 1) as i64)
+            .await?;
+        let mut items: Vec<Item> = Vec::new();
+        while cursor.advance().await? {
+            if items.len() == limit {
+                let next = items.last().map(|item| item.invoice_id);
+                return Ok((items, next));
+            }
+            items.push(cursor.deserialize_current()?.item(today));
+        }
+        Ok((items, None))
+    }
+
+    pub(crate) async fn record_payment(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        input: RecordPayment,
+    ) -> Result<PaymentResult, Error> {
+        let Some(saved) = self.invoice(scope, id).await? else {
+            return Ok(PaymentResult::Missing);
+        };
+        if saved
+            .payments
+            .iter()
+            .any(|p| p.entry.payment.command_id == input.command_id)
+        {
+            return Ok(saved.replay_payment(scope, &input));
+        }
+        let now = OffsetDateTime::now_utc();
+        let Some(remaining) = input.apply(saved.item(now.date()).remaining) else {
+            return Ok(PaymentResult::Conflict);
+        };
+        let payment = SavedPayment {
+            entry: Payment {
+                payment: input,
+                recorded_by: scope.actor,
+                recorded_at: after_timestamp(now)?,
+                remaining,
+            },
+            message_id: Uuid::new_v4(),
+            pending: true,
+        };
+        // Only append to the exact ledger prefix we priced. A concurrent append requires a
+        // fresh balance check, while a repeated command returns its original receipt.
+        let mut guard = filter(scope, id);
+        guard.insert(
+            format!("payments.{}", saved.payments.len()),
+            doc! {"$exists":false},
+        );
+        let update = doc! {"$push":{"payments":mongodb::bson::to_document(&payment).map_err(Error::custom)?}};
+        match self.invoices().update_one(guard, update).await {
+            Ok(result) if result.modified_count == 1 => Ok(PaymentResult::Saved(payment.entry)),
+            Err(error) if !duplicate_key(&error) => Err(error),
+            _ => Ok(self
+                .invoice(scope, id)
+                .await?
+                .map_or(PaymentResult::Conflict, |saved| {
+                    saved.replay_payment(scope, &payment.entry.payment)
+                })),
+        }
     }
 
     pub(crate) async fn issue(
@@ -207,6 +344,7 @@ impl Store {
             invoice,
             message_id: Uuid::new_v4(),
             pending: true,
+            payments: Vec::new(),
         };
         invoices.insert_one(&saved).session(session).await?;
         Ok(ResultOfIssue::Created(Box::new(saved.invoice)))

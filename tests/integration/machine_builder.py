@@ -387,8 +387,25 @@ def main():
     assert [row["shipment_id"] for row in body["shipments"]] == [first_id, second_id]
     assert all(line["shipped"] == line["ordered"] and line["outstanding"] == each(0) for line in lines.values())
     assert ship(order["id"], [(machine_line, 1)])[0] == 422
+    # 8. Bill both delivery notes. The commissioning hours are not on a delivery note.
+    issue = command(expected_revision=shipped["revision"], shipment_ids=[first_id, second_id],
+                    vat_rates=[{"line_id": line, "percent": "19"} for line in (machine_line, spare_line, screw_line)])
+    status, _, invoice = sales(f"{ORDERS}/{order['id']}/invoices", issue)
+    assert status == 201 and invoice["final_invoice"], (status, invoice)
+    goods = sum(Decimal(net) for net in nets[:3])
+    assert invoice["net"] == eur(cents(goods)) and invoice["total"] == eur(cents(goods * Decimal("1.19")))
+    payments = f"/v1/sales/invoices/{invoice['id']}/payments"
+    payment = command(amount=invoice["total"], payment_date=datetime.now(timezone.utc).date().isoformat(),
+                      reference="Synthetic transfer 01")
+    assert sales(payments, payment, subject=SHIPPER)[0] == 403
+    status, _, receipt = sales(payments, payment)
+    assert status == 200 and receipt["remaining"] == eur("0.00"), (status, receipt)
+    assert sales(payments, payment)[2] == receipt
+    status, _, ledger = sales(payments)
+    assert status == 200 and ledger["item"]["status"] == "paid" and ledger["payments"] == [receipt]
     print(f"Machine builder scenario passed: {issued['quotation_number']} → {order_number}"
-          f" → {len(created['purchase_orders'])} purchase orders → 3 receipts → 2 delivery notes")
+          f" → {len(created['purchase_orders'])} purchase orders → 3 receipts → 2 delivery notes"
+          f" → {invoice['invoice_number']} paid")
 
 
 if __name__ == "__main__":

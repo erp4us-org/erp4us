@@ -10,6 +10,7 @@ pub(crate) mod invoice;
 pub(crate) use shipment::tests::shipment as shipment_fixture;
 mod letterhead;
 mod offer;
+pub(crate) mod payment;
 mod shipment;
 
 pub(crate) use change::{Actor, CancelOrder, ChangeOrder, ReduceOrder, Rejected, price_new_lines};

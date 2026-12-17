@@ -1,11 +1,85 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.6.0
+  version: 4.7.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
+  /v1/sales/invoices:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listSalesInvoices
+      description: Requires sales.invoice.read. Sorted by invoice ID. Overdue means a balance remains after the due date (UTC), including on partially paid invoices.
+      parameters:
+        - {name: after, in: query, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 25}}
+        - {name: unpaid, in: query, description: Only invoices with a balance., schema: {type: boolean, default: false}}
+        - {name: overdue, in: query, description: Only overdue invoices., schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: Invoice balances
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_after]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/InvoiceItem'}}
+                  next_after: {type: [string, 'null'], format: uuid}
+        '400': {description: Invalid scope or query}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoices/{id}/payments:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: getInvoicePayments
+      description: Requires sales.invoice.read.
+      responses:
+        '200':
+          description: Current balance and payments in recording order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item, payments]
+                properties:
+                  item: {$ref: '#/components/schemas/InvoiceItem'}
+                  payments: {type: array, items: {$ref: '#/components/schemas/Payment'}}
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '503': {description: Storage unavailable}
+    post:
+      operationId: recordInvoicePayment
+      description: Confirm an incoming payment. Requires sales.payment.record and sales.invoice.read.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordPayment'}
+      responses:
+        '200':
+          description: Saved receipt including the balance at recording time. An identical retry by the same actor returns this receipt.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Payment'}
+        '400': {description: Invalid scope or request}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '409': {description: 'Payment exceeds balance, command ID reused or balance changed concurrently'}
+        '413': {description: Command body over 16 KiB}
+        '415': {description: Unsupported command media type}
+        '422': {description: Invalid reference or amount or payment date in the future}
+        '503': {description: Storage unavailable}
   /v1/sales/orders/{id}/invoices:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -889,6 +963,37 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Dispatch' }
   schemas:
+    InvoiceItem:
+      type: object
+      required: [invoice_id, invoice_number, customer, due_date, total, remaining, status]
+      properties:
+        invoice_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        invoice_number: { type: string }
+        customer: { type: string }
+        due_date: { type: string, format: date }
+        total: { $ref: '#/components/schemas/Money' }
+        remaining: { $ref: '#/components/schemas/Money' }
+        status: { type: string, enum: [open, partly_paid, paid, overdue] }
+    RecordPayment:
+      type: object
+      additionalProperties: false
+      required: [command_id, amount, payment_date, reference]
+      properties:
+        command_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        amount:
+          $ref: '#/components/schemas/Money'
+          properties:
+            amount: { not: { const: '0.00' } }
+        payment_date: { type: string, format: date, description: No later than today in UTC. }
+        reference: { type: string, minLength: 1, maxLength: 140, description: Trimmed text without control characters. }
+    Payment:
+      type: object
+      required: [payment, recorded_by, recorded_at, remaining]
+      properties:
+        payment: { $ref: '#/components/schemas/RecordPayment' }
+        recorded_by: { $ref: '#/components/schemas/DirectoryUuid' }
+        recorded_at: { type: string, format: date-time }
+        remaining: { $ref: '#/components/schemas/Money' }
     IssueInvoice:
       type: object
       additionalProperties: false

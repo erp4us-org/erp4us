@@ -842,6 +842,7 @@ def check_sales_values(sales):
     invoice = load(ROOT / "examples/sales/invoice-v1.json")
     api_validator(sales, "IssueInvoice", path=path).validate(invoice["issue"])
     api_validator(sales, "Invoice", path=path).validate(invoice["invoice"])
+    api_validator(sales, "RecordPayment", path=path).validate(invoice["payment"])
 
 
 def check_sales_order_changes(sales):
