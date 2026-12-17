@@ -335,6 +335,7 @@ def authoring_checks(call, md):
     assert recipe["article_id"] == output["id"] and recipe["name"] == output["name"]
     assert recipe["components"] == [{
         "sku": "KIT", "revision": "A", "pieces": 2, "article_id": component["id"], "name": component["name"],
+        "requirement": {"kind": "compatible", "version_id": component["current_version"]["id"]},
     }]
     expect(call, 409, "POST", BOMS, {"sku": "CASE", "revision": "A"}, error="pin_exists")
     case = expect(call, 200, "GET", "/v1/manufacturing/explosions?sku=CASE&revision=A&quantity=5")

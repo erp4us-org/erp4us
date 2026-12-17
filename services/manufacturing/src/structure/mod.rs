@@ -300,6 +300,8 @@ pub(crate) async fn within<T>(future: impl Future<Output = Reply<T>>) -> Reply<T
 
 #[derive(Serialize)]
 pub(crate) struct LineView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requirement: Option<crate::bom::versions::Requirement>,
     position: u32,
     sku: String,
     name: String,
@@ -336,6 +338,7 @@ impl ArticleView {
 impl LineView {
     pub(crate) fn new(line: &Line, article: Option<ArticleView>) -> Self {
         Self {
+            requirement: line.requirement,
             position: line.position,
             sku: line.sku.clone(),
             name: line.name.clone(),

@@ -42,6 +42,8 @@ pub(crate) struct Authored {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Component {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requirement: Option<crate::bom::versions::Requirement>,
     pub(crate) sku: String,
     pub(crate) name: String,
     pub(crate) pieces: u32,
@@ -84,6 +86,8 @@ pub(crate) struct Plan {
 
 #[derive(Serialize)]
 struct Node {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requirement: Option<crate::bom::versions::Requirement>,
     sku: String,
     name: String,
     pieces: String,
@@ -93,6 +97,8 @@ struct Node {
 
 #[derive(Serialize)]
 pub(crate) struct Material {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requirement: Option<crate::bom::versions::Requirement>,
     sku: String,
     name: String,
     pieces: String,
@@ -209,7 +215,8 @@ impl Catalog {
         let materials = explosion
             .leaves
             .into_iter()
-            .map(|(sku, (name, pieces))| Material {
+            .map(|((sku, requirement), (name, pieces))| Material {
+                requirement,
                 sku: sku.to_owned(),
                 name: name.to_owned(),
                 pieces: pieces.to_string(),
@@ -229,7 +236,7 @@ impl Catalog {
 struct Explosion<'a> {
     recipes: BTreeMap<(&'a str, &'a str), &'a Recipe>,
     path: BTreeSet<(&'a str, &'a str)>,
-    leaves: BTreeMap<&'a str, (&'a str, u32)>,
+    leaves: BTreeMap<(&'a str, Option<crate::bom::versions::Requirement>), (&'a str, u32)>,
     edges: usize,
     authored: bool,
 }
@@ -265,7 +272,10 @@ impl<'a> Explosion<'a> {
             let nested = if let Some(revision) = &child.revision {
                 self.expand((&child.sku, revision), total)?
             } else {
-                let (name, sum) = self.leaves.entry(&child.sku).or_insert((&child.name, 0));
+                let (name, sum) = self
+                    .leaves
+                    .entry((&child.sku, child.requirement))
+                    .or_insert((&child.name, 0));
                 if *name != child.name {
                     return Err(PlanError::InvalidStructure);
                 }
@@ -273,6 +283,7 @@ impl<'a> Explosion<'a> {
                 Vec::new()
             };
             children.push(Node {
+                requirement: child.requirement,
                 sku: child.sku.clone(),
                 name: child.name.clone(),
                 pieces: total.to_string(),

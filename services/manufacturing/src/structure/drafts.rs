@@ -194,6 +194,7 @@ fn usable(facts: Option<&Facts>, sku: &str) -> Reply<Facts> {
 
 fn line(position: usize, candidate: &Candidate, facts: &Facts) -> Line {
     Line {
+        requirement: None,
         position: u32::try_from(position).unwrap_or(u32::MAX),
         sku: candidate.sku.clone(),
         name: facts.name.clone(),
