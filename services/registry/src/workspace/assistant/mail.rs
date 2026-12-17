@@ -13,7 +13,7 @@ use super::{
     tools::{Outcome, Tool},
 };
 use axum::http::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) const SHAPES: &[Shape] = &[
@@ -25,6 +25,15 @@ pub(super) const SHAPES: &[Shape] = &[
     ("schicke angebot ", " an den kunden", Language::German),
     ("angebot ", " an den kunden senden", Language::German),
     ("angebot ", " an den kunden schicken", Language::German),
+];
+
+pub(super) const INVOICE_SHAPES: &[Shape] = &[
+    ("send invoice ", " to the customer", Language::English),
+    ("email invoice ", " to the customer", Language::English),
+    ("sende rechnung ", " an den kunden", Language::German),
+    ("schicke rechnung ", " an den kunden", Language::German),
+    ("rechnung ", " an den kunden senden", Language::German),
+    ("rechnung ", " an den kunden schicken", Language::German),
 ];
 
 pub(super) const PURCHASE_SHAPES: &[Shape] = &[
@@ -248,6 +257,67 @@ pub(super) async fn prepare_purchase_order(
             "subject": subject,
             "text": body,
         }),
+    });
+    Ok(())
+}
+
+pub(super) async fn prepare_invoice(run: &mut Run<'_>, number: &str) -> Result<(), StatusCode> {
+    let (outcome, invoice) = run
+        .read(Tool::InvoiceByNumber, json!({"invoice_number":number}))
+        .await?;
+    match outcome {
+        Outcome::Found => {}
+        Outcome::Forbidden => {
+            run.refused("Sales");
+            return Ok(());
+        }
+        _ => {
+            run.say(
+                format!("I could not find invoice {number}."),
+                format!("Ich konnte Rechnung {number} nicht finden."),
+            );
+            return Ok(());
+        }
+    }
+    let id = |record: &Value| {
+        record["id"]
+            .as_str()
+            .and_then(|id| Uuid::try_parse(id).ok())
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    };
+    let invoice_id = id(&invoice)?;
+    let customer = &invoice["customer"];
+    let customer_id = id(customer)?;
+    let Some((name, code, to, language)) = recipient(run, customer_id, customer).await? else {
+        return Ok(());
+    };
+    let (subject, body) = if language == "de" {
+        (
+            format!("Rechnung {number}"),
+            format!(
+                "Guten Tag,\n\nanbei erhalten Sie unsere Rechnung {number} für {name}.\n\nMit freundlichen Grüßen\n"
+            ),
+        )
+    } else {
+        (
+            format!("Invoice {number}"),
+            format!(
+                "Hello,\n\nPlease find attached our invoice {number} for {name}.\n\nKind regards\n"
+            ),
+        )
+    };
+    run.say(
+        format!("Send invoice {number} as a PDF to {name} ({code}) at {to}. Subject: {subject}."),
+        format!("Rechnung {number} als PDF an {name} ({code}) senden: {to}. Betreff: {subject}."),
+    );
+    let reference = json!({"kind":"sales-invoice","id":invoice_id});
+    run.prepared = Some(Prepared {
+        kind: Kind::InvoiceMail,
+        path: "/v1/documents/mail/outbound".into(),
+        summary: String::new(),
+        body: json!({"command_id":Uuid::new_v4(),"to":[to],"subject":subject,"text":body,"attachments":[reference],"about":reference}),
+        details: json!({"invoice":{"id":invoice_id,"invoice_number":number},"customer":{"id":customer_id,"code":code,"name":name},
+            "to":to,"subject":subject,"text":body}),
     });
     Ok(())
 }

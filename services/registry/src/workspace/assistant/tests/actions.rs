@@ -24,7 +24,8 @@ const APPLIED_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f2";
 const STOCK_IMPORT_ID: &str = "00000000-0000-4000-8000-0000000000f4";
 const SHIPPED_ORDER_ID: &str = "00000000-0000-4000-8000-0000000000c5";
 const SECOND_LINE_ID: &str = "00000000-0000-4000-8000-0000000000c6";
-const WRITERS: [&str; 21] = [
+const WRITERS: [&str; 22] = [
+    "sales.invoice.read",
     "sales.quotation.draft.write",
     "sales.quotation.read",
     "sales.quotation.convert",
@@ -130,6 +131,13 @@ fn read(seen: &super::support::Seen) -> (u16, Value) {
             200,
             json!([{"sku": "NM-1000", "name": "Machine NM", "revision": "A", "price_eur": "1200.00"},
                    {"sku": "NM-2000", "name": "Spare", "revision": "B", "price_eur": "5.00"}]),
+        ),
+        "/v1/sales/invoices/by-number/INV-00000012" => (
+            200,
+            json!({
+                "id":"00000000-0000-4000-8000-000000000101","invoice_number":"INV-00000012",
+                "customer":{"id":CUSTOMER_ID}
+            }),
         ),
         "/v1/sales/quotations?quotation_number=SQ-00000012&limit=1" => (
             200,
@@ -1027,6 +1035,30 @@ async fn a_purchase_order_is_mailed_to_the_supplier_only_after_confirmation() {
         body["answer"],
         "Sie dürfen keine Bestellungen per E-Mail senden; es fehlt documents.mail.send."
     );
+}
+
+#[tokio::test]
+async fn invoice_mail_requires_confirmation_for_the_resolved_customer() {
+    let owner = owners(Arc::default()).await;
+    let gateway = Gateway::start_with_config(&WRITERS, config(&owner, None), None).await;
+    let (_, body) = gateway.ask("Rechnung 12 an den Kunden senden").await;
+    let proposal = &body["proposal"];
+    assert_eq!(proposal["command"], "invoice_mail", "{body}");
+    let request = &proposal["request"]["body"];
+    assert_eq!(request["to"], json!(["einkauf@works.example"]));
+    assert_eq!(
+        request["attachments"],
+        json!([{"kind":"sales-invoice","id":"00000000-0000-4000-8000-000000000101"}])
+    );
+    assert_eq!(request["subject"], "Rechnung INV-00000012");
+    assert!(writes(&owner).is_empty());
+    let path = format!(
+        "/v1/workspace/proposals/{}/confirmation",
+        proposal["id"].as_str().unwrap()
+    );
+    let (status, result) = call(&gateway, "POST", &path, TENANT).await;
+    assert_eq!(status, 201, "{result}");
+    assert_eq!(writes(&owner).len(), 1);
 }
 
 #[tokio::test]
