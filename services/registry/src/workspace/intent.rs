@@ -73,6 +73,8 @@ pub(super) enum Catalog {
     PurchaseOrderMail,
     ManageUsers,
     ConfirmationReview,
+    SupplierConfirmation,
+    AmendPurchase,
 }
 
 /// What Procurement needs to propose a delivery date: the grants of the purchase proposal.
@@ -157,6 +159,17 @@ impl Catalog {
             ],
             Self::ManageUsers => &[crate::access::MANAGE],
             Self::ConfirmationReview => &["documents.mail.read", "procurement.purchase-order.read"],
+            Self::SupplierConfirmation => &[
+                "procurement.purchase-order.confirmation.write",
+                "documents.mail.read",
+                "procurement.purchase-order.read",
+            ],
+            Self::AmendPurchase => &[
+                "procurement.purchase-order.issue",
+                "procurement.purchase-order.confirmation.write",
+                "documents.mail.read",
+                "procurement.purchase-order.read",
+            ],
             Self::PurchaseOrderMail => &[
                 "documents.mail.send",
                 "procurement.purchase-order.read",
@@ -212,6 +225,8 @@ impl Catalog {
             | Self::QuotationMail
             | Self::ManageUsers
             | Self::ConfirmationReview
+            | Self::SupplierConfirmation
+            | Self::AmendPurchase
             | Self::PurchaseOrderMail => None,
         }
     }

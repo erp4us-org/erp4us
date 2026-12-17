@@ -52,6 +52,7 @@ pub(in crate::workspace) enum Kind {
     PurchaseOrderMail,
     AddUser,
     SetUserRoles,
+    SupplierConfirmation,
 }
 
 impl Kind {
@@ -90,6 +91,7 @@ impl Kind {
             Self::QuotationMail => Catalog::QuotationMail,
             Self::PurchaseOrderMail => Catalog::PurchaseOrderMail,
             Self::AddUser | Self::SetUserRoles => Catalog::ManageUsers,
+            Self::SupplierConfirmation => Catalog::SupplierConfirmation,
         }
     }
 
@@ -100,9 +102,10 @@ impl Kind {
             | Self::SalesOrderFromQuotation
             | Self::OrderRemainderCancellation
             | Self::OrderDeliveryDate => Owner::Sales,
-            Self::PurchaseOrderDrafts | Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => {
-                Owner::Procurement
-            }
+            Self::SupplierConfirmation
+            | Self::PurchaseOrderDrafts
+            | Self::ReorderPurchaseOrders
+            | Self::StockPurchaseOrder => Owner::Procurement,
             Self::GoodsReceipt | Self::Shipment | Self::StockCorrection | Self::StockImport => {
                 Owner::Inventory
             }
@@ -135,6 +138,7 @@ impl Kind {
             Self::QuotationMail => &[Owner::Sales, Owner::MasterData, Owner::Documents],
             Self::PurchaseOrderMail => &[Owner::Procurement, Owner::MasterData, Owner::Documents],
             Self::AddUser | Self::SetUserRoles => &[],
+            Self::SupplierConfirmation => &[Owner::Procurement, Owner::Documents],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -150,6 +154,7 @@ impl Kind {
             Self::PurchaseOrderMail => "propose_purchase_order_mail",
             Self::AddUser
             | Self::SetUserRoles
+            | Self::SupplierConfirmation
             | Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
@@ -185,6 +190,7 @@ impl Kind {
             }
             Self::AddUser
             | Self::SetUserRoles
+            | Self::SupplierConfirmation
             | Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
@@ -198,6 +204,10 @@ impl Kind {
     fn action(self) -> (&'static str, &'static str) {
         match self {
             Self::AddUser | Self::SetUserRoles => ("manage users", "Benutzer verwalten"),
+            Self::SupplierConfirmation => (
+                "record supplier confirmations",
+                "Auftragsbestätigungen erfassen",
+            ),
             Self::SalesQuotation => ("create quotations", "Angebote anlegen"),
             Self::SalesOrderFromQuotation => (
                 "turn quotations into orders",
@@ -913,6 +923,7 @@ pub(super) fn validate(
         }
         Kind::AddUser
         | Kind::SetUserRoles
+        | Kind::SupplierConfirmation
         | Kind::MasterDataImport
         | Kind::StockCorrection
         | Kind::StockImport

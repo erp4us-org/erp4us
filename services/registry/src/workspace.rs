@@ -295,6 +295,8 @@ impl Grants {
             Catalog::PurchaseOrderMail,
             Catalog::ManageUsers,
             Catalog::ConfirmationReview,
+            Catalog::SupplierConfirmation,
+            Catalog::AmendPurchase,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -463,8 +465,12 @@ async fn evaluate_goal(
         if !grants.catalog.contains(&Catalog::ConfirmationReview) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let answer =
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut answer =
             assistant::confirmation::review(review, &workspace.owners, &grants, &bearer).await?;
+        workspace.propose(grants.scope, &mut answer)?;
         return Ok(Json(ResultBody::AssistantAnswer {
             source: Source::Deterministic,
             answer: Box::new(answer),
