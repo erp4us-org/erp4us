@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.10.0
+  version: 1.11.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -2263,9 +2263,9 @@ components:
               reserved: { $ref: '#/components/schemas/CoverageQuantity' }
               outstanding: { $ref: '#/components/schemas/CoverageQuantity' }
               in_stock:
-                description: Physical stock of the article; null where the pool does not track it.
+                description: Physical stock compatible with this line; null where the pool does not track it.
                 oneOf: [{ $ref: '#/components/schemas/CoverageQuantity' }, { type: 'null' }]
-              available: { $ref: '#/components/schemas/CoverageQuantity' }
+              available: { $ref: '#/components/schemas/CoverageQuantity', description: Free pieces of the offered release or a newer minor of the same article and major. }
     ReceiptQuantity:
       description: Whole pieces in the count unit.
       $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
@@ -2425,7 +2425,7 @@ components:
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
     OrderedArticleVersion:
-      description: Article version fixed on the purchase order, when known. Independent of the product revision.
+      description: Exact article release, independent of the Manufacturing product revision.
       type: object
       additionalProperties: false
       required: [article_id, version_id, label]
@@ -2555,6 +2555,17 @@ components:
               sku: { $ref: '#/components/schemas/ReceiptSku' }
               product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped now. }
+              versions:
+                description: Quantities actually shipped by release, in picking order. Absent where release evidence is unavailable.
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [article_version, quantity]
+                  properties:
+                    article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+                    quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
               shipped_total: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped for the line so far. }
               ordered: { $ref: '#/components/schemas/ReceivedQuantity' }
               serials: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/ShippedSerial' }, description: 'Shipped now, one per unit; only for a serial-numbered article.' }

@@ -88,7 +88,7 @@ async fn reserve(
     stock_admission::transaction(
         &db,
         (&db, stock_key, line_key),
-        |session, (db, stock, line)| allocate(session, db, stock, line, requested).boxed(),
+        |session, (db, stock, line)| allocate(session, db, stock, line, requested, None).boxed(),
     )
     .await
 }
@@ -99,6 +99,7 @@ async fn allocate(
     stock_key: &Document,
     line_key: &Document,
     requested: i32,
+    offered: Option<&order_receipt::ArticleVersion>,
 ) -> mongodb::error::Result<Allocation> {
     let reservations = db.collection::<Document>("reservations");
     let line_filter = doc! { "_id": line_key };
@@ -128,7 +129,16 @@ async fn allocate(
         .transpose()
         .map_err(Error::custom)?
         .unwrap_or(0);
-    let reserved = requested.min(available);
+    let version = balance
+        .as_ref()
+        .map(|row| order_receipt::ArticleVersion::read(row, "articleVersion"))
+        .transpose()?
+        .flatten();
+    let reserved = if order_receipt::ArticleVersion::satisfies(version.as_ref(), offered) {
+        requested.min(available)
+    } else {
+        0
+    };
     let outstanding = requested - reserved;
     if reserved > 0 {
         stock
@@ -141,8 +151,10 @@ async fn allocate(
         "reserved": reserved, "outstanding": outstanding, "schemaVersion": 1,
         "createdAt": DateTime::now(), "actor": "inventory.local-fixture",
     };
-    if let Some(version) = balance.as_ref().and_then(|row| row.get("articleVersion")) {
-        record.insert("articleVersion", version.clone());
+    if reserved > 0
+        && let Some(version) = version
+    {
+        record.insert("articleVersion", version.document());
     }
     reservations
         .insert_one(record)

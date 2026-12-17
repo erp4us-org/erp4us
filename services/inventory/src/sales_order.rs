@@ -10,6 +10,7 @@ use crate::{
     allocate,
     consumer::{FactLine, Intent, OrderFact},
     legacy_stock, line_key,
+    order_receipt::ArticleVersion,
     preview::{Rule, Warehouse, reservations, scoped},
     stock_admission,
 };
@@ -400,7 +401,15 @@ async fn run(
             let key = line_key(&scope, fact.order_id, line.line_id);
             let stock = warehouse.stock_key(&line.sku, line.product_revision.as_deref());
             open_stock(session, db, &stock).await?;
-            allocate(session, db, &stock, &key, line.requested).await?;
+            allocate(
+                session,
+                db,
+                &stock,
+                &key,
+                line.requested,
+                line.article_version.as_ref(),
+            )
+            .await?;
             let mut metadata = doc! {
                 "sourceEventId": fact.message_id.to_string(),
                 "actor": "inventory.sales-confirmed", "salesRevision": revision,
@@ -419,18 +428,18 @@ async fn run(
         Step::Adjust { row, requested } => {
             let row = &rows[row];
             let before = row.get_i32("reserved").map_err(Error::custom)?;
-            let reserved = rebalance(session, db, warehouse, row, requested).await?;
-            guarded(
-                session,
-                db,
-                row,
-                doc! {"$set": {
-                    "requested": requested, "reserved": reserved,
-                    "outstanding": requested - reserved, "salesRevision": revision,
-                    "updatedAt": DateTime::now(),
-                }},
-            )
-            .await?;
+            let (reserved, version) = rebalance(session, db, warehouse, row, requested).await?;
+            let mut set = doc! {
+                "requested": requested, "reserved": reserved,
+                "outstanding": requested - reserved, "salesRevision": revision,
+                "updatedAt": DateTime::now(),
+            };
+            if reserved > 0
+                && let Some(version) = version
+            {
+                set.insert("articleVersion", version.document());
+            }
+            guarded(session, db, row, doc! {"$set": set}).await?;
             if reserved < before {
                 return Ok(Some(stock_of(row)?));
             }
@@ -520,7 +529,7 @@ async fn rebalance(
     warehouse: Warehouse,
     row: &Document,
     requested: i32,
-) -> Result<i32> {
+) -> Result<(i32, Option<ArticleVersion>)> {
     let reserved = row.get_i32("reserved").map_err(Error::custom)?;
     let stock = row.get_document("stock").map_err(Error::custom)?;
     for (field, expected) in [
@@ -542,7 +551,16 @@ async fn rebalance(
     let free = available
         .checked_add(reserved)
         .ok_or_else(|| Error::custom("cannot restore stock balance"))?;
-    let again = requested.min(free);
+    let version = ArticleVersion::read(&balance, "articleVersion")?;
+    if reserved > 0 && ArticleVersion::read(row, "articleVersion")? != version {
+        return Err(Error::custom(Rule::ConflictingLine));
+    }
+    let offered = ArticleVersion::read(row, "offeredVersion")?;
+    let again = if ArticleVersion::satisfies(version.as_ref(), offered.as_ref()) {
+        requested.min(free)
+    } else {
+        0
+    };
     let after = free - again;
     if after != available {
         let result = balances
@@ -556,7 +574,7 @@ async fn rebalance(
             return Err(Error::custom("cannot restore stock balance"));
         }
     }
-    Ok(again)
+    Ok((again, version))
 }
 
 /// Updates the row only if its amounts are still as read.

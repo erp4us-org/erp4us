@@ -83,11 +83,19 @@ struct ShipmentLineView {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<PickView>,
     quantity: Quantity,
     shipped_total: Quantity,
     ordered: Quantity,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     serials: Vec<SerialView>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct PickView {
+    article_version: crate::order_receipt::http::VersionView,
+    quantity: Quantity,
 }
 
 /// One shipped unit by its serial number.
@@ -123,6 +131,16 @@ impl ShipmentView {
                 .iter()
                 .map(|line| {
                     Some(ShipmentLineView {
+                        versions: line
+                            .versions
+                            .iter()
+                            .map(|pick| {
+                                Some(PickView {
+                                    article_version: (&pick.article_version).into(),
+                                    quantity: pieces(pick.quantity)?,
+                                })
+                            })
+                            .collect::<Option<_>>()?,
                         line_id: line.line_id,
                         sku: line.sku.clone(),
                         product_revision: line.product_revision.clone(),

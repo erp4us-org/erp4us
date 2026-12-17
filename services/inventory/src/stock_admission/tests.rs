@@ -232,7 +232,7 @@ async fn mongo_missing_balance_admission_serializes_with_legacy_zero_allocation(
     exact(&db, warehouse, "STALE").await.unwrap();
     let stale_line = line(warehouse);
     assert!(
-        crate::allocate(&mut stale, &db, &stale_stock, &stale_line, 5)
+        crate::allocate(&mut stale, &db, &stale_stock, &stale_line, 5, None)
             .await
             .is_err()
     );
