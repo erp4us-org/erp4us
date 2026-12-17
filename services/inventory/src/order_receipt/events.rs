@@ -74,6 +74,10 @@ pub(crate) struct PurchaseOrderIssued {
     lines: Vec<IssuedLine>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+struct PurchaseOrderAmended(PurchaseOrderIssued);
+
 /// `procurement.event.purchase-order.cancelled.v1`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -157,6 +161,14 @@ contract!(
                     && counted(&line.quantity, MAX_PIECES).is_some()
             })
     }
+);
+
+contract!(
+    PurchaseOrderAmended,
+    "procurement",
+    "purchase-order",
+    "amended",
+    |event| event.0.revision >= 3 && event.0.validate().is_ok()
 );
 
 contract!(
@@ -257,11 +269,17 @@ fn permitted(subject: &str, headers: &HeaderMap, body: &[u8]) -> Option<Scoped> 
         return None;
     }
     match (parsed.action.as_str(), parsed.schema_major) {
-        ("issued", 1) => {
-            let event: Envelope<PurchaseOrderIssued> =
-                Envelope::decode(subject, headers, body).ok()?;
-            let scope = header(&event)?;
-            let order = event.payload;
+        (action @ ("issued" | "amended"), 1) => {
+            let amended = action == "amended";
+            let (scope, message_id, order) = if amended {
+                let event: Envelope<PurchaseOrderAmended> =
+                    Envelope::decode(subject, headers, body).ok()?;
+                (header(&event)?, event.message_id, event.payload.0)
+            } else {
+                let event: Envelope<PurchaseOrderIssued> =
+                    Envelope::decode(subject, headers, body).ok()?;
+                (header(&event)?, event.message_id, event.payload)
+            };
             let lines = order
                 .lines
                 .into_iter()
@@ -276,8 +294,9 @@ fn permitted(subject: &str, headers: &HeaderMap, body: &[u8]) -> Option<Scoped> 
                 .collect::<Option<_>>()?;
             Some((
                 scope,
-                event.message_id,
+                message_id,
                 PurchaseFact::Issued {
+                    amended,
                     purchase_order_id: order.purchase_order_id,
                     number: order.purchase_order_number,
                     revision: order.revision,
@@ -307,10 +326,11 @@ fn permitted(subject: &str, headers: &HeaderMap, body: &[u8]) -> Option<Scoped> 
     }
 }
 
-/// Both purchase order subjects, of every tenant.
+/// Purchase order subjects of every tenant.
 fn filter_subjects() -> Result<Vec<String>, Error> {
     Ok(vec![
         PurchaseOrderIssued::ROUTE.all_scopes(1, 1)?,
+        PurchaseOrderAmended::ROUTE.all_scopes(1, 1)?,
         PurchaseOrderCancelled::ROUTE.all_scopes(1, 1)?,
     ])
 }
@@ -569,12 +589,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_both_purchase_order_subjects_of_every_tenant() {
+    fn reads_purchase_order_subjects_of_every_tenant() {
         let filters = filter_subjects().unwrap();
         assert_eq!(
             filters,
             [
                 "v1.business.*.procurement.event.purchase-order.issued.v1",
+                "v1.business.*.procurement.event.purchase-order.amended.v1",
                 "v1.business.*.procurement.event.purchase-order.cancelled.v1",
             ]
         );
@@ -589,6 +610,9 @@ mod tests {
         }
         decoded::<PurchaseOrderIssued>(include_str!(
             "../../../../contracts/examples/nats/procurement-purchase-order-issued-v1.json"
+        ));
+        decoded::<PurchaseOrderAmended>(include_str!(
+            "../../../../contracts/examples/nats/procurement-purchase-order-amended-v1.json"
         ));
         decoded::<PurchaseOrderCancelled>(include_str!(
             "../../../../contracts/examples/nats/procurement-purchase-order-cancelled-v1.json"

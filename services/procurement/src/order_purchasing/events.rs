@@ -101,6 +101,11 @@ pub(crate) struct PurchaseOrderIssued {
     pub lines: Vec<IssuedLine>,
 }
 
+/// A full snapshot also works when the amendment arrives before the issue.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct PurchaseOrderAmended(pub PurchaseOrderIssued);
+
 /// `procurement.event.purchase-order.cancelled.v1`: what is not received yet will not come.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -170,6 +175,14 @@ contract!(
 );
 
 contract!(
+    PurchaseOrderAmended,
+    "procurement",
+    "purchase-order",
+    "amended",
+    |event| event.0.revision >= 3 && event.0.validate().is_ok()
+);
+
+contract!(
     PurchaseOrderCancelled,
     "procurement",
     "purchase-order",
@@ -232,6 +245,7 @@ pub(crate) fn cancelled(
 /// A stored outbox envelope.
 enum Outgoing {
     Issued(Envelope<PurchaseOrderIssued>),
+    Amended(Envelope<PurchaseOrderAmended>),
     Cancelled(Envelope<PurchaseOrderCancelled>),
 }
 
@@ -257,6 +271,7 @@ impl Outgoing {
             subject.schema_major,
         ) {
             ("purchase-order", "issued", 1) => decode(json).map(Self::Issued),
+            ("purchase-order", "amended", 1) => decode(json).map(Self::Amended),
             ("purchase-order", "cancelled", 1) => decode(json).map(Self::Cancelled),
             _ => Err(Error::InvalidEnvelope("procurement purchase order event")),
         }
@@ -265,6 +280,12 @@ impl Outgoing {
     /// Message ID, tenant, organization and purchase order of the event.
     fn identity(&self) -> (Uuid, Option<Uuid>, Option<Uuid>, Uuid) {
         match self {
+            Self::Amended(event) => (
+                event.message_id,
+                event.tenant_id,
+                event.organization_id,
+                event.payload.0.purchase_order_id,
+            ),
             Self::Issued(event) => (
                 event.message_id,
                 event.tenant_id,
@@ -283,6 +304,7 @@ impl Outgoing {
     async fn publish(&self, jetstream: &JetStream) -> Result<(), Error> {
         match self {
             Self::Issued(event) => jetstream.publish(event).await.map(drop),
+            Self::Amended(event) => jetstream.publish(event).await.map(drop),
             Self::Cancelled(event) => jetstream.publish(event).await.map(drop),
         }
     }
@@ -624,6 +646,12 @@ mod tests {
             "../../../../contracts/examples/nats/procurement-purchase-order-cancelled-v1.json"
         );
         assert!(matches!(Outgoing::decode(issued), Ok(Outgoing::Issued(_))));
+        assert!(matches!(
+            Outgoing::decode(include_str!(
+                "../../../../contracts/examples/nats/procurement-purchase-order-amended-v1.json"
+            )),
+            Ok(Outgoing::Amended(_))
+        ));
         assert!(matches!(
             Outgoing::decode(cancelled),
             Ok(Outgoing::Cancelled(_))
