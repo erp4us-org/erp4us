@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
-  title: Workspace assistant proposals
-  version: 1.2.0
+  title: Workspace assistant goals and proposals
+  version: 1.4.0
   description: >
     Commands the assistant prepared in answer to a workspace goal (mode assistant_v1): a draft
     Sales quotation, a Sales order from an accepted quotation, draft purchase orders for the
@@ -25,6 +25,45 @@ info:
 security:
   - bearer: []
 paths:
+  /v1/workspace/goals:
+    post:
+      operationId: evaluateWorkspaceGoal
+      description: >
+        By default the response is one JSON answer or a problem. Explicitly accepting
+        text/event-stream selects a 200 event stream. Each permitted model tool call
+        emits a step before work and a matching step on completion, in order. Progress
+        contains no prompts, arguments or record data. One terminal result carries the
+        same JSON answer as a normal request, or error carries its problem document.
+        Deterministic requests need only a terminal event. Closing the stream cancels
+        further calls. Clients display unfamiliar step kinds as generic work.
+      parameters:
+        - $ref: '#/components/parameters/Tenant'
+        - $ref: '#/components/parameters/Organization'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string }
+                mode: { enum: [article_search_v1, article_evidence_v1, assistant_v1] }
+                allow_model: { type: boolean, default: false }
+                session_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: A single goal result or server-sent events with JSON data.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GoalResult' }
+            text/event-stream:
+              schema: { type: string }
+              x-events:
+                step: { $ref: '#/components/schemas/GoalStep' }
+                result: { $ref: '#/components/schemas/GoalResult' }
+                error: { $ref: '#/components/schemas/GoalProblem' }
+        default: { $ref: '#/components/responses/Problem' }
   /v1/workspace/proposals/{proposalId}:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -95,15 +134,31 @@ components:
       description: RFC 9457 problem details.
       content:
         application/problem+json:
-          schema:
-            type: object
-            required: [type, title, status]
-            properties:
-              type: { type: string }
-              title: { type: string }
-              status: { type: integer }
-              detail: { type: string }
+          schema: { $ref: '#/components/schemas/GoalProblem' }
   schemas:
+    GoalProblem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+    GoalStep:
+      type: object
+      additionalProperties: false
+      required: [id, kind, state]
+      properties:
+        id: { type: string, pattern: '^[A-Za-z0-9_-]{1,40}$', description: Stable within one goal. }
+        kind: { enum: [search_articles, search_partners, read_documents, read_orders, read_stock, read_purchases, prepare_proposal, working] }
+        state: { enum: [running, done] }
+        count: { type: integer, minimum: 0, description: Matches returned or distinct documents read when known. }
+    GoalResult:
+      type: object
+      required: [kind]
+      properties:
+        kind: { enum: [answer, no_match, article_evidence, no_stock_evidence, clarification, assistant_answer, supplier_quote_review] }
+        proposal: { $ref: '#/components/schemas/Proposal' }
     Proposal:
       type: object
       additionalProperties: false
@@ -111,7 +166,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         command:
-          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date, reorder_purchase_orders, stock_purchase_order, quotation_mail, purchase_order_mail]
+          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date, reorder_purchase_orders, stock_purchase_order, quotation_mail, purchase_order_mail, add_user, set_user_roles]
         status: { enum: [pending, expired, confirming, confirmed, rejected, cancelled] }
         summary: { type: string, description: 'What confirming does, in the language of the question.' }
         details:
@@ -121,10 +176,10 @@ components:
           type: object
           additionalProperties: false
           required: [service, method, path, body]
-          description: The exact owner request a confirmation sends; the body carries a fresh command or record ID.
+          description: The exact owner request. Registry changes require registry.users.manage and are dispatched once. Role changes replace the reviewed set and reject intervening edits.
           properties:
-            service: { enum: [sales, procurement, inventory, master-data, documents] }
-            method: { const: POST }
+            service: { enum: [sales, procurement, inventory, master-data, documents, registry] }
+            method: { enum: [POST, PUT] }
             path: { type: string }
             body: { type: object }
         permission: { type: string, description: The owner's write permission it checks. }
@@ -144,4 +199,4 @@ components:
           properties:
             service: { type: string }
             status: { type: integer }
-            body: { description: The owner's response body. }
+            body: { description: The owner's response body. For add_user only the first confirmation includes first_password. }
