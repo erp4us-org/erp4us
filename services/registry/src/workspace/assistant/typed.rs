@@ -191,10 +191,10 @@ pub(in crate::workspace) fn capabilities(offered: &[Offered]) -> Vec<Capability>
 /// The last result of each conversation, kept in memory for follow-up questions. A restart
 /// forgets them; the person then asks the first question again.
 #[derive(Default)]
-pub(in crate::workspace) struct Memory(Mutex<HashMap<(Uuid, Uuid), (Instant, Table)>>);
+pub(in crate::workspace) struct Memory(Mutex<HashMap<[Uuid; 4], (Instant, Table)>>);
 
 impl Memory {
-    pub(in crate::workspace) fn remember(&self, actor: Uuid, session: Uuid, table: Table) {
+    pub(in crate::workspace) fn remember(&self, scope: Scope, session: Uuid, table: Table) {
         if session.is_nil() {
             return;
         }
@@ -211,15 +211,18 @@ impl Memory {
         {
             kept.remove(&oldest);
         }
-        kept.insert((actor, session), (now, table));
+        kept.insert(
+            [scope.tenant, scope.organization, scope.actor, session],
+            (now, table),
+        );
     }
 
-    pub(in crate::workspace) fn recall(&self, actor: Uuid, session: Uuid) -> Option<Table> {
+    pub(in crate::workspace) fn recall(&self, scope: Scope, session: Uuid) -> Option<Table> {
         if session.is_nil() {
             return None;
         }
         let kept = self.0.lock().ok()?;
-        kept.get(&(actor, session))
+        kept.get(&[scope.tenant, scope.organization, scope.actor, session])
             .filter(|(at, _)| at.elapsed() < REMEMBER)
             .map(|(_, table)| table.clone())
     }
@@ -248,7 +251,16 @@ mod tests {
     #[test]
     fn each_conversation_keeps_its_own_last_result() {
         let memory = Memory::default();
-        let (alice, bob, session) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let session = Uuid::from_u128(3);
+        let alice = Scope {
+            actor: Uuid::from_u128(1),
+            tenant: Uuid::from_u128(4),
+            organization: Uuid::from_u128(5),
+        };
+        let bob = Scope {
+            actor: Uuid::from_u128(2),
+            ..alice
+        };
         memory.remember(alice, session, table("article_search"));
         memory.remember(alice, session, table("bom_where_used"));
         assert_eq!(
@@ -257,6 +269,28 @@ mod tests {
         );
         // Another person never sees it, and without a conversation nothing is kept.
         assert!(memory.recall(bob, session).is_none());
+        assert!(
+            memory
+                .recall(
+                    Scope {
+                        organization: Uuid::from_u128(6),
+                        ..alice
+                    },
+                    session
+                )
+                .is_none()
+        );
+        assert!(
+            memory
+                .recall(
+                    Scope {
+                        tenant: Uuid::from_u128(7),
+                        ..alice
+                    },
+                    session
+                )
+                .is_none()
+        );
         memory.remember(alice, Uuid::nil(), table("article_prices"));
         assert!(memory.recall(alice, Uuid::nil()).is_none());
     }

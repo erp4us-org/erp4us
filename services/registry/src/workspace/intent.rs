@@ -70,6 +70,7 @@ pub(super) enum Catalog {
     QuotationMail,
     /// Prepare sending an issued purchase order to the supplier from the company mailbox.
     PurchaseOrderMail,
+    ManageUsers,
     ConfirmationReview,
     SupplierConfirmation,
     AmendPurchase,
@@ -151,6 +152,7 @@ impl Catalog {
                 "master-data.article.read",
                 "master-data.partner.read",
             ],
+            Self::ManageUsers => &[crate::access::MANAGE],
             Self::ConfirmationReview => &["documents.mail.read", "procurement.purchase-order.read"],
             Self::SupplierConfirmation => &[
                 "procurement.purchase-order.confirmation.write",
@@ -215,6 +217,7 @@ impl Catalog {
             | Self::Reorder
             | Self::StockPurchase
             | Self::QuotationMail
+            | Self::ManageUsers
             | Self::ConfirmationReview
             | Self::SupplierConfirmation
             | Self::AmendPurchase
