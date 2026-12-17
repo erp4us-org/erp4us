@@ -81,7 +81,7 @@ impl Entry {
             "details": self.prepared.details,
             "request": {
                 "service": kind.owner().service(),
-                "method": "POST",
+                "method": kind.method().as_str(),
                 "path": self.prepared.path,
                 "body": self.prepared.body,
             },
@@ -275,7 +275,7 @@ fn answered(id: Uuid, entry: &Entry, status: StatusCode, body: &Value, replayed:
             },
         });
         let status = if replayed { StatusCode::OK } else { status };
-        return (status, Json(result)).into_response();
+        return (status, [(header::CACHE_CONTROL, "no-store")], Json(result)).into_response();
     }
     // The owner's problem, as it sent it; a body without one gets the status's problem.
     let problem = if body.get("status").is_some() && body.get("title").is_some() {
@@ -327,7 +327,7 @@ fn claim(entries: &mut HashMap<Uuid, Entry>, id: Uuid, scope: Scope) -> Step {
                     path: entry.prepared.path.clone(),
                     body: entry.prepared.body.clone(),
                     summary: String::new(),
-                    details: Value::Null,
+                    details: entry.prepared.details.clone(),
                 },
                 entry.scope,
             )
@@ -358,16 +358,22 @@ pub(super) async fn confirm(
         Step::Answer(response) => return response,
         Step::Send(command, scope) => (command, scope),
     };
-    let sent = workspace
-        .owners
-        .send(
-            command.kind.owner(),
-            &command.path,
-            &command.body,
-            scope,
-            &bearer,
-        )
-        .await;
+    let registry = matches!(command.kind.owner(), super::owner::Owner::Registry);
+    let sent = if registry {
+        super::assistant::users::request(&workspace, scope, &bearer, &command.path, Some(&command))
+            .await
+    } else {
+        workspace
+            .owners
+            .send(
+                command.kind.owner(),
+                &command.path,
+                &command.body,
+                scope,
+                &bearer,
+            )
+            .await
+    };
     let Ok(mut entries) = workspace.proposals.0.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -375,12 +381,23 @@ pub(super) async fn confirm(
         return not_found();
     };
     match sent {
-        Ok(delivered) => {
+        Ok(mut delivered) => {
+            let response = answered(proposal, entry, delivered.status, &delivered.body, false);
+            if registry && let Some(data) = delivered.body.as_object_mut() {
+                data.remove("first_password");
+            }
             entry.state = Phase::Answered {
                 status: delivered.status,
-                body: delivered.body.clone(),
+                body: delivered.body,
             };
-            answered(proposal, entry, delivered.status, &delivered.body, false)
+            response
+        }
+        Err(status) if registry => {
+            entry.state = Phase::Answered {
+                status,
+                body: Value::Null,
+            };
+            Problem::new(status).into_response()
         }
         Err(_) => {
             // The owner may or may not have written; the same command ID is sent again.
