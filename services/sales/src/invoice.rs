@@ -1,15 +1,21 @@
 use crate::{
-    READ, Sales, command_rejection,
+    PageQuery, READ, Sales, command_rejection,
     domain::invoice::{Invoice, Issue},
+    domain::payment::{Item, Payment, RecordPayment},
     letterhead, scope, storage,
-    store::invoice::ResultOfIssue,
+    store::invoice::{PaymentResult, ResultOfIssue},
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub(crate) const VIEW: &str = "sales.invoice.read";
@@ -17,8 +23,105 @@ pub(crate) const VIEW: &str = "sales.invoice.read";
 pub(crate) fn router() -> Router<Sales> {
     Router::new()
         .route("/v1/sales/orders/{id}/invoices", post(issue))
+        .route("/v1/sales/invoices", get(list))
+        .route(
+            "/v1/sales/invoices/{id}/payments",
+            get(payments).post(record),
+        )
         .route("/v1/sales/invoices/{id}", get(detail))
         .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    after: Option<Uuid>,
+    limit: Option<u8>,
+    #[serde(default)]
+    unpaid: bool,
+    #[serde(default)]
+    overdue: bool,
+}
+
+#[derive(Serialize)]
+struct Page {
+    items: Vec<Item>,
+    next_after: Option<Uuid>,
+}
+
+async fn list(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    query: Result<Query<List>, QueryRejection>,
+) -> Result<Json<Page>, StatusCode> {
+    let caller = scope(&app.auth, &headers, VIEW)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (after, limit) = PageQuery {
+        after: query.after,
+        limit: query.limit,
+    }
+    .bounds()?;
+    let (items, next_after) = app
+        .orders
+        .items(
+            caller,
+            after,
+            limit,
+            OffsetDateTime::now_utc().date(),
+            query.unpaid,
+            query.overdue,
+        )
+        .await
+        .map_err(storage)?;
+    Ok(Json(Page { items, next_after }))
+}
+
+#[derive(Serialize)]
+struct Ledger {
+    item: Item,
+    payments: Vec<Payment>,
+}
+
+async fn payments(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Ledger>, StatusCode> {
+    let caller = scope(&app.auth, &headers, VIEW)?;
+    let saved = app
+        .orders
+        .invoice(caller, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(Ledger {
+        item: saved.item(OffsetDateTime::now_utc().date()),
+        payments: saved.payments.into_iter().map(|p| p.entry).collect(),
+    }))
+}
+
+async fn record(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Result<Json<RecordPayment>, JsonRejection>,
+) -> Result<Json<Payment>, StatusCode> {
+    let caller = scope(&app.auth, &headers, "sales.payment.record")?;
+    scope(&app.auth, &headers, VIEW)?;
+    let Json(input) = body.map_err(command_rejection)?;
+    if !input.valid(OffsetDateTime::now_utc().date()) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    match app
+        .orders
+        .record_payment(caller, id, input)
+        .await
+        .map_err(storage)?
+    {
+        PaymentResult::Saved(payment) => Ok(Json(payment)),
+        PaymentResult::Conflict => Err(StatusCode::CONFLICT),
+        PaymentResult::Missing => Err(StatusCode::NOT_FOUND),
+    }
 }
 
 async fn issue(

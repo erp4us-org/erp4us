@@ -114,6 +114,52 @@ async fn concurrent_invoice_commands_bill_a_delivery_once() {
             .unwrap()
             .is_none()
     );
+    use crate::{domain::payment::RecordPayment, store::invoice::PaymentResult};
+    let today = time::OffsetDateTime::now_utc().date();
+    let pay = RecordPayment {
+        command_id: Uuid::new_v4(),
+        amount: saved.total,
+        payment_date: today.to_string(),
+        reference: "Synthetic receipt".into(),
+    };
+    let again = RecordPayment {
+        command_id: Uuid::new_v4(),
+        ..pay.clone()
+    };
+    let (a, b) = tokio::join!(
+        orders.record_payment(caller, saved.id, pay),
+        orders.record_payment(caller, saved.id, again)
+    );
+    let receipt = match (a.unwrap(), b.unwrap()) {
+        (PaymentResult::Saved(p), PaymentResult::Conflict)
+        | (PaymentResult::Conflict, PaymentResult::Saved(p)) => p,
+        _ => panic!("a second payment cannot exceed the balance"),
+    };
+    assert!(matches!(
+        orders
+            .record_payment(caller, saved.id, receipt.payment)
+            .await
+            .unwrap(),
+        PaymentResult::Saved(_)
+    ));
+    assert!(
+        orders
+            .items(caller, None, 10, today, true, false)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        orders
+            .invoice(caller, saved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .payments
+            .len(),
+        1
+    );
     db.drop().await.unwrap();
 }
 

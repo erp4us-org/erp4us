@@ -1,0 +1,110 @@
+use super::{invoice::Invoice, parse_date};
+use erp4us_values::{Currency, Money};
+use serde::{Deserialize, Serialize};
+use time::Date;
+use uuid::Uuid;
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordPayment {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub command_id: Uuid,
+    pub amount: Money,
+    pub payment_date: String,
+    pub reference: String,
+}
+
+impl RecordPayment {
+    pub fn valid(&self, today: Date) -> bool {
+        !self.command_id.is_nil()
+            && self.amount.currency() == Currency::EUR
+            && self.amount.minor_units() > 0
+            && parse_date(&self.payment_date).is_some_and(|date| date.year() > 0 && date <= today)
+            && (1..=140).contains(&self.reference.chars().count())
+            && self.reference.trim() == self.reference
+            && !self.reference.chars().any(char::is_control)
+    }
+
+    pub fn apply(&self, balance: Money) -> Option<Money> {
+        let left = balance.minor_units() - self.amount.minor_units();
+        if left < 0 || self.amount.currency() != balance.currency() {
+            return None;
+        }
+        Money::from_minor(left, balance.currency()).ok()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Payment {
+    pub payment: RecordPayment,
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub recorded_by: Uuid,
+    pub recorded_at: String,
+    pub remaining: Money,
+}
+
+#[derive(Serialize, Deserialize, Copy, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    Open,
+    PartlyPaid,
+    Paid,
+    Overdue,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Item {
+    pub invoice_id: Uuid,
+    pub invoice_number: String,
+    pub customer: String,
+    pub due_date: String,
+    pub total: Money,
+    pub remaining: Money,
+    pub status: Status,
+}
+
+impl Invoice {
+    pub fn item(&self, remaining: Money, today: Date) -> Item {
+        let status = if remaining.minor_units() == 0 {
+            Status::Paid
+        } else if self.due_date < today.to_string() {
+            Status::Overdue
+        } else if remaining == self.total {
+            Status::Open
+        } else {
+            Status::PartlyPaid
+        };
+        Item {
+            invoice_id: self.id,
+            invoice_number: self.invoice_number.clone(),
+            customer: self.customer.name().to_owned(),
+            due_date: self.due_date.clone(),
+            total: self.total,
+            remaining,
+            status,
+        }
+    }
+}
+
+#[test]
+fn overdue_only_after_due_date_until_settled() {
+    let example: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../contracts/examples/sales/invoice-v1.json"
+    ))
+    .unwrap();
+    let invoice: Invoice = serde_json::from_value(example["invoice"].clone()).unwrap();
+    let mut input: RecordPayment = serde_json::from_value(example["payment"].clone()).unwrap();
+    let due = parse_date(&invoice.due_date).unwrap();
+    let later = due.next_day().unwrap();
+    assert!(input.valid(due));
+    assert_eq!(invoice.item(invoice.total, due).status, Status::Open);
+    let left = input.apply(invoice.total).unwrap();
+    assert_eq!(invoice.item(left, due).status, Status::PartlyPaid);
+    assert_eq!(invoice.item(left, later).status, Status::Overdue);
+    assert!(input.apply(left).is_none());
+    input.amount = left;
+    let settled = input.apply(left).unwrap();
+    assert_eq!(invoice.item(settled, later).status, Status::Paid);
+    input.amount = settled;
+    assert!(!input.valid(later));
+}

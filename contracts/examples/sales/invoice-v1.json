@@ -1,4 +1,10 @@
 {
+  "payment": {
+    "command_id": "00000000-0000-4000-8000-000000000601",
+    "amount": {"amount": "5.00", "currency": "EUR"},
+    "payment_date": "2026-12-18",
+    "reference": "Synthetic transfer 01"
+  },
   "issue": {
     "command_id": "00000000-0000-4000-8000-000000000101",
     "expected_revision": 2,
