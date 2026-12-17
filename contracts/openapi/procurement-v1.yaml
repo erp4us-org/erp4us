@@ -3132,12 +3132,15 @@ components:
             required: [line_id, quantity, unit_price]
             properties:
               line_id: { $ref: '#/components/schemas/CanonicalId' }
-              quantity: { $ref: '#/components/schemas/CountQuantity' }
+              quantity:
+                $ref: '#/components/schemas/CountQuantity'
+                properties:
+                  value: { $ref: '#/components/schemas/Pieces' }
               unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
         lines:
           type: array
           maxItems: 50
-          description: Line dates that differ from delivery_date; each line of this order at most once.
+          description: Confirmed line dates, including each amended line; each line of this order at most once.
           items: { $ref: '#/components/schemas/ConfirmedLineDate' }
     CancelOrderPurchaseOrder:
       type: object

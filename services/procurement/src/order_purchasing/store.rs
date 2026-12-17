@@ -541,7 +541,7 @@ fn revised_lines(
             .ok_or(Failure::Invalid)?;
         let price = &change.unit_price;
         if line.line.part.is_none()
-            || change.quantity.0 <= 0
+            || !(1..=1_000_000).contains(&change.quantity.0)
             || price.currency != record.currency
             || price.amount.is_negative()
             || price.per != line.line.unit_price.per
@@ -1216,8 +1216,21 @@ impl Store {
         if let Some((applied_command, applied_actor)) = applied
             && applied_command == *command_id
         {
-            if applied_actor != *actor_id
-                || matches!(change,Change::Confirm(c) if record.confirmed.as_ref().is_some_and(|saved|saved.amendments!=c.amendments))
+            if applied_actor != *actor_id {
+                return Err(rule(Failure::Conflict));
+            }
+            if let (Change::Confirm(request), Some(saved)) = (change, &record.confirmed)
+                && (saved.amendments != request.amendments
+                    || saved.delivery_date != request.delivery_date.to_string()
+                    || saved.supplier_reference != request.supplier_reference
+                    || saved.lines.len() != request.lines.len()
+                    || saved
+                        .lines
+                        .iter()
+                        .zip(&request.lines)
+                        .any(|(line, (id, date))| {
+                            line.line_id != *id || line.delivery_date != date.to_string()
+                        }))
             {
                 return Err(rule(Failure::Conflict));
             }
@@ -1803,8 +1816,10 @@ mod tests {
         change.amendments.push(change.amendments[0].clone());
         assert_eq!(revised_lines(&order, &change), Err(Failure::Invalid));
         change.amendments.pop();
-        change.amendments[0].quantity = Pieces(0);
-        assert_eq!(revised_lines(&order, &change), Err(Failure::Invalid));
+        for invalid in [0, 1_000_001] {
+            change.amendments[0].quantity = Pieces(invalid);
+            assert_eq!(revised_lines(&order, &change), Err(Failure::Invalid));
+        }
     }
 
     #[test]
