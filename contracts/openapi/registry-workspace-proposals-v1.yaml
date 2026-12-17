@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Workspace assistant proposals
-  version: 1.2.0
+  version: 1.5.0
   description: >
     Commands the assistant prepared in answer to a workspace goal (mode assistant_v1): a draft
     Sales quotation, a Sales order from an accepted quotation, draft purchase orders for the
@@ -111,12 +111,15 @@ components:
       properties:
         id: { type: string, format: uuid }
         command:
-          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date, reorder_purchase_orders, stock_purchase_order, quotation_mail, purchase_order_mail]
+          enum: [sales_quotation, sales_order_from_quotation, purchase_order_drafts, goods_receipt, shipment, master_data_import, stock_correction, stock_import, order_remainder_cancellation, order_delivery_date, reorder_purchase_orders, stock_purchase_order, quotation_mail, purchase_order_mail, supplier_confirmation]
         status: { enum: [pending, expired, confirming, confirmed, rejected, cancelled] }
         summary: { type: string, description: 'What confirming does, in the language of the question.' }
         details:
           type: object
-          description: The facts of the summary (customer or supplier, lines with quantities and prices, totals) as the owners reported them.
+          description: >-
+            The facts of the summary as the owners reported them. A supplier_confirmation includes
+            purchase_order.purchase_order_number, supplier, and lines with line_id, supplier_article_number
+            and both ordered and confirmed terms (delivery_date, quantity, unit_price).
         request:
           type: object
           additionalProperties: false

@@ -12,13 +12,14 @@ const TEXT: &str = "Forwarded message\n> Supplier: SUP-1\n> Article: AX-4 | 2027
 fn order() -> Value {
     json!({"purchase_order_number":"PO-00000042","purchase_order_id":"00000000-0000-4000-8000-000000000011",
         "revision":3,"state":"issued","expected_date":"2027-01-30","supplier":{"code":"SUP-1","name":"Synthetic Works"},
-        "lines":[{"line_id":"00000000-0000-4000-8000-000000000022","supplier_article_number":"AX-4","quantity":{"value":"2","unit":"EA"},
+        "lines":[{"line_id":"00000000-0000-4000-8000-000000000022","supplier_article_number":"AX-4","received":{"value":"0","unit":"EA"},"quantity":{"value":"2","unit":"EA"},
         "unit_price":{"amount":"12","currency":"EUR","per":{"value":"1","unit":"EA"}}}]})
 }
 async fn start(text: String, order: Value, permissions: &[&str]) -> (Gateway, Mock) {
     let owner=serve(move |request| {
         let mail=json!({"id":MAIL,"subject":"Fwd: Order confirmation PO-00000042","state":"received","direction":"inbound"});
         match request.path.as_str() {
+            "/v1/procurement/order-purchase-orders/00000000-0000-4000-8000-000000000011/supplier-confirmation"=>Reply::json(200,&order),
             "/v1/documents/mail?direction=inbound&limit=50"=>Reply::json(200,&json!({"items":[mail]})),
             "/v1/documents/mail/00000000-0000-4000-8000-000000000033"=>{let mut mail=mail;mail["text"]=json!(text);Reply::json(200,&mail)},
             "/v1/procurement/order-purchase-orders?purchase_order_number=PO-00000042&limit=2"=>Reply::json(200,&json!({"items":[order]})),
@@ -30,6 +31,63 @@ async fn start(text: String, order: Value, permissions: &[&str]) -> (Gateway, Mo
         Gateway::start_with_config(permissions, config, None).await,
         owner,
     )
+}
+
+#[tokio::test]
+async fn only_a_confirmed_proposal_sends_the_reviewed_dates_and_changes() {
+    let mut permissions = READ.to_vec();
+    permissions.push("procurement.purchase-order.confirmation.write");
+    let (reader, _) = start(TEXT.into(), order(), &permissions).await;
+    assert!(reader.ask(QUESTION).await.1.get("proposal").is_none());
+    let same = TEXT.replace("3 EA", "2 EA").replace("12.50", "12.00");
+    let (dates, _) = start(same, order(), &permissions).await;
+    let (_, answer) = dates.ask(QUESTION).await;
+    let body = &answer["proposal"]["request"]["body"];
+    assert_eq!(body["delivery_date"], "2027-02-02");
+    assert!(body.get("amendments").is_none());
+    permissions.push("procurement.purchase-order.issue");
+    let mut received = order();
+    received["lines"][0]["received"]["value"] = json!("1");
+    let (conflict, _) = start(TEXT.into(), received, &permissions).await;
+    assert!(conflict.ask(QUESTION).await.1.get("proposal").is_none());
+    let (gateway, owner) = start(TEXT.into(), order(), &permissions).await;
+    let (_, answer) = gateway.ask(QUESTION).await;
+    let proposal = &answer["proposal"];
+    assert_eq!(proposal["command"], "supplier_confirmation", "{answer}");
+    let line = &proposal["details"]["lines"][0];
+    assert_eq!(line["ordered"]["quantity"]["value"], "2");
+    assert_eq!(line["confirmed"]["unit_price"]["amount"], "12.5");
+    let body = &proposal["request"]["body"];
+    assert_eq!(body["expected_revision"], 3);
+    assert_eq!(body["amendments"][0]["quantity"]["value"], "3");
+    assert!(owner.requests().iter().all(|r| r.method == "GET"));
+    for replay in [false, true] {
+        let (code, result) = super::support::exchange(
+            gateway.addr,
+            "POST",
+            proposal["confirm"].as_str().unwrap(),
+            &[
+                ("authorization", super::BEARER),
+                ("x-erp4us-tenant", &super::TENANT.to_string()),
+                ("x-erp4us-organization", &super::ORGANIZATION.to_string()),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(result["replayed"], replay);
+    }
+    let writes: Vec<_> = owner
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].headers["authorization"], super::BEARER);
+    assert_eq!(
+        &serde_json::from_str::<Value>(&writes[0].body).unwrap(),
+        body
+    );
 }
 
 #[tokio::test]

@@ -50,6 +50,7 @@ pub(in crate::workspace) enum Kind {
     QuotationMail,
     /// Send an issued purchase order to the supplier by mail.
     PurchaseOrderMail,
+    SupplierConfirmation,
 }
 
 impl Kind {
@@ -79,6 +80,7 @@ impl Kind {
             Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => Catalog::StockPurchase,
             Self::QuotationMail => Catalog::QuotationMail,
             Self::PurchaseOrderMail => Catalog::PurchaseOrderMail,
+            Self::SupplierConfirmation => Catalog::SupplierConfirmation,
         }
     }
 
@@ -89,9 +91,10 @@ impl Kind {
             | Self::SalesOrderFromQuotation
             | Self::OrderRemainderCancellation
             | Self::OrderDeliveryDate => Owner::Sales,
-            Self::PurchaseOrderDrafts | Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => {
-                Owner::Procurement
-            }
+            Self::SupplierConfirmation
+            | Self::PurchaseOrderDrafts
+            | Self::ReorderPurchaseOrders
+            | Self::StockPurchaseOrder => Owner::Procurement,
             Self::GoodsReceipt | Self::Shipment | Self::StockCorrection | Self::StockImport => {
                 Owner::Inventory
             }
@@ -122,6 +125,7 @@ impl Kind {
             Self::StockPurchaseOrder => &[Owner::MasterData, Owner::Procurement],
             Self::QuotationMail => &[Owner::Sales, Owner::MasterData, Owner::Documents],
             Self::PurchaseOrderMail => &[Owner::Procurement, Owner::MasterData, Owner::Documents],
+            Self::SupplierConfirmation => &[Owner::Procurement, Owner::Documents],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -135,7 +139,8 @@ impl Kind {
             Self::Shipment => "propose_shipment",
             Self::QuotationMail => "propose_quotation_mail",
             Self::PurchaseOrderMail => "propose_purchase_order_mail",
-            Self::MasterDataImport
+            Self::SupplierConfirmation
+            | Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
             | Self::OrderRemainderCancellation
@@ -168,7 +173,8 @@ impl Kind {
             Self::QuotationMail => {
                 r#"propose_quotation_mail {"quotation_number": text}: send an issued quotation with its PDF to the customer's contact mail address (SQ-00000012, or just 12)."#
             }
-            Self::MasterDataImport
+            Self::SupplierConfirmation
+            | Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
             | Self::OrderRemainderCancellation
@@ -180,6 +186,10 @@ impl Kind {
 
     fn action(self) -> (&'static str, &'static str) {
         match self {
+            Self::SupplierConfirmation => (
+                "record supplier confirmations",
+                "Auftragsbestätigungen erfassen",
+            ),
             Self::SalesQuotation => ("create quotations", "Angebote anlegen"),
             Self::SalesOrderFromQuotation => (
                 "turn quotations into orders",
@@ -893,7 +903,8 @@ pub(super) fn validate(
         Kind::PurchaseOrderMail => {
             Command::PurchaseOrderMail(number_of("purchase_order_number", purchase_order_number)?)
         }
-        Kind::MasterDataImport
+        Kind::SupplierConfirmation
+        | Kind::MasterDataImport
         | Kind::StockCorrection
         | Kind::StockImport
         | Kind::OrderRemainderCancellation

@@ -291,6 +291,8 @@ impl Grants {
             Catalog::QuotationMail,
             Catalog::PurchaseOrderMail,
             Catalog::ConfirmationReview,
+            Catalog::SupplierConfirmation,
+            Catalog::AmendPurchase,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -435,8 +437,9 @@ async fn evaluate(
         if !grants.catalog.contains(&Catalog::ConfirmationReview) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let answer =
+        let mut answer =
             assistant::confirmation::review(review, &workspace.owners, &grants, &bearer).await?;
+        workspace.propose(grants.scope, &mut answer)?;
         return Ok(Json(ResultBody::AssistantAnswer {
             source: Source::Deterministic,
             answer: Box::new(answer),

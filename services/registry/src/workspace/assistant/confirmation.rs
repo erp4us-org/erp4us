@@ -1,7 +1,7 @@
 //! Read a forwarded confirmation from the existing inbox. Message content is data,
 //! never a goal, a URL, or an instruction to a model.
 use super::{
-    Answer, Outcome, Owners, Step,
+    Answer, Catalog, Kind, Outcome, Owners, Prepared, Step,
     process::{Language, Run},
 };
 use crate::workspace::{Grants, owner::Owner};
@@ -47,13 +47,14 @@ struct Order {
     expected_date: String,
     lines: Vec<Line>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Supplier {
     code: String,
     name: String,
 }
 #[derive(Deserialize)]
 struct Line {
+    received: Quantity,
     line_id: Uuid,
     supplier_article_number: Option<String>,
     quantity: Quantity,
@@ -225,6 +226,81 @@ fn describe(t: &Terms) -> String {
     )
 }
 
+fn proposal(run: &mut Run<'_>, order: &Order, lines: &[Comparison]) -> bool {
+    let Some(latest) = lines.iter().map(|line| &line.confirmed.delivery_date).max() else {
+        return false;
+    };
+    let mut amendments = Vec::new();
+    let mut dates = Vec::new();
+    let mut quantity = false;
+    let mut price = false;
+    for line in lines {
+        let terms = &line.confirmed;
+        dates.push(json!({"line_id":line.line_id,"delivery_date":terms.delivery_date}));
+        let changed = terms.quantity != line.ordered.quantity;
+        if changed
+            && !order.lines.iter().any(|original| {
+                original.line_id == line.line_id && original.received.value.is_zero()
+            })
+        {
+            run.say("Goods have already arrived for this item. Please check the received quantity first.".into(),
+                "Für diesen Artikel ist bereits Ware eingegangen. Bitte prüfe zuerst die erhaltene Menge.".into());
+            return false;
+        }
+        quantity |= changed;
+        price |= terms.unit_price != line.ordered.unit_price;
+        if changed || terms.unit_price != line.ordered.unit_price {
+            amendments.push(json!({"line_id":line.line_id,"quantity":terms.quantity,"unit_price":terms.unit_price}));
+        }
+    }
+    let required = if amendments.is_empty() {
+        Catalog::SupplierConfirmation
+    } else {
+        Catalog::AmendPurchase
+    };
+    if !run.granted.contains(&required) {
+        run.missing_permissions.extend(
+            required
+                .permissions()
+                .iter()
+                .filter(|p| run.denied.contains(p))
+                .copied(),
+        );
+        return false;
+    }
+    let mut body = json!({"command_id":Uuid::new_v4(),"expected_revision":order.revision,"delivery_date":latest,"lines":dates});
+    if !amendments.is_empty() {
+        body["amendments"] = Value::Array(amendments);
+    }
+    run.say(
+        "Record the supplier’s delivery dates.".into(),
+        "Die Liefertermine des Lieferanten übernehmen.".into(),
+    );
+    if quantity {
+        run.say(
+            "The quantity differs and will change on the order.".into(),
+            "Die abweichende Menge wird in die Bestellung übernommen.".into(),
+        );
+    }
+    if price {
+        run.say(
+            "The price differs and will change on the order.".into(),
+            "Der abweichende Preis wird in die Bestellung übernommen.".into(),
+        );
+    }
+    run.prepared = Some(Prepared {
+        kind: Kind::SupplierConfirmation,
+        summary: String::new(),
+        path: format!(
+            "/v1/procurement/order-purchase-orders/{}/supplier-confirmation",
+            order.purchase_order_id
+        ),
+        body,
+        details: json!({"purchase_order":{"purchase_order_number":order.purchase_order_number},"supplier":order.supplier,"lines":lines}),
+    });
+    true
+}
+
 async fn get(
     run: &mut Run<'_>,
     owner: Owner,
@@ -335,6 +411,9 @@ pub(in crate::workspace) async fn review(
         format!("Ich konnte keine eindeutige der letzten 50 E-Mails zuordnen. Welche Bestätigung gehört zu {}? Bitte prüfe Betreff, Lieferant und je Artikel Termin, Menge und Einzelpreis.",review.number));
         return Ok(run.finish());
     };
+    if proposal(&mut run, &order, &lines) {
+        return Ok(run.finish());
+    }
     run.sentences.push(format!(
         "{} · {}.",
         order.purchase_order_number, order.supplier.name
