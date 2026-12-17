@@ -136,11 +136,14 @@ async fn allocate(
             .session(&mut *session)
             .await?;
     }
-    let record = doc! {
+    let mut record = doc! {
         "_id": line_key, "stock": stock_key, "requested": requested,
         "reserved": reserved, "outstanding": outstanding, "schemaVersion": 1,
         "createdAt": DateTime::now(), "actor": "inventory.local-fixture",
     };
+    if let Some(version) = balance.as_ref().and_then(|row| row.get("articleVersion")) {
+        record.insert("articleVersion", version.clone());
+    }
     reservations
         .insert_one(record)
         .session(session)

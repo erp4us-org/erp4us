@@ -801,6 +801,16 @@ async fn book(
             balance
         }
     };
+    if let Some(stored) = balance.get("articleVersion") {
+        let version: ArticleVersion = bson::from_bson(stored.clone()).map_err(Error::custom)?;
+        if line
+            .article_version
+            .as_ref()
+            .is_some_and(|ordered| ordered != &version)
+        {
+            return Err(reject(Rejected::Conflict));
+        }
+    }
     let served = serve(
         session,
         db,
