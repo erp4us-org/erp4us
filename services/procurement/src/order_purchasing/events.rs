@@ -179,7 +179,13 @@ contract!(
     "procurement",
     "purchase-order",
     "amended",
-    |event| event.0.revision >= 3 && event.0.validate().is_ok()
+    |event| event.0.revision >= 3
+        && event.0.validate().is_ok()
+        && event
+            .0
+            .lines
+            .iter()
+            .all(|line| line.quantity.0 <= 1_000_000)
 );
 
 contract!(
@@ -661,6 +667,16 @@ mod tests {
         );
         let receipt = decode::<PurchaseReceiptRecorded>(recorded).unwrap();
         assert_eq!(receipt.payload.lines[0].received_total, Pieces(1));
+    }
+
+    #[test]
+    fn amendments_fit_the_receiving_warehouse_contract() {
+        let mut order = issued_payload();
+        order.revision = 3;
+        order.lines[0].quantity = Pieces(1_000_000);
+        assert!(PurchaseOrderAmended(order.clone()).validate().is_ok());
+        order.lines[0].quantity = Pieces(1_000_001);
+        assert!(PurchaseOrderAmended(order).validate().is_err());
     }
 
     #[test]

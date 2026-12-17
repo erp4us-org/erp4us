@@ -372,10 +372,28 @@ impl PurchaseFact {
             Self::Issued { .. } => "issued",
             Self::Cancelled { .. } => "cancelled",
         };
-        doc! {
+        let mut intent = doc! {
             "kind": kind, "purchaseOrderId": self.purchase_order_id().to_string(),
             "revision": self.revision(),
+        };
+        // A redelivery of an amendment must describe exactly the same expected stock.
+        if let Self::Issued {
+            amended: true,
+            number,
+            sales_order_id,
+            expected_date,
+            lines,
+            ..
+        } = self
+        {
+            intent.insert("number", number);
+            intent.insert("salesOrderId", sales_order_id.map(|id| id.to_string()));
+            intent.insert("expectedDate", expected_date);
+            intent.insert("lines", lines.iter().map(|(id, sku, version, pieces)| {
+                doc! {"id": id.to_string(), "sku": sku, "version": version, "pieces": pieces}
+            }).collect::<Vec<_>>());
         }
+        intent
     }
 }
 
@@ -435,8 +453,15 @@ async fn apply_once(
         (_, Some(record)) if record.revision >= fact.revision() => Applied::Ignored,
         (PurchaseFact::Issued { amended: true, .. }, Some(mut record)) => {
             record.amend(fact)?;
+            // Keep receipt outbox entries, including their publication metadata, untouched.
+            let set = doc! {
+                "revision": record.revision, "expectedDate": record.expected_date,
+                "lines": bson::to_bson(&record.lines).map_err(Error::custom)?,
+                "state": bson::to_bson(&record.state).map_err(Error::custom)?,
+                "updatedAt": DateTime::now(),
+            };
             orders(db)
-                .replace_one(doc! {"_id":&key}, record)
+                .update_one(doc! {"_id": &key}, doc! {"$set": set})
                 .session(&mut *session)
                 .await?;
             Applied::Applied
@@ -1115,6 +1140,14 @@ mod tests {
                 count,
             )],
         };
+        let mut changed = order.clone();
+        assert_ne!(amendment(2).intent(), amendment(3).intent());
+        changed.state = OrderState::Cancelled;
+        changed.cancellation = Some(Cancellation {
+            reason: "Cancelled".into(),
+            message_id: Uuid::from_u128(8),
+        });
+        assert!(changed.amend(&amendment(5)).is_err());
         let mut changed = order.clone();
         assert!(changed.amend(&amendment(1)).is_err());
         changed.amend(&amendment(2)).unwrap();
