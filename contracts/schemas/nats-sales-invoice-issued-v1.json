@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "nats-envelope-v1.json",
+  "required": ["tenantId", "organizationId", "actor"],
+  "properties": {
+    "messageType": {"pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.sales\\.event\\.invoice\\.issued\\.v1$"},
+    "protocolVersion": {"const": "1.0.0"},
+    "schemaVersion": {"const": "1.0.0"},
+    "sourceService": {"const": "erp4us.sales"},
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["invoiceId", "orderId"],
+      "properties": {
+        "invoiceId": {"$ref": "nats-envelope-v1.json#/$defs/id"},
+        "orderId": {"$ref": "nats-envelope-v1.json#/$defs/id"}
+      }
+    }
+  }
+}

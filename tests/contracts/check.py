@@ -843,6 +843,8 @@ def check_sales_values(sales):
     api_validator(sales, "IssueInvoice", path=path).validate(invoice["issue"])
     api_validator(sales, "Invoice", path=path).validate(invoice["invoice"])
     api_validator(sales, "RecordPayment", path=path).validate(invoice["payment"])
+    for event in ("sales-invoice-issued-v1.json", "sales-payment-recorded-v1.json"):
+        validator("nats-" + event).validate(load(ROOT / "examples/nats" / event))
 
 
 def check_sales_order_changes(sales):

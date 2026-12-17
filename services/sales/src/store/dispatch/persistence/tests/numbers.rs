@@ -160,6 +160,23 @@ async fn concurrent_invoice_commands_bill_a_delivery_once() {
             .len(),
         1
     );
+    use crate::delivery::BillingEvent;
+    let issue = orders.pending_billing().await.unwrap().unwrap();
+    let BillingEvent::Issued(event) = &issue.event else {
+        panic!("expected issuance before payment")
+    };
+    assert_eq!(event.payload.invoice_id, saved.id);
+    let retry = orders.pending_billing().await.unwrap().unwrap();
+    assert!(
+        matches!(retry.event, BillingEvent::Issued(ref e) if e.message_id == event.message_id && e.timestamp == event.timestamp)
+    );
+    orders.mark_billing_sent(&issue).await.unwrap();
+    let payment = orders.pending_billing().await.unwrap().unwrap();
+    assert!(
+        matches!(payment.event, BillingEvent::Recorded(ref e) if e.payload.invoice_id == saved.id)
+    );
+    orders.mark_billing_sent(&payment).await.unwrap();
+    assert!(orders.pending_billing().await.unwrap().is_none());
     db.drop().await.unwrap();
 }
 

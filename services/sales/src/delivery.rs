@@ -139,14 +139,14 @@ pub(crate) struct OrderCancelled {
     pub lines: Vec<OrderLine>,
 }
 
-macro_rules! order_contract {
-    ($name:ty, $action:literal, $version:literal, $support:literal, |$payload:ident| $valid:expr) => {
+macro_rules! sales_contract {
+    ($name:ty, $resource:literal, $action:literal, $version:literal, $support:literal, |$payload:ident| $valid:expr) => {
         impl Contract for $name {
             const ROUTE: Route<'static> = Route {
                 layer: Layer::Business,
                 domain: "sales",
                 kind: Kind::Event,
-                resource: "order",
+                resource: $resource,
                 action: $action,
             };
             const SCHEMA_VERSION: &'static str = $version;
@@ -159,28 +159,91 @@ macro_rules! order_contract {
                 if $valid {
                     Ok(())
                 } else {
-                    Err(Error::InvalidEnvelope(concat!("sales order ", $action)))
+                    Err(Error::InvalidEnvelope(concat!(
+                        "sales ", $resource, " ", $action
+                    )))
                 }
             }
         }
     };
 }
 
-order_contract!(OrderConfirmed, "confirmed", "2.0.0", "=2.0.0", |event| {
-    event.0.valid()
-});
-order_contract!(OrderChanged, "changed", "1.0.0", "=1.0.0", |event| event
-    .0
-    .valid()
-    && event.0.revision >= 3);
-order_contract!(OrderCancelled, "cancelled", "1.0.0", "=1.0.0", |event| {
-    let reason = event.reason.trim();
-    !event.order_id.is_nil()
-        && event.revision >= 3
-        && reason == event.reason
-        && (1..=500).contains(&reason.chars().count())
-        && valid_lines(&event.lines)
-});
+sales_contract!(
+    OrderConfirmed,
+    "order",
+    "confirmed",
+    "2.0.0",
+    "=2.0.0",
+    |event| event.0.valid()
+);
+sales_contract!(
+    OrderChanged,
+    "order",
+    "changed",
+    "1.0.0",
+    "=1.0.0",
+    |event| event.0.valid() && event.0.revision >= 3
+);
+sales_contract!(
+    OrderCancelled,
+    "order",
+    "cancelled",
+    "1.0.0",
+    "=1.0.0",
+    |event| {
+        let reason = event.reason.trim();
+        !event.order_id.is_nil()
+            && event.revision >= 3
+            && reason == event.reason
+            && (1..=500).contains(&reason.chars().count())
+            && valid_lines(&event.lines)
+    }
+);
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InvoiceIssued {
+    pub invoice_id: Uuid,
+    pub order_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PaymentRecorded {
+    pub invoice_id: Uuid,
+    pub payment_id: Uuid,
+}
+
+sales_contract!(
+    InvoiceIssued,
+    "invoice",
+    "issued",
+    "1.0.0",
+    "=1.0.0",
+    |event| !event.invoice_id.is_nil() && !event.order_id.is_nil()
+);
+sales_contract!(
+    PaymentRecorded,
+    "payment",
+    "recorded",
+    "1.0.0",
+    "=1.0.0",
+    |event| !event.invoice_id.is_nil() && !event.payment_id.is_nil()
+);
+
+pub(crate) enum BillingEvent {
+    Issued(Envelope<InvoiceIssued>),
+    Recorded(Envelope<PaymentRecorded>),
+}
+
+impl BillingEvent {
+    async fn publish(&self, jetstream: &JetStream) -> Result<(), Error> {
+        match self {
+            Self::Issued(event) => jetstream.publish(event).await.map(drop),
+            Self::Recorded(event) => jetstream.publish(event).await.map(drop),
+        }
+    }
+}
 
 /// A stored outbox envelope, in whichever Sales order event it holds.
 pub(crate) enum Outgoing {
@@ -321,7 +384,24 @@ pub(crate) fn envelope<T: Contract>(
     payload: T,
     traceparent: Option<String>,
 ) -> Result<Envelope<T>, Error> {
-    let message_id = Uuid::new_v4();
+    dated_envelope(
+        scope,
+        payload,
+        traceparent,
+        Uuid::new_v4(),
+        OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|_| Error::InvalidEnvelope("timestamp"))?,
+    )
+}
+
+pub(crate) fn dated_envelope<T: Contract>(
+    scope: IdentityScope,
+    payload: T,
+    traceparent: Option<String>,
+    message_id: Uuid,
+    timestamp: String,
+) -> Result<Envelope<T>, Error> {
     let schema = Version::parse(T::SCHEMA_VERSION).map_err(|_| Error::InvalidContract)?;
     let event = Envelope {
         message_id,
@@ -330,9 +410,7 @@ pub(crate) fn envelope<T: Contract>(
         schema_version: schema,
         service_version: Version::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|_| Error::InvalidContract)?,
-        timestamp: OffsetDateTime::now_utc()
-            .format(&Rfc3339)
-            .map_err(|_| Error::InvalidEnvelope("timestamp"))?,
+        timestamp,
         source_service: SOURCE.into(),
         tenant_id: Some(scope.tenant),
         organization_id: Some(scope.organization),
@@ -404,6 +482,17 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
                     .map_err(|_| Stage::Timeout)?
                     .map_err(|_| Stage::Publish)?;
                 partial::mark_sent(&orders, &pending)
+                    .await
+                    .map_err(|_| Stage::Mark)?;
+                sent = true;
+            }
+            if let Some(pending) = orders.pending_billing().await.map_err(|_| Stage::Read)? {
+                timeout(PUBLISH_TIMEOUT, pending.event.publish(&jetstream))
+                    .await
+                    .map_err(|_| Stage::Timeout)?
+                    .map_err(|_| Stage::Publish)?;
+                orders
+                    .mark_billing_sent(&pending)
                     .await
                     .map_err(|_| Stage::Mark)?;
                 sent = true;
