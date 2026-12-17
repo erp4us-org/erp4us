@@ -1,0 +1,192 @@
+//! EN 16931 Cross Industry Invoice, using the ZUGFeRD EN 16931 profile.
+use super::{Letterhead, invoice::Invoice, parse_date};
+use erp4us_values::Decimal;
+
+fn text(value: &str) -> Option<String> {
+    if value.trim().is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
+    {
+        return None;
+    }
+    Some(
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    )
+}
+
+fn date(value: &str) -> Option<String> {
+    let day = value.get(..10)?;
+    parse_date(day)?;
+    Some(format!(
+        r#"<udt:DateTimeString format="102">{}</udt:DateTimeString>"#,
+        day.replace('-', "")
+    ))
+}
+
+fn category(rate: Decimal) -> &'static str {
+    if rate == Decimal::ZERO { "Z" } else { "S" }
+}
+
+fn address(street: &str, postal_code: &str, city: &str, country: &str) -> Option<String> {
+    Some(format!(
+        r#"<ram:PostalTradeAddress>
+        <ram:PostcodeCode>{}</ram:PostcodeCode>
+        <ram:LineOne>{}</ram:LineOne>
+        <ram:CityName>{}</ram:CityName>
+        <ram:CountryID>{}</ram:CountryID>
+      </ram:PostalTradeAddress>"#,
+        text(postal_code)?,
+        text(street)?,
+        text(city)?,
+        text(country)?
+    ))
+}
+
+pub(crate) fn render(invoice: &Invoice, seller: &Letterhead) -> Option<String> {
+    let mut xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100"
+ xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100"
+ xmlns:udt="urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100">
+  <rsm:ExchangedDocumentContext>
+    <ram:GuidelineSpecifiedDocumentContextParameter>
+      <ram:ID>urn:cen.eu:en16931:2017</ram:ID>
+    </ram:GuidelineSpecifiedDocumentContextParameter>
+  </rsm:ExchangedDocumentContext>
+  <rsm:ExchangedDocument>
+    <ram:ID>{}</ram:ID>
+    <ram:TypeCode>380</ram:TypeCode>
+    <ram:IssueDateTime>{}</ram:IssueDateTime>
+  </rsm:ExchangedDocument>
+  <rsm:SupplyChainTradeTransaction>
+"#,
+        text(&invoice.invoice_number)?,
+        date(&invoice.issued_at)?
+    );
+    for (index, line) in invoice.lines.iter().enumerate() {
+        // The net price is for the billed lot. Its basis preserves the exact apportioned
+        // discounts and rounding even for a fractional price per piece.
+        xml.push_str(&format!(r#"    <ram:IncludedSupplyChainTradeLineItem>
+      <ram:AssociatedDocumentLineDocument><ram:LineID>{position}</ram:LineID></ram:AssociatedDocumentLineDocument>
+      <ram:SpecifiedTradeProduct><ram:Name>{name}</ram:Name></ram:SpecifiedTradeProduct>
+      <ram:SpecifiedLineTradeAgreement>
+        <ram:NetPriceProductTradePrice>
+          <ram:ChargeAmount>{net}</ram:ChargeAmount>
+          <ram:BasisQuantity unitCode="C62">{quantity}</ram:BasisQuantity>
+        </ram:NetPriceProductTradePrice>
+      </ram:SpecifiedLineTradeAgreement>
+      <ram:SpecifiedLineTradeDelivery>
+        <ram:BilledQuantity unitCode="C62">{quantity}</ram:BilledQuantity>
+      </ram:SpecifiedLineTradeDelivery>
+      <ram:SpecifiedLineTradeSettlement>
+        <ram:ApplicableTradeTax>
+          <ram:TypeCode>VAT</ram:TypeCode>
+          <ram:CategoryCode>{code}</ram:CategoryCode>
+          <ram:RateApplicablePercent>{rate}</ram:RateApplicablePercent>
+        </ram:ApplicableTradeTax>
+        <ram:SpecifiedTradeSettlementLineMonetarySummation>
+          <ram:LineTotalAmount>{net}</ram:LineTotalAmount>
+        </ram:SpecifiedTradeSettlementLineMonetarySummation>
+      </ram:SpecifiedLineTradeSettlement>
+    </ram:IncludedSupplyChainTradeLineItem>
+"#,position=index+1,name=text(&line.name)?,net=line.net.amount(),quantity=line.quantity.value,
+            code=category(line.vat_percent),rate=line.vat_percent));
+    }
+    let days = invoice
+        .delivery_notes
+        .iter()
+        .map(|note| note.shipped_at.as_str());
+    let end = date(days.clone().max()?)?;
+    let from = &seller.address;
+    let to = &invoice.customer.profile.address;
+    xml.push_str(&format!(r#"    <ram:ApplicableHeaderTradeAgreement>
+      <ram:SellerTradeParty>
+        <ram:Name>{}</ram:Name>
+        {}
+        <ram:SpecifiedTaxRegistration><ram:ID schemeID="VA">{}</ram:ID></ram:SpecifiedTaxRegistration>
+      </ram:SellerTradeParty>
+      <ram:BuyerTradeParty>
+        <ram:Name>{}</ram:Name>
+        {}
+      </ram:BuyerTradeParty>
+    </ram:ApplicableHeaderTradeAgreement>
+    <ram:ApplicableHeaderTradeDelivery>
+      <ram:ActualDeliverySupplyChainEvent>
+        <ram:OccurrenceDateTime>{end}</ram:OccurrenceDateTime>
+      </ram:ActualDeliverySupplyChainEvent>
+    </ram:ApplicableHeaderTradeDelivery>
+    <ram:ApplicableHeaderTradeSettlement>
+      <ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>
+"#,text(&seller.legal_name)?,address(&from.street,&from.postal_code,&from.city,&from.country)?,
+        text(seller.vat_id.as_deref()?)?,text(invoice.customer.name())?,
+        address(&to.street,&to.postal_code,&to.city,&to.country)?));
+    for tax in &invoice.taxes {
+        xml.push_str(&format!(
+            r#"      <ram:ApplicableTradeTax>
+        <ram:CalculatedAmount>{}</ram:CalculatedAmount>
+        <ram:TypeCode>VAT</ram:TypeCode>
+        <ram:BasisAmount>{}</ram:BasisAmount>
+        <ram:CategoryCode>{}</ram:CategoryCode>
+        <ram:RateApplicablePercent>{}</ram:RateApplicablePercent>
+      </ram:ApplicableTradeTax>
+"#,
+            tax.amount.amount(),
+            tax.taxable.amount(),
+            category(tax.percent),
+            tax.percent
+        ));
+    }
+    xml.push_str(&format!(
+        r#"      <ram:BillingSpecifiedPeriod>
+        <ram:StartDateTime>{start}</ram:StartDateTime>
+        <ram:EndDateTime>{end}</ram:EndDateTime>
+      </ram:BillingSpecifiedPeriod>
+      <ram:SpecifiedTradePaymentTerms>
+        <ram:DueDateDateTime>{due}</ram:DueDateDateTime>
+      </ram:SpecifiedTradePaymentTerms>
+      <ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+        <ram:LineTotalAmount>{net}</ram:LineTotalAmount>
+        <ram:TaxBasisTotalAmount>{net}</ram:TaxBasisTotalAmount>
+        <ram:TaxTotalAmount currencyID="EUR">{vat}</ram:TaxTotalAmount>
+        <ram:GrandTotalAmount>{total}</ram:GrandTotalAmount>
+        <ram:DuePayableAmount>{total}</ram:DuePayableAmount>
+      </ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+    </ram:ApplicableHeaderTradeSettlement>
+  </rsm:SupplyChainTradeTransaction>
+</rsm:CrossIndustryInvoice>
+"#,
+        start = date(days.min()?)?,
+        due = date(&invoice.due_date)?,
+        net = invoice.net.amount(),
+        vat = invoice.vat.amount(),
+        total = invoice.total.amount()
+    ));
+    Some(xml)
+}
+
+#[test]
+fn issued_invoice_matches_the_validated_xml_fixture() {
+    let example: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../contracts/examples/sales/invoice-v1.json"
+    ))
+    .unwrap();
+    let mut invoice: Invoice = serde_json::from_value(example["invoice"].clone()).unwrap();
+    let mut profile = super::letterhead_fixture();
+    let xml = render(&invoice, &profile).unwrap();
+    assert_eq!(
+        xml,
+        include_str!("../../../../contracts/examples/sales/invoice-en16931.xml")
+    );
+    invoice.lines[0].name = "A&B <test>".into();
+    assert!(
+        render(&invoice, &profile)
+            .unwrap()
+            .contains("A&amp;B &lt;test&gt;")
+    );
+    profile.vat_id = None;
+    assert!(render(&invoice, &profile).is_none());
+}
