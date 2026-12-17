@@ -175,6 +175,14 @@ def assistant_tools(supplier, foreign):
                             {"skus": skus, "sort": "sales_price", "limit": 1})
     assert status == 200 and table["total"] == 2, table
     assert [row["sku"] for row in table["rows"]] == [cheaper["sku"]]
+    status, _, table = call(f"{tools}/article_search", {"limit": 3})
+    assert status == 200 and len(table["rows"]) == 3 and table["total"] >= 3, table
+    status, _, table = call(f"{tools}/article_search",
+                            {"name_contains": "MOTOR", "kind": "bought_in_part", "skus": skus,
+                             "sort": "sales_price", "direction": "desc", "limit": 1})
+    assert status == 200 and table["total"] == 2 and table["rows"][0]["article_id"] == motor["id"], table
+    for wrong in ({"direction": "down"}, {"text": ""}, {"limit": 51}, {"name_contains": " "}):
+        assert call(f"{tools}/article_search", wrong)[0] == 422
     status, _, table = call(f"{tools}/article_search", {"text": "synthetic tool motor"})
     assert status == 200 and motor["sku"] in [row["sku"] for row in table["rows"]], table
 
