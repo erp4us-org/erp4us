@@ -118,6 +118,11 @@ def lifecycle(offer):
 def verify_scope(path, command):
     observer = token(subject="synthetic-quotation-observer")
     operator = token(subject="synthetic-quotation-operator")
+    tool = "/v1/assistant/tools/open_quotations"
+    status, _, table = sales(tool, {}, bearer=observer)
+    assert status == 200 and any(path.endswith(row["quotation_id"]) for row in table["rows"]), table
+    assert sales(tool, {}, bearer=token(subject="synthetic-sales-observer"))[0] == 403
+    assert sales(tool, {"status": "draft"}, bearer=observer)[0] == 422
     assert sales(path, bearer=None)[0] == 401
     assert sales(path, bearer=token(subject="synthetic-sales-observer"))[0] == 403
     assert sales(path, bearer=observer)[0] == 200
@@ -125,6 +130,7 @@ def verify_scope(path, command):
     assert sales(path + "/conversion", command, bearer=observer)[0] == 403
     for foreign in ((TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION)):
         assert sales(path, bearer=operator, scope=foreign)[0] == 404
+        assert sales(tool, {}, bearer=operator, scope=foreign)[2]["total"] == 0
         assert sales(path + "/accept", {"expected_revision": 3}, bearer=operator, scope=foreign)[0] == 404
         assert sales(path + "/conversion", command, bearer=operator, scope=foreign)[0] == 404
         assert sales(QUOTES, bearer=operator, scope=foreign)[2] == {"items": [], "next_after": None}
@@ -174,6 +180,8 @@ def verify_terminal_offers(offer, accepted_number):
     # Issued quotations by number, exactly or by its beginning, paged like the plain list.
     numbers = sorted({accepted_number, issued_decline["quotation_number"],
                       issued_expiry["quotation_number"]})
+    status, _, outstanding = sales("/v1/assistant/tools/open_quotations", {})
+    assert status == 200 and not set(numbers).intersection(row["quotation_number"] for row in outstanding["rows"])
     exact = sales(f"{QUOTES}?number={numbers[0]}")[2]["items"]
     assert [item["quotation_number"] for item in exact] == numbers[:1]
     assert sales(f"{QUOTES}?quotation_number={numbers[0]}")[2]["items"] == exact
