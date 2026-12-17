@@ -1615,6 +1615,28 @@ check_measured_planning_contract(yaml.safe_load(manufacturing_v2_path.read_text(
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
+preferences_path = ROOT / "openapi/registry-workspace-preferences-v1.yaml"
+validate_url(preferences_path.as_uri())
+preferences = yaml.safe_load(preferences_path.read_text())
+layout_change = api_validator(preferences, "Change")
+layout_example = preferences["components"]["schemas"]["Change"]["example"]
+layout_change.validate(layout_example)
+layout_key = api_validator(preferences, "ListKey")
+category_id, attribute_id = str(uuid4()), str(uuid4())
+for revision in (1, 999999999, 1000000000, 2147483647):
+    layout_key.validate(f"articles.{category_id}.{revision}")
+for key in ("unknown", "articles.foo.1", "articles.00000000-0000-0000-0000-000000000000.1",
+            f"articles.{category_id}.01", f"articles.{category_id}.0", f"articles.{category_id}.1.more",
+            f"articles.{category_id}.2147483648", f"articles.{category_id}.9999999999"):
+    assert not layout_key.is_valid(key)
+for columns in (layout_example["columns"], [], [attribute_id]):
+    layout_change.validate(layout_example | {"columns": columns})
+    api_validator(preferences, "Layout").validate({"revision": 1, "columns": columns})
+for invalid in ({"actor": str(uuid4())}, {"expected_revision": -1}, {"expected_revision": 2147483647},
+                {"columns": [attribute_id, attribute_id]},
+                {"columns": ["sku", "sku"]}, {"columns": ["a" * 65]}, {"columns": ["sku\n"]},
+                {"columns": ["price $"]}, {"columns": [f"field{i}" for i in range(65)]}):
+    assert not layout_change.is_valid(layout_example | invalid)
 validate_url((ROOT / "openapi/registry-workspace-proposals-v1.yaml").as_uri())
 access_path = ROOT / "openapi/registry-access-v1.yaml"
 validate_url(access_path.as_uri())

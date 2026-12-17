@@ -22,6 +22,10 @@ from observer_registry import TARGET, URL, call, master_data, registry, setup, s
 
 
 GOAL = "/v1/workspace/goals"
+LAYOUT = "/v1/workspace/preferences/"
+ARTICLE_LAYOUT = LAYOUT + "articles"
+PURCHASE_LAYOUT = LAYOUT + "purchase-orders.sales-stock"
+LIST_READER = "synthetic-list-reader"
 HEALTH = "/v1/admin/workspace-model-health"
 MODEL_STATUS = "/v1/admin/workspace-models"
 MODEL_ADMIN = "registry.workspace-model.admin"
@@ -206,6 +210,116 @@ def verify_article_search_owner(port):
     assert skus(search("Motro 48V")) == ["ZZ-MOTOR"]
     assert skus(search("ventil")) == ["ZZ-EXACT"]
     assert skus(search("zz-exa")) == ["ZZ-EXACT"]
+
+
+def verify_list_keys(port):
+    reader = {"subject": LIST_READER}
+    empty = {"expected_revision": 0, "columns": []}
+    for key in (
+        "articles", "article-history", "article-versions", "classification.candidates",
+        "classification.attributes", "partners", "documents", "sales-orders", "sales-orders.lines",
+        "sales-quotations", "sales-quotations.lines", "purchase-orders.issued", "purchase-orders.sales-stock",
+        "purchase-orders.lines", "goods-receipt", "goods-receipt.lines", "reorder", "warehouses",
+        "warehouse-stock", "warehouse-balances", "stock-run.balances", "stock-run.journal",
+        "stock-counts", "kanban.requests", "bom-revisions", "admin.roles", "admin.users",
+        "admin.directory-users", "admin.directory-organizations", "admin.scopes", "admin.services",
+        "admin.history", "admin.runtime", "admin.logs", "admin.databases", "admin.messaging", "admin.consumers",
+        "documents.files", "admin.health", "admin.log-window", "stock-threshold",
+        "supplier-prices", "planned-quotes", "sales-orders.fulfillment",
+    ):
+        path = LAYOUT + key
+        call(port, (200,), path, method="PUT", body=empty, **reader)
+        assert call(port, (200,), path, **reader)[1] == {"revision": 1, "columns": []}
+    defaults = ["status", "stock", "ordered", "price"]
+    reset = {"expected_revision": 1, "columns": defaults}
+    call(port, (200,), ARTICLE_LAYOUT, method="PUT", body=reset, **reader)
+    assert call(port, (200,), ARTICLE_LAYOUT, **reader)[1] == {"revision": 2, "columns": defaults}
+
+    category = f"articles.{uuid4()}"
+    attributes = [str(uuid4()), str(uuid4())]
+    path = LAYOUT + category + ".1"
+    for key in ("articles.not-a-uuid.1", "articles.00000000-0000-0000-0000-000000000000.1",
+                category + ".0", category + ".01", category + ".2147483648", category + ".1.other"):
+        call(port, (400,), LAYOUT + key, **reader)
+    for columns in (["status"], ["00000000-0000-0000-0000-000000000000"], attributes * 2):
+        call(port, (422,), path, method="PUT", body=empty | {"columns": columns}, **reader)
+    call(port, (200,), path, method="PUT", body=empty | {"columns": attributes}, **reader)
+    assert call(port, (200,), path, **reader)[1] == {"revision": 1, "columns": attributes}
+    call(port, (404,), LAYOUT + category + ".2", **reader)
+    call(port, (404,), LAYOUT + category + ".2147483647", **reader)
+    call(port, (404,), LAYOUT + f"articles.{uuid4()}.1", **reader)
+
+    # Neither a platform grant without membership nor a same-named company grant suffices.
+    for key, subject in (
+        (category + ".1", "synthetic-reader"), ("admin.roles", "synthetic-reader"),
+        ("admin.users", "synthetic-reader"), ("admin.services", "synthetic-service-operator"),
+        ("admin.runtime", "synthetic-tenant-admin"), ("admin.scopes", "synthetic-platform"),
+        ("sales-orders.lines", "synthetic-reader"), ("warehouse-stock", "synthetic-reader"),
+        ("supplier-prices", "synthetic-order-buyer"), ("sales-orders.fulfillment", "synthetic-order-buyer"),
+        ("planned-quotes", "synthetic-reader"), ("admin.log-window", "synthetic-tenant-admin"),
+    ):
+        call(port, (403,), LAYOUT + key, subject=subject)
+        call(port, (403,), LAYOUT + key, method="PUT", body=empty, subject=subject)
+    call(port, (403,), LAYOUT + "admin.logs", tenant=identity.OTHER_TENANT, **reader)
+    call(port, (403,), LAYOUT + "admin.scopes", organization=identity.OTHER_ORGANIZATION, **reader)
+
+
+def verify_list_preferences(port):
+    verify_list_keys(port)
+    create = {"expected_revision": 0, "columns": ["status", "stock", "images"]}
+
+    def save(status, body, path=ARTICLE_LAYOUT, **options):
+        return call(port, (status,), path, method="PUT", body=body, **options)[1]
+
+    for status, options in (
+        (401, {"subject": None}),
+        (400, {"tenant": "invalid"}),
+        (403, {"subject": "synthetic-editor"}),
+        (403, {"subject": "synthetic-reader", "tenant": identity.OTHER_TENANT}),
+        (403, {"subject": "synthetic-reader", "organization": identity.OTHER_ORGANIZATION}),
+    ):
+        call(port, (status,), ARTICLE_LAYOUT, **options)
+        save(status, create, **options)
+    save(403, create, PURCHASE_LAYOUT, subject="synthetic-reader")
+    save(400, create, "/v1/workspace/preferences/unregistered")
+    for body in (create | {"actor": identity.ACTOR}, create | {"tenant_id": identity.OTHER_TENANT},
+                 create | {"columns": ["stock", "stock"]}, create | {"columns": ["$set"]},
+                 create | {"columns": ["0invalid"]}, create | {"columns": ["a" * 65]},
+                 create | {"columns": [f"field{i}" for i in range(65)]},
+                 create | {"expected_revision": -1}, create | {"expected_revision": 2147483647},
+                 [0, ["stock"]]):
+        save(422, body)
+    save(413, create | {"columns": ["x" * 8192]})
+    save(409, create | {"expected_revision": 1})
+    call(port, (404,), ARTICLE_LAYOUT)
+    assert save(200, create) == {"revision": 1, "columns": create["columns"]}
+    save(409, create)
+
+    # Each dimension of the scope is independent, even when both grants are valid.
+    for scope in ({"subject": "synthetic-reader"}, {"tenant": identity.OTHER_TENANT},
+                  {"organization": identity.OTHER_ORGANIZATION}):
+        call(port, (404,), ARTICLE_LAYOUT, **scope)
+        save(409, create | {"expected_revision": 1}, **scope)
+        save(200, create | {"columns": ["price"]}, **scope)
+    buyer = {"subject": "synthetic-order-buyer"}
+    save(200, create, **buyer)
+    save(200, create | {"columns": ["supplier"]}, PURCHASE_LAYOUT, **buyer)
+    assert call(port, (200,), PURCHASE_LAYOUT, **buyer)[1]["columns"] == ["supplier"]
+    assert call(port, (200,), ARTICLE_LAYOUT, **buyer)[1]["columns"] == create["columns"]
+
+    # Two devices edit the same revision. Only the winner's choice survives restart.
+    def edit(columns):
+        return call(port, (200, 409), ARTICLE_LAYOUT, method="PUT",
+                    body={"expected_revision": 1, "columns": columns})
+
+    choices = (["status", "ordered"], ["stock", "price"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(edit, choices))
+    assert sorted(status for status, _ in results) == [200, 409]
+    saved, = [body for status, body in results if status == 200]
+    assert saved["revision"] == 2 and saved["columns"] in choices
+    assert call(port, (200,), ARTICLE_LAYOUT)[1] == saved
+    return saved
 
 
 def verify_article_search_registry(port):
@@ -1232,8 +1346,7 @@ def verify_https(file, config, env, article, by_name, stock_path):
         assert len(seen) == 12 and json.loads(ledger.read_text())["pending"] == 1
 
 
-def exercise(uris, mongo, internal, directory):
-    env = setup(directory, uris["registry"])
+def workspace_policy(env):
     policy_path = Path(env["ERP4US_IDENTITY_POLICY"])
     policy = json.loads(policy_path.read_text())
     writer = policy["principals"]["synthetic-writer"]
@@ -1253,7 +1366,28 @@ def exercise(uris, mongo, internal, directory):
         identity.grant(identity.TENANT, identity.ORGANIZATION, "read")
     ]
     policy["principals"]["synthetic-reader"]["grants"][0]["permissions"].append(MODEL_ADMIN)
+    policy["principals"][LIST_READER] = {
+        "actor_id": str(uuid4()),
+        "platform_permissions": ["platform.services.read", "platform.runtime.read", "platform.logs.read",
+                                 "platform.database.read", "platform.nats.read", "platform.health.read"],
+        "grants": [{"tenant_id": identity.TENANT, "organization_id": identity.ORGANIZATION, "permissions": [
+            "master-data.article.read", "master-data.classification.read", "master-data.partner.read",
+            "master-data.identity-directory.read", "registry.users.manage", "documents.document.read",
+            "documents.directory.read", "sales.order.read", "sales.quotation.read", "procurement.purchase-order.read",
+            "inventory.reservation.read", "inventory.warehouse.read", "inventory.warehouse-stock.read",
+            "inventory.warehouse-stock.directory.read", "inventory.warehouse-stock.journal.read",
+            "inventory.warehouse-stock.count.read", "inventory.kanban.read", "manufacturing.plan.read",
+            "inventory.stock-threshold.read", "master-data.supplier-catalog.read",
+            "procurement.supplier-quote-draft.read", "procurement.proposal.read",
+        ]}],
+    }
     policy_path.write_text(json.dumps(policy))
+    return policy, companies
+
+
+def exercise(uris, mongo, internal, directory):
+    env = setup(directory, uris["registry"])
+    policy, companies = workspace_policy(env)
     inventory = TARGET / "debug" / "inventory"
     env |= {
         "INVENTORY_MONGO_URI": uris["inventory"],
@@ -1297,6 +1431,7 @@ def exercise(uris, mongo, internal, directory):
         by_name = call(article_port, (200,), NAME)[1]
         with registry(env) as (port, _):
             call(port, (404,), GOAL, method="POST")
+            saved_layout = verify_list_preferences(port)
             assert model_status(port) == {
                 "configuration_management": "operator_file_restart",
                 "configuration_file": "not_configured", "effective": None,
@@ -1306,6 +1441,7 @@ def exercise(uris, mongo, internal, directory):
         file.write_text(json.dumps(config))
         workspace_env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}
         with registry(workspace_env) as (port, _):
+            assert call(port, (200,), ARTICLE_LAYOUT)[1] == saved_layout
             verify_health(port, "disabled")
             assert model_status(port)["effective"] is None
             call(port, (409,), MODEL_POLICY)

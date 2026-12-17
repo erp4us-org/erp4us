@@ -4,6 +4,7 @@ mod access;
 mod bundle;
 mod lifecycle;
 mod notifications;
+mod preferences;
 mod store;
 mod workspace;
 
@@ -110,6 +111,17 @@ fn denial_status(denial: Denial) -> StatusCode {
         Denial::InvalidScope => StatusCode::BAD_REQUEST,
         Denial::Forbidden => StatusCode::FORBIDDEN,
     }
+}
+
+fn scope_header(headers: &HeaderMap, name: &str) -> Option<Uuid> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Uuid::try_parse(value)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == value)
 }
 
 async fn request_json<T: DeserializeOwned>(request: Request) -> Result<T, StatusCode> {
@@ -286,6 +298,7 @@ async fn main() -> io::Result<()> {
         access.start().await?;
     }
     let workspace = workspace::load(registry.auth.clone(), &database, access.clone())?;
+    let preferences = preferences::routes(registry.auth.clone(), &database);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
     let signal = ShutdownSignal::install()?;
@@ -312,6 +325,7 @@ async fn main() -> io::Result<()> {
             .layer(DefaultBodyLimit::max(64 * 1024))
             .with_state(registry)
             .merge(workspace)
+            .merge(preferences)
             .merge(notifications)
             .merge(access::routes(access))
             .layer(middleware::map_response(response_headers))
