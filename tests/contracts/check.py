@@ -1290,6 +1290,13 @@ def check_order_purchasing(procurement, inventory):
     confirm = api_validator(procurement, "ConfirmOrderPurchaseOrder", path=path)
     coverage.validate(example["stock_coverage"])
     confirm.validate(example["confirm"])
+    change = {"line_id": example["confirm"]["lines"][0]["line_id"],
+              "unit_price": example["issued"]["lines"][0]["unit_price"]}
+    def amended(value):
+        return {**example["confirm"], "amendments": [{**change, "quantity": {"value": value, "unit": "EA"}}]}
+    confirm.validate(amended("1000000"))
+    for invalid in ("0", "1.5", "1000001"):
+        assert not confirm.is_valid(amended(invalid))
     availability.validate(example["availability"])
     proposal.validate(example["proposal"])
     create.validate(example["create_drafts"])
@@ -1452,6 +1459,11 @@ def check_goods_receipt(inventory):
     cancelled_wire = validator("nats-procurement-purchase-order-cancelled-v1.json")
     recorded_wire = validator("nats-inventory-purchase-receipt-recorded-v1.json")
     issued_wire.validate(issued)
+    amended = load(ROOT / "examples/nats/procurement-purchase-order-amended-v1.json")
+    amended_wire = validator("nats-procurement-purchase-order-amended-v1.json")
+    amended_wire.validate(amended)
+    assert not amended_wire.is_valid({**amended, "payload": issued["payload"]})
+    assert not amended_wire.is_valid(issued)
     cancelled_wire.validate(cancelled)
     recorded_wire.validate(recorded)
 

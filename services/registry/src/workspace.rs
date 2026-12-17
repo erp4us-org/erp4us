@@ -2,6 +2,7 @@
 mod admin;
 mod assistant;
 mod attention;
+mod events;
 mod intent;
 mod knowledge;
 mod model;
@@ -52,6 +53,7 @@ struct Workspace {
     /// Each conversation's last typed result, for follow-up questions.
     memory: assistant::Memory,
     local: assistant::Local,
+    access: Option<Router>,
 }
 
 impl Workspace {
@@ -275,6 +277,7 @@ impl Grants {
             Catalog::OrderAvailability,
             Catalog::PurchaseOrders,
             Catalog::ArticleStock,
+            Catalog::BinUsage,
             Catalog::QuotationDraft,
             Catalog::QuotationConversion,
             Catalog::PurchaseDrafts,
@@ -291,6 +294,10 @@ impl Grants {
             Catalog::StockPurchase,
             Catalog::QuotationMail,
             Catalog::PurchaseOrderMail,
+            Catalog::ManageUsers,
+            Catalog::ConfirmationReview,
+            Catalog::SupplierConfirmation,
+            Catalog::AmendPurchase,
         ] {
             if operation == Catalog::Quote && !quote_enabled {
                 continue;
@@ -324,9 +331,19 @@ impl Grants {
     }
 }
 
-async fn evaluate(
-    State(workspace): State<Arc<Workspace>>,
+async fn evaluate(State(workspace): State<Arc<Workspace>>, request: Request) -> Response {
+    if events::requested(request.headers()) {
+        return events::stream(workspace, request);
+    }
+    evaluate_goal(workspace, request, events::Progress::default())
+        .await
+        .into_response()
+}
+
+async fn evaluate_goal(
+    workspace: Arc<Workspace>,
     request: Request,
+    progress: events::Progress,
 ) -> Result<Json<ResultBody>, StatusCode> {
     let _slot = workspace
         .requests
@@ -431,6 +448,35 @@ async fn evaluate(
             answer: Box::new(answer),
         }));
     }
+    if assistant_mode && let Some(change) = assistant::users::recognize(question) {
+        if !grants.catalog.contains(&Catalog::ManageUsers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut answer = assistant::users::prepare(change, &workspace, &grants, &bearer).await?;
+        workspace.propose(grants.scope, &mut answer)?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
+    if assistant_mode && let Some(review) = assistant::confirmation::recognize(question) {
+        if !grants.catalog.contains(&Catalog::ConfirmationReview) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut answer =
+            assistant::confirmation::review(review, &workspace.owners, &grants, &bearer).await?;
+        workspace.propose(grants.scope, &mut answer)?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
     // Questions an owner's typed tool answers exactly, and follow-ups on the last result,
     // need no model.
     if assistant_mode && let Some(lookup) = assistant::recognize_lookup(question) {
@@ -449,7 +495,7 @@ async fn evaluate(
         } else {
             typed_tools(&workspace, &grants, &bearer).await
         };
-        let previous = workspace.memory.recall(grants.scope.actor, session);
+        let previous = workspace.memory.recall(grants.scope, session);
         if lookup.follows_up() && previous.is_none() {
             return Ok(clarify_assistant(Clarification::FollowUp, &typed));
         }
@@ -468,7 +514,7 @@ async fn evaluate(
                 if let Some(result) = answer.result().filter(|_| kept) {
                     workspace
                         .memory
-                        .remember(grants.scope.actor, session, result.clone());
+                        .remember(grants.scope, session, result.clone());
                 }
                 Ok(Json(ResultBody::AssistantAnswer {
                     source: Source::Deterministic,
@@ -544,7 +590,7 @@ async fn evaluate(
                     Parse::Clarify(Clarification::Warehouse)
                 } else {
                     return assistant_goal(
-                        &workspace, &grants, &goal, question, warehouse, &bearer,
+                        &workspace, &grants, &goal, question, warehouse, &bearer, &progress,
                     )
                     .await;
                 }
@@ -678,6 +724,7 @@ async fn assistant_goal(
     question: &str,
     warehouse: Option<Uuid>,
     bearer: &HeaderValue,
+    progress: &events::Progress,
 ) -> Result<Json<ResultBody>, StatusCode> {
     let session = goal.session()?;
     let shortage = goal
@@ -695,7 +742,7 @@ async fn assistant_goal(
     if !goal.allow_model {
         return Ok(clarify_assistant(Clarification::ModelDisabled, &typed));
     }
-    let previous = workspace.memory.recall(grants.scope.actor, session);
+    let previous = workspace.memory.recall(grants.scope, session);
     let managed;
     let selected = match workspace
         .model
@@ -716,6 +763,7 @@ async fn assistant_goal(
         return Ok(clarify(Clarification::ModelDisabled));
     };
     let request = assistant::Request {
+        progress,
         question,
         scope: grants.scope,
         session,
@@ -734,7 +782,7 @@ async fn assistant_goal(
             if let Some(result) = answer.result() {
                 workspace
                     .memory
-                    .remember(grants.scope.actor, session, result.clone());
+                    .remember(grants.scope, session, result.clone());
             }
             Ok(Json(ResultBody::AssistantAnswer {
                 source: Source::Model,
@@ -845,6 +893,9 @@ fn router(
         .map(Arc::new);
     let admin = admin::router(auth.clone(), model.clone(), runtime.map(|(file, _)| file));
     let state = Workspace {
+        access: access
+            .as_ref()
+            .map(|a| crate::access::routes(Some(a.clone()))),
         local: assistant::Local::new(auth.clone(), access, model.clone()),
         auth,
         owners,
@@ -854,7 +905,11 @@ fn router(
         proposals: proposal::Proposals::default(),
         memory: assistant::Memory::default(),
     };
-    Ok(Router::new()
+    Ok(goal_routes(state).merge(admin))
+}
+
+fn goal_routes(state: Workspace) -> Router {
+    Router::new()
         .route("/v1/workspace/goals", post(evaluate))
         .route("/v1/workspace/attention-today", get(attention::today))
         .route(
@@ -868,5 +923,4 @@ fn router(
         .route("/v1/admin/workspace-model-health", get(health))
         .layer(DefaultBodyLimit::max(2048))
         .with_state(Arc::new(state))
-        .merge(admin))
 }

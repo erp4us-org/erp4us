@@ -3,7 +3,7 @@
 //! the stock directory and journal reads with the caller's own credentials.
 use super::{
     directory::{self, Filter, Order, Sku, Sort},
-    journal, store,
+    http, journal, store, usage,
 };
 use crate::{query::Inventory, values::count_unit};
 use axum::{
@@ -118,8 +118,28 @@ fn age_spec() -> Spec {
     }
 }
 
-fn specs() -> [Spec; 2] {
-    [stock_spec(), age_spec()]
+fn bin_spec() -> Spec {
+    Spec {
+        name: "bin_usage".into(),
+        description: "Is there room in the warehouse? Pieces on hand against the capacity of each active bin, fullest first. No capacity set means the room left is unknown.".into(),
+        permission: DIRECTORY_READ.into(),
+        kind: "bin".into(),
+        parameters: vec![
+            Param::new("warehouse", ParamType::Text, "Only this warehouse code").maximum(32),
+            Param::new("limit", ParamType::Integer, "At most this many bins (default 25)").maximum(100),
+        ],
+        columns: vec![
+            Column::new("warehouse", "Warehouse", ColumnType::Text),
+            Column::new("bin", "Bin", ColumnType::Text),
+            Column::new("used", "Used", ColumnType::Quantity),
+            Column::new("capacity", "Capacity", ColumnType::Quantity),
+            Column::new("status", "Status", ColumnType::Text),
+        ],
+    }
+}
+
+fn specs() -> [Spec; 3] {
+    [stock_spec(), age_spec(), bin_spec()]
 }
 
 /// The tools the caller may run in the requested scope.
@@ -129,6 +149,9 @@ async fn catalog(
 ) -> Result<Json<Catalog>, StatusCode> {
     let mut tools = Vec::new();
     for spec in specs() {
+        if spec.name == "bin_usage" && state.auth.authorize(&headers, http::READ).is_err() {
+            continue;
+        }
         match state.auth.authorize(&headers, &spec.permission) {
             Ok(_) => tools.push(spec),
             Err(Denial::Forbidden) => {}
@@ -156,6 +179,10 @@ async fn run(
         .ok()
         .and_then(|arguments| spec.arguments(&arguments).ok())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    if spec.name == "bin_usage" {
+        state.auth.authorize(&headers, http::READ).map_err(denied)?;
+        return bin_usage(&state, scope, &spec, arguments).await;
+    }
     if spec.name == "stock_age" {
         // The age is made of the stock directory as well as the journal.
         state
@@ -165,6 +192,57 @@ async fn run(
         return stock_age(&state, scope, &spec, arguments).await;
     }
     article_stock(&state, scope, &spec, arguments).await
+}
+
+async fn bin_usage(
+    state: &Inventory,
+    scope: Scope,
+    spec: &Spec,
+    arguments: Map<String, Value>,
+) -> Result<Json<Table>, StatusCode> {
+    let code = arguments
+        .get("warehouse")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if !code.is_empty() && !super::valid_code(&code) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
+    let mut bins = http::bounded(async {
+        let warehouses = store::list(&state.db, scope, &code, "", MAX_WAREHOUSES + 1).await?;
+        if code.is_empty() && warehouses.len() > MAX_WAREHOUSES as usize {
+            return Err(mongodb::error::Error::custom("Select a warehouse"));
+        }
+        let mut bins = Vec::new();
+        for warehouse in warehouses {
+            if warehouse.active && (code.is_empty() || warehouse.code == code) {
+                bins.extend(usage::read(&state.db, scope, warehouse.id).await?.rows);
+            }
+        }
+        Ok(bins)
+    })
+    .await?;
+    bins.sort_unstable_by(usage::Bin::fullest);
+    let total = bins.len() as u64;
+    let rows = bins
+        .into_iter()
+        .take(limit)
+        .map(|bin| {
+            let mut cells = row(json!({"warehouse": bin.warehouse, "bin": bin.code}));
+            if let Some((used, capacity)) = bin.used.zip(bin.capacity) {
+                cells.insert("used".into(), quantity(&used.to_string(), count_unit()));
+                cells.insert(
+                    "capacity".into(),
+                    quantity(&capacity.value.to_string(), count_unit()),
+                );
+            } else {
+                cells.insert("status".into(), "No capacity set".into());
+            }
+            cells
+        })
+        .collect();
+    Ok(Json(Table::new(spec, arguments, rows, total)))
 }
 
 async fn article_stock(

@@ -36,6 +36,16 @@ fn specs() -> Vec<Value> {
     };
     vec![
         spec(
+            "bin_usage",
+            "bin",
+            vec![param("limit", "integer", false)],
+            vec![
+                column("used", "quantity"),
+                column("capacity", "quantity"),
+                column("status", "text"),
+            ],
+        ),
+        spec(
             "bom_where_used",
             "articles",
             vec![param("sku", "text", true)],
@@ -115,6 +125,11 @@ async fn owners() -> Mock {
         };
         let arguments: Value = serde_json::from_str(&seen.body).unwrap();
         let rows = match tool {
+            "bin_usage" => vec![
+                json!({"used": each("12"), "capacity": each("10")}),
+                json!({"used": each("5"), "capacity": each("10")}),
+                json!({"status": "No capacity set"}),
+            ],
             "bom_where_used" => vec![
                 article("NM-1000", "Machine NM", "1500.00"),
                 article("NM-2000", "Machine NM2", "1200.00"),
@@ -300,6 +315,22 @@ async fn attention_today_never_turns_denial_or_partial_data_into_counts() {
 async fn the_done_when_questions_are_answered_and_followed_up_without_a_model() {
     let owner = owners().await;
     let gateway = Gateway::start_with_config(&PERMISSIONS, config(&owner), None).await;
+
+    let reader = Gateway::start_with_config(
+        &[
+            "inventory.warehouse.read",
+            "inventory.warehouse-stock.directory.read",
+        ],
+        config(&owner),
+        None,
+    )
+    .await;
+    let bins = ask(&reader, "Do we still have room in the warehouse?", None).await;
+    assert_eq!(bins["result"]["query"]["tool"], "bin_usage");
+    assert_eq!(
+        bins["answer"],
+        "Bins shown with room left: 1 of 2 with known capacity. No capacity set: 1."
+    );
 
     let used = ask(
         &gateway,

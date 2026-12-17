@@ -21,12 +21,15 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 mod actions;
+mod confirmation;
 mod documents;
+mod events;
 mod process;
 mod retrieval;
 mod shared_budget;
 mod support;
 mod typed;
+mod users;
 
 #[path = "../../../../../tests/integration/receipt_identity.rs"]
 mod identity_fixture;

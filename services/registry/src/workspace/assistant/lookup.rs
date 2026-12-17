@@ -23,6 +23,7 @@ pub(in crate::workspace) enum Question {
     Cheapest,
     InStock,
     AttentionToday,
+    BinUsage,
     ArrivingTomorrow,
     /// Words or the SKU of an article on order.
     Arrival(String),
@@ -222,6 +223,26 @@ const FIXED: &[(&str, Question, Language)] = &[
         Language::English,
     ),
     (
+        "do we still have room in the warehouse",
+        Question::BinUsage,
+        Language::English,
+    ),
+    (
+        "how full is the warehouse",
+        Question::BinUsage,
+        Language::English,
+    ),
+    (
+        "haben wir noch platz im lager",
+        Question::BinUsage,
+        Language::German,
+    ),
+    (
+        "wie voll ist das lager",
+        Question::BinUsage,
+        Language::German,
+    ),
+    (
         "was kommt morgen",
         Question::ArrivingTomorrow,
         Language::German,
@@ -372,6 +393,12 @@ pub(in crate::workspace) fn examples(offered: &[Offered]) -> Vec<&'static str> {
     }
     if has("article_stock") {
         examples.extend(["Nur die mit Bestand", "Only those in stock"]);
+    }
+    if has("bin_usage") {
+        examples.extend([
+            "Haben wir noch Platz im Lager?",
+            "Do we still have room in the warehouse?",
+        ]);
     }
     if has("article_prices") {
         examples.extend([
@@ -581,6 +608,45 @@ pub(in crate::workspace) async fn answer(
                     "None of them has a purchase price.".to_owned(),
                     "Keiner davon hat einen Einkaufspreis.".to_owned(),
                 ),
+            };
+            (text, table)
+        }
+        Question::BinUsage => {
+            let Some(table) = run.call("bin_usage", json!({"limit": 100})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let mut known = 0;
+            let mut room = 0;
+            for row in &table.rows {
+                let count = |key: &str| row.get(key)?.get("value")?.as_str()?.parse::<u64>().ok();
+                if let Some((used, capacity)) = count("used").zip(count("capacity")) {
+                    known += 1;
+                    room += usize::from(used < capacity);
+                }
+            }
+            let unset = table.rows.len() - known;
+            let text = if table.total == 0 {
+                pick(
+                    english,
+                    "There are no active bins.".into(),
+                    "Es gibt keine aktiven Lagerplätze.".into(),
+                )
+            } else if known == 0 {
+                pick(
+                    english,
+                    "No capacity set. I cannot tell how much room is left.".into(),
+                    "Ohne Kapazitätsangaben lässt sich der freie Platz nicht bestimmen.".into(),
+                )
+            } else {
+                pick(
+                    english,
+                    format!(
+                        "Bins shown with room left: {room} of {known} with known capacity. No capacity set: {unset}."
+                    ),
+                    format!(
+                        "Von den angezeigten Lagerplätzen mit Kapazität haben {room} von {known} noch Platz. Ohne Kapazitätsangabe: {unset}."
+                    ),
+                )
             };
             (text, table)
         }
