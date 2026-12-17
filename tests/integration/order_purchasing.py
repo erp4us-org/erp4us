@@ -354,6 +354,10 @@ def article_versions(sku, issued, drafted):
     status, _, released = call(f"{versions}/{draft['id']}/release",
                                {"expected_revision": 1, "replaces_previous": True}, **master)
     assert status == 200 and released["label"] == "v1.1", released
+    status, _, initial = call(f"/v1/articles:initial-versions?skus={sku},UNKNOWN-753", **master)
+    assert status == 200 and initial["items"] == [
+        {"sku": sku, "article_id": article["id"], "version_id": first["id"]}], initial
+    assert call(f"/v1/articles:initial-versions?skus={sku},{sku}", **master)[0] == 400
     lines = "/v1/procurement/order-purchase-orders:other-version-lines"
     status, _, older = call(f"{lines}?sku={sku}&version_id={released['id']}")
     assert status == 200 and not older["truncated"], older
