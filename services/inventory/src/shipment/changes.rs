@@ -90,6 +90,23 @@ fn filter(scope: Scope, id: &str) -> Document {
     doc! {"tenant":scope.tenant.to_string(),"organization":scope.organization.to_string(),"instance_id":id}
 }
 
+/// Match against the last recorded state, even when it contains no parts.
+/// Only units without a change fall back to their delivered components.
+pub(super) fn latest_parts(scope: Scope) -> Document {
+    doc! {"$lookup": {
+        "from": CHANGES,
+        "localField": "instanceId",
+        "foreignField": "instance_id",
+        "pipeline": [
+            {"$match": {"tenant": scope.tenant.to_string(), "organization": scope.organization.to_string()}},
+            {"$sort": {"change.revision": -1}},
+            {"$limit": 1},
+            {"$project": {"_id": 0, "resulting": 1}},
+        ],
+        "as": "latest",
+    }}
+}
+
 pub(super) async fn current(
     db: &Database,
     scope: Scope,

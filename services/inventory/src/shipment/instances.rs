@@ -148,15 +148,17 @@ pub(crate) const TOOL: &str = "delivered_instances";
 pub(crate) fn spec() -> Spec {
     Spec {
         name: TOOL.into(),
-        description: "Serialized units as delivered. Filter by exact serial number, customer or shipped article version. Blank fields mean missing evidence.".into(),
+        description: "Delivered units by serial, customer, shipped version or installed part. For parts use current=true after service, otherwise as delivered. Blank fields mean missing evidence.".into(),
         permission: "inventory.instance.read".into(),
         kind: "instance".into(),
         parameters: vec![
             Param::new("serial_number", ParamType::Text, "Exact serial number").maximum(64),
+            Param::new("instance_id", ParamType::Id, "Unit from an installed part"),
             Param::new("customer_id", ParamType::Id, "Customer"),
             Param::new("version_id", ParamType::Id, "Shipped version"),
-            Param::new("contains_article_id", ParamType::Id, "Installed article at delivery"),
-            Param::new("contains_version_id", ParamType::Id, "Installed version at delivery"),
+            Param::new("contains_article_id", ParamType::Id, "Installed article"),
+            Param::new("contains_version_id", ParamType::Id, "Installed version"),
+            Param::new("current", ParamType::Boolean, "Match parts after service changes"),
             Param::new("limit", ParamType::Integer, "Newest deliveries first").maximum(50),
         ],
         columns: [
@@ -180,6 +182,7 @@ pub(crate) async fn search(
     };
     for (param, field) in [
         ("serial_number", "_id.serialNumber"),
+        ("instance_id", "instanceId"),
         ("customer_id", "customerId"),
         ("version_id", "articleVersion.versionId"),
     ] {
@@ -196,20 +199,46 @@ pub(crate) async fn search(
             installed.insert(field, value);
         }
     }
+    let mut pipeline = Vec::new();
+    if !installed.is_empty() && args.get("current").and_then(Value::as_bool) == Some(true) {
+        pipeline.push(doc! {"$match": filter});
+        pipeline.push(super::changes::latest_parts(scope));
+        pipeline.push(doc! {"$set": {"components": {
+            "$ifNull": [{"$first": "$latest.resulting"}, "$components"]
+        }}});
+        filter = Document::new();
+    }
     if !installed.is_empty() {
         filter.insert("components", doc! {"$elemMatch": installed});
     }
     let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(25);
-    let collection = db.collection::<Instance>(SERIAL_NUMBERS);
-    let total = collection.count_documents(filter.clone()).await?;
-    let mut cursor = collection
-        .find(filter)
-        .sort(doc! {"shippedAt": -1, "_id": 1})
-        .limit(limit)
+    // Count and page the same matches; never limit the candidate units before
+    // checking the last change, which can add or remove the searched part.
+    pipeline.extend([
+        doc! {"$match": filter},
+        doc! {"$unset": ["latest", "components"]},
+        doc! {"$facet": {
+            "units": [{"$sort": {"shippedAt": -1, "_id": 1}}, {"$limit": limit}],
+            "counts": [{"$count": "total"}],
+        }},
+        doc! {"$project": {"units": 1, "total": {"$ifNull": [{"$first": "$counts.total"}, 0]}}},
+    ]);
+    #[derive(Deserialize)]
+    struct Matches {
+        units: Vec<Instance>,
+        total: u64,
+    }
+    let mut cursor = db
+        .collection::<Instance>(SERIAL_NUMBERS)
+        .aggregate(pipeline)
+        .max_time(std::time::Duration::from_secs(5))
         .await?;
+    if !cursor.advance().await? {
+        return Err(Error::custom("Missing instance search result"));
+    }
+    let Matches { units, total } = bson::from_document(cursor.deserialize_current()?)?;
     let mut rows = Vec::new();
-    while cursor.advance().await? {
-        let instance = cursor.deserialize_current()?;
+    for instance in units {
         let mut row = Map::from_iter([
             ("serial_number".into(), instance.key.serial_number.into()),
             ("sku".into(), instance.key.sku.into()),
