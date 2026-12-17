@@ -45,7 +45,12 @@ struct Order {
     state: String,
     supplier: Supplier,
     expected_date: String,
+    confirmation: Option<PreviousConfirmation>,
     lines: Vec<Line>,
+}
+#[derive(Deserialize)]
+struct PreviousConfirmation {
+    supplier_reference: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 struct Supplier {
@@ -146,7 +151,8 @@ fn compare(order: &Order, text: &str) -> Option<Vec<Comparison>> {
         || order.revision < 2
         || order.lines.is_empty()
         || order.lines.len() > 50
-        || text.len() >= 16 * 1024
+        // Documents cuts its 16 KiB view at the preceding UTF-8 boundary.
+        || text.len() >= 16 * 1024 - 3
         || numbers(text).any(|s| s != order.purchase_order_number)
     {
         return None;
@@ -193,6 +199,7 @@ fn compare(order: &Order, text: &str) -> Option<Vec<Comparison>> {
             if matches.next().is_some()
                 || line.line_id.is_nil()
                 || !seen.insert(line.line_id)
+                || line.received.unit != line.quantity.unit
                 || line.quantity.unit != confirmed.quantity.unit
                 || line.unit_price.currency != confirmed.unit_price.currency
                 || line.unit_price.per != confirmed.unit_price.per
@@ -238,6 +245,13 @@ fn proposal(run: &mut Run<'_>, order: &Order, lines: &[Comparison]) -> bool {
         let terms = &line.confirmed;
         dates.push(json!({"line_id":line.line_id,"delivery_date":terms.delivery_date}));
         let changed = terms.quantity != line.ordered.quantity;
+        if terms.quantity.value.units() > 1_000_000 {
+            run.say(
+                "The quantity exceeds the warehouse limit. Which quantity should the supplier confirm?".into(),
+                "Die Menge überschreitet das Limit für den Wareneingang. Welche Menge soll der Lieferant bestätigen?".into(),
+            );
+            return false;
+        }
         if changed
             && !order.lines.iter().any(|original| {
                 original.line_id == line.line_id && original.received.value.is_zero()
@@ -269,6 +283,13 @@ fn proposal(run: &mut Run<'_>, order: &Order, lines: &[Comparison]) -> bool {
         return false;
     }
     let mut body = json!({"command_id":Uuid::new_v4(),"expected_revision":order.revision,"delivery_date":latest,"lines":dates});
+    if let Some(reference) = order
+        .confirmation
+        .as_ref()
+        .and_then(|c| c.supplier_reference.as_ref())
+    {
+        body["supplier_reference"] = json!(reference);
+    }
     if !amendments.is_empty() {
         body["amendments"] = Value::Array(amendments);
     }

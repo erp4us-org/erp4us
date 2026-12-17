@@ -91,6 +91,50 @@ async fn only_a_confirmed_proposal_sends_the_reviewed_dates_and_changes() {
 }
 
 #[tokio::test]
+async fn match_by_item_not_position_and_keep_the_existing_reference() {
+    let rights = [
+        READ[0],
+        READ[1],
+        "procurement.purchase-order.confirmation.write",
+        "procurement.purchase-order.issue",
+    ];
+    let mut po = order();
+    po["confirmation"] = json!({"supplier_reference":"AB-7"});
+    let mut second = po["lines"][0].clone();
+    second["line_id"] = json!("00000000-0000-4000-8000-000000000023");
+    second["supplier_article_number"] = json!("AX-5");
+    po["lines"].as_array_mut().unwrap().insert(0, second);
+    let text = format!("{TEXT}\nArtikel: AX-5 | 2027-02-05 | 2 EA | 12 EUR pro 1 EA");
+    let (gateway, owner) = start(text, po, &rights).await;
+    let (_, answer) = gateway
+        .ask("Prüfe die Auftragsbestätigung für PO-00000042?")
+        .await;
+    let body = &answer["proposal"]["request"]["body"];
+    assert_eq!(body["supplier_reference"], "AB-7");
+    assert_eq!(body["delivery_date"], "2027-02-05");
+    assert_eq!(body["lines"][0]["delivery_date"], "2027-02-02");
+    assert_eq!(
+        body["lines"][1]["line_id"],
+        "00000000-0000-4000-8000-000000000023"
+    );
+    assert_eq!(body["amendments"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        body["amendments"][0]["line_id"],
+        "00000000-0000-4000-8000-000000000022"
+    );
+    assert!(owner.requests().iter().all(|r| r.method == "GET"));
+    let (gateway, _) = start(TEXT.replace("3 EA", "1000001 EA"), order(), &rights).await;
+    let (_, answer) = gateway.ask(QUESTION).await;
+    assert!(answer.get("proposal").is_none());
+    assert!(
+        answer["answer"]
+            .as_str()
+            .unwrap()
+            .contains("warehouse limit")
+    );
+}
+
+#[tokio::test]
 async fn forwards_are_data_and_all_three_fields_are_compared() {
     let (gateway, owner) = start(TEXT.into(), order(), &READ).await;
     let (status, result) = gateway.ask(QUESTION).await;

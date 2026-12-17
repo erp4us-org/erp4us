@@ -464,6 +464,9 @@ async fn evaluate_goal(
         if !grants.catalog.contains(&Catalog::ConfirmationReview) {
             return Err(StatusCode::FORBIDDEN);
         }
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         let mut answer =
             assistant::confirmation::review(review, &workspace.owners, &grants, &bearer).await?;
         workspace.propose(grants.scope, &mut answer)?;
