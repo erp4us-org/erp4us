@@ -126,4 +126,57 @@ async fn ship_the_received_release_against_an_older_offer() {
         .unwrap();
     assert_eq!(balance.get_i32("onHand"), Ok(2));
     assert_eq!(balance.get_i32("available"), Ok(1));
+
+    // Older stock arrives after the newer minor. A later order takes the older
+    // release first, and cancellation gives both releases to the next order.
+    let mut second = receipt;
+    second.purchase_order_id = Uuid::new_v4();
+    second.receipt_id = Uuid::new_v4();
+    second.lines[0].quantity = 1;
+    let mut purchase = purchase;
+    if let PurchaseFact::Issued {
+        purchase_order_id,
+        lines,
+        ..
+    } = &mut purchase
+    {
+        *purchase_order_id = second.purchase_order_id;
+        lines[0].article_version = Some(offered.clone());
+        lines[0].ordered = 1;
+    }
+    apply(&db, wh, Uuid::new_v4(), &purchase).await.unwrap();
+    let (a, b) = tokio::try_join!(receive(&db, &second), receive(&db, &second)).unwrap();
+    assert_ne!(a.1, b.1);
+    assert_eq!(a.0, b.0);
+    let next = || {
+        let mut next = order.clone();
+        next.order_id = Uuid::new_v4();
+        next.message_id = Uuid::new_v4();
+        next
+    };
+    let mut cancelled = next();
+    let waiting = next();
+    sales_order::apply(&db, wh, &cancelled).await.unwrap();
+    sales_order::apply(&db, wh, &waiting).await.unwrap();
+    cancelled.intent = crate::consumer::Intent::Cancelled;
+    cancelled.message_id = Uuid::new_v4();
+    cancelled.revision += 1;
+    sales_order::apply(&db, wh, &cancelled).await.unwrap();
+    let mut ship = ship;
+    ship.order_id = waiting.order_id;
+    ship.shipment_id = Uuid::new_v4();
+    ship.lines[0].quantity = 2;
+    let view = serde_json::to_value(shipment::ship(&db, &ship).await.unwrap().0).unwrap();
+    let picks = view["lines"][0]["versions"].as_array().unwrap();
+    assert_eq!(picks.len(), 2);
+    assert_eq!(picks[0]["article_version"]["label"], "v1.2");
+    assert_eq!(picks[1]["article_version"]["label"], "v1.3");
+    assert!(picks.iter().all(|pick| pick["quantity"]["value"] == "1"));
+    let row = db
+        .collection::<Document>("balances")
+        .find_one(doc! {"_id": wh.stock_key(&line.sku, None)})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stock::Pool::read(&row).unwrap().totals(), (Some(1), 0));
 }

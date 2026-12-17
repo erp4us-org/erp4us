@@ -484,7 +484,7 @@ async fn serve_waiting(
         db,
         (warehouse.tenant, warehouse.organization),
         &balance,
-        0,
+        Pool::read(&balance)?,
     )
     .await?;
     Ok(())
