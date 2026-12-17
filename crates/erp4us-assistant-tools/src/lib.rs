@@ -256,7 +256,8 @@ impl Spec {
 }
 
 impl Param {
-    fn check(&self, value: &Value) -> Result<Value, &'static str> {
+    /// Validate one supplied argument, so a caller can identify which field needs correction.
+    pub fn check(&self, value: &Value) -> Result<Value, &'static str> {
         let invalid = "An argument has the wrong type or is out of bounds";
         let maximum = |default: u32| u64::from(self.maximum.unwrap_or(default));
         match self.kind {

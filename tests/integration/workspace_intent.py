@@ -555,10 +555,10 @@ def model_provider(tls=None, *, assistant=False, connection_test=False, pause_fi
                 assert proceed.wait(timeout=10), "assistant concurrency fixture did not release its first call"
             results = prompt["tool_results"]
             if results:
-                assert results[0]["data"]["matches"][0]["sku"] == "NM-1000"
+                assert results[0]["data"]["rows"][0]["sku"] == "NM-1000"
                 output = {"action": "final", "answer": ASSISTANT_ANSWER, "evidence": [1]}
             else:
-                output = {"action": "call_tool", "tool": "article_search", "arguments": {"query": ARTICLE_NAME}}
+                output = {"action": "call_tool", "tool": "article_search", "arguments": {"text": ARTICLE_NAME}}
             payload = {"choices": [{
                 "message": {"role": "assistant", "content": json.dumps(output)}, "finish_reason": "stop",
             }]}
@@ -1016,8 +1016,8 @@ def verify_assistant(file, config, env):
             assert result["kind"] == "assistant_answer" and result["grounding"] == "verified", result
             assert result["answer"] == ASSISTANT_ANSWER, result
             step, = result["steps"]
-            assert step["evidence"] == "/v1/articles:search" and step["outcome"] == "found", step
-            assert step["data"]["matches"][0]["sku"] == "NM-1000", step
+            assert step["evidence"] == "master-data article_search" and step["outcome"] == "found", step
+            assert step["data"]["rows"][0]["sku"] == "NM-1000", step
             assert len(seen) == 2, seen
 
 

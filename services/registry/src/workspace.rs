@@ -160,6 +160,8 @@ enum ResultBody {
     },
     Clarification {
         reason: Clarification,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<&'static str>,
         /// Assistant only: the owners' tools this person may use, and questions to ask them.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         capabilities: Vec<assistant::Capability>,
@@ -181,6 +183,7 @@ enum ResultBody {
 fn clarify(reason: Clarification) -> Json<ResultBody> {
     Json(ResultBody::Clarification {
         reason,
+        message: None,
         capabilities: Vec::new(),
         examples: Vec::new(),
     })
@@ -190,6 +193,7 @@ fn clarify(reason: Clarification) -> Json<ResultBody> {
 fn clarify_assistant(reason: Clarification, typed: &[assistant::Offered]) -> Json<ResultBody> {
     Json(ResultBody::Clarification {
         reason,
+        message: None,
         capabilities: assistant::capabilities(typed),
         examples: assistant::lookup_examples(typed),
     })
@@ -274,6 +278,7 @@ impl Grants {
             Catalog::SavedQuotes,
             Catalog::Shortage,
             Catalog::SalesOrder,
+            Catalog::Quotations,
             Catalog::OrderAvailability,
             Catalog::PurchaseOrders,
             Catalog::ArticleStock,
@@ -714,6 +719,7 @@ async fn typed_tools(
     bearer: &HeaderValue,
 ) -> Vec<assistant::Offered> {
     let mut typed = assistant::discover(&workspace.owners, grants.scope, bearer).await;
+    typed.retain(|tool| !grants.denied.contains(&tool.spec.permission.as_str()));
     typed.extend(grants.local.iter().cloned());
     typed
 }
@@ -790,6 +796,12 @@ async fn assistant_goal(
                 answer: Box::new(answer),
             }))
         }
+        Err(assistant::Stop::Invalid(message)) => Ok(Json(ResultBody::Clarification {
+            reason: Clarification::ModelInvalid,
+            message: Some(message),
+            capabilities: assistant::capabilities(&typed),
+            examples: assistant::lookup_examples(&typed),
+        })),
         Err(assistant::Stop::Clarify(reason)) => Ok(clarify_assistant(reason, &typed)),
         Err(assistant::Stop::Status(status)) => Err(status),
     }

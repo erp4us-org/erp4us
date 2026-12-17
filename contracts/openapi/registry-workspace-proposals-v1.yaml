@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Workspace assistant goals and proposals
-  version: 1.6.0
+  version: 1.7.0
   description: >
     Commands the assistant prepared in answer to a workspace goal (mode assistant_v1): a draft
     Sales quotation, a Sales order from an accepted quotation, draft purchase orders for the
@@ -158,6 +158,7 @@ components:
       required: [kind]
       properties:
         kind: { enum: [answer, no_match, article_evidence, no_stock_evidence, clarification, assistant_answer, supplier_quote_review] }
+        message: { type: string, description: Safe guidance when the assistant could not validate the requested read or its evidence. }
         proposal: { $ref: '#/components/schemas/Proposal' }
     Proposal:
       type: object
