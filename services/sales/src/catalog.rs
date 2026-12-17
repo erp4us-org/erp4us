@@ -116,6 +116,7 @@ struct Article {
 
 #[derive(Deserialize)]
 struct Release {
+    state: Option<String>,
     #[serde(with = "uuid::serde::hyphenated")]
     id: Uuid,
     line: u32,
@@ -143,6 +144,15 @@ fn sellable_article(
         || article.name.trim().is_empty()
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    match article
+        .current_version
+        .as_ref()
+        .and_then(|v| v.state.as_deref())
+    {
+        None | Some("released" | "spare_parts_only") => {}
+        Some("discontinued") => return Ok(None),
+        Some(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
     }
     let Some(commercial) = article.commercial else {
         return Ok(None);
@@ -300,6 +310,14 @@ mod tests {
                 label: "v1.2".into(),
             })
         );
+        let mut retired = article.clone();
+        retired["current_version"]["state"] = "spare_parts_only".into();
+        assert_eq!(
+            decode(&retired, "MCH-1001").unwrap().as_ref(),
+            Some(&product)
+        );
+        retired["current_version"]["state"] = "discontinued".into();
+        assert_eq!(decode(&retired, "MCH-1001"), Ok(None));
         let mut inconsistent = article.clone();
         inconsistent["current_version"]["label"] = "v2.0".into();
         assert_eq!(

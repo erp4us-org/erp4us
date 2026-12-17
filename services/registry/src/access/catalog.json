@@ -93,6 +93,7 @@
     {"id": "master-data.article.rename", "area": "master_data", "label": "Rename articles"},
     {"id": "master-data.article-commercial.write", "area": "master_data", "label": "Edit article prices and sales data"},
     {"id": "master-data.article-lifecycle.write", "area": "master_data", "label": "Release and discontinue articles"},
+    {"id": "master-data.article-version.confirm", "area": "master_data", "label": "Personally confirm article version releases and retirement"},
     {"id": "master-data.article-policy.write", "area": "master_data", "label": "Edit article stock and purchasing rules"},
     {"id": "master-data.article-image.read", "area": "master_data", "label": "View article images"},
     {"id": "master-data.article-image.write", "area": "master_data", "label": "Upload article images"},

@@ -39,6 +39,8 @@ pub(crate) struct Keycloak {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Account {
     pub(crate) id: Uuid,
+    #[serde(default)]
+    service_account_client_id: Option<String>,
     pub(crate) username: String,
     #[serde(default)]
     pub(crate) first_name: Option<String>,
@@ -52,7 +54,7 @@ pub(crate) struct Account {
 
 impl Account {
     fn is_person(&self) -> bool {
-        !self.username.starts_with("service-account-")
+        self.service_account_client_id.is_none() && !self.username.starts_with("service-account-")
     }
 }
 

@@ -15,11 +15,12 @@
     "name": { "$ref": "register-article-v1.json#/properties/name" },
     "commercial": { "$ref": "article-commercial-v1.json" },
     "current_version": {
-      "description": "The highest released version.",
+      "description": "The highest numbered release and its current use.",
       "type": "object",
       "required": ["id", "line", "order", "label"],
       "properties": {
         "id": { "type": "string", "format": "uuid" },
+        "state": { "enum": ["released", "spare_parts_only", "discontinued"], "default": "released" },
         "line": { "type": "integer", "minimum": 1 },
         "order": { "type": "integer", "minimum": 0 },
         "label": { "type": "string", "pattern": "^v[0-9]+\\.[0-9]+$" }

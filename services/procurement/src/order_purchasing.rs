@@ -247,6 +247,7 @@ pub(super) fn availability(
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ArticleFacts {
     pub name: String,
+    pub discontinued: bool,
     /// The article's current released version, which new purchase order lines order; none
     /// where Master Data does not name one yet.
     pub version: Option<ArticleVersion>,
@@ -296,6 +297,7 @@ pub(super) struct PreferredSupplier {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Unresolved {
     UnknownArticle,
+    Discontinued,
     IncompatibleVersion,
     NoPreferredSupplier,
     SupplierUnavailable,
@@ -425,6 +427,10 @@ fn group<'a>(
             skip(Unresolved::UnknownArticle);
             continue;
         };
+        if article.discontinued {
+            skip(Unresolved::Discontinued);
+            continue;
+        }
         // The supplier and price belong to the current release. Never reuse
         // them to quote an older major when the new one cannot fulfil the order.
         if matches!(purpose, Purpose::SalesOrder)
@@ -607,6 +613,7 @@ pub(super) enum Wanted {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Refused {
     UnknownArticle(String),
+    Discontinued(String),
     NoPurchasePrice(String),
     /// A price is not per piece.
     PriceUnit,
@@ -634,6 +641,9 @@ pub(super) fn stated(
                     .get(&part.sku)
                     .and_then(Option::as_ref)
                     .ok_or_else(|| Refused::UnknownArticle(part.sku.clone()))?;
+                if article.discontinued {
+                    return Err(Refused::Discontinued(part.sku.clone()));
+                }
                 let price = unit_price
                     .clone()
                     .or_else(|| article.purchase_price.clone())
@@ -762,6 +772,7 @@ pub(super) mod tests {
     fn facts(price: Option<UnitPrice>, supplier: Option<(u128, u16)>) -> Option<ArticleFacts> {
         Some(ArticleFacts {
             name: "Synthetic part".into(),
+            discontinued: false,
             version: None,
             purchase_price: price,
             preferred_supplier: supplier.map(|(n, days)| PreferredSupplier {
@@ -771,6 +782,34 @@ pub(super) mod tests {
             }),
             minimum_stock: None,
         })
+    }
+
+    #[test]
+    fn discontinued_parts_are_not_ordered_even_with_an_explicit_price() {
+        let mut article = facts(Some(price("12", "1")), Some((1, 2))).unwrap();
+        article.discontinued = true;
+        let known = HashMap::from([("MB-GUIDE".into(), Some(article))]);
+        let today = Date::constant(2026, 12, 20);
+        let part = part("MB-GUIDE");
+        let (orders, skipped) = group(
+            Purpose::Stock,
+            std::iter::once((&part, Pieces(1))),
+            &known,
+            &HashMap::new(),
+            today,
+        )
+        .unwrap();
+        assert!(orders.is_empty());
+        assert_eq!(skipped[0].reason, Unresolved::Discontinued);
+        let line = Wanted::Article {
+            part,
+            quantity: Pieces(1),
+            unit_price: Some(price("1", "1")),
+        };
+        assert_eq!(
+            stated(supplier(1, "SUP-A"), &[line], &known, today),
+            Err(Refused::Discontinued("MB-GUIDE".into()))
+        );
     }
 
     #[test]
