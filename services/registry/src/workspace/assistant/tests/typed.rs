@@ -179,7 +179,16 @@ async fn the_done_when_questions_are_answered_and_followed_up_without_a_model() 
     let owner = owners().await;
     let gateway = Gateway::start_with_config(&PERMISSIONS, config(&owner), None).await;
 
-    let bins = ask(&gateway, "Do we still have room in the warehouse?", None).await;
+    let reader = Gateway::start_with_config(
+        &[
+            "inventory.warehouse.read",
+            "inventory.warehouse-stock.directory.read",
+        ],
+        config(&owner),
+        None,
+    )
+    .await;
+    let bins = ask(&reader, "Do we still have room in the warehouse?", None).await;
     assert_eq!(bins["result"]["query"]["tool"], "bin_usage");
     assert_eq!(
         bins["answer"],

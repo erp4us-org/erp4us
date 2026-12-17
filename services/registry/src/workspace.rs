@@ -274,6 +274,7 @@ impl Grants {
             Catalog::OrderAvailability,
             Catalog::PurchaseOrders,
             Catalog::ArticleStock,
+            Catalog::BinUsage,
             Catalog::QuotationDraft,
             Catalog::QuotationConversion,
             Catalog::PurchaseDrafts,

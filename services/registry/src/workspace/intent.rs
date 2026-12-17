@@ -38,6 +38,7 @@ pub(super) enum Catalog {
     PurchaseOrders,
     /// Stock of one article per warehouse, with waiting orders and open purchases.
     ArticleStock,
+    BinUsage,
     /// Prepare a draft Sales quotation for a customer.
     QuotationDraft,
     /// Prepare the conversion of an accepted quotation into a Sales order draft.
@@ -100,6 +101,10 @@ impl Catalog {
             ],
             Self::PurchaseOrders => &["procurement.purchase-order.read"],
             Self::ArticleStock => &["inventory.reservation.read"],
+            Self::BinUsage => &[
+                "inventory.warehouse.read",
+                "inventory.warehouse-stock.directory.read",
+            ],
             // The owner's write permission first, then the reads that prepare the command.
             Self::QuotationDraft => &[
                 "sales.quotation.draft.write",
@@ -185,6 +190,7 @@ impl Catalog {
             | Self::OrderAvailability
             | Self::PurchaseOrders
             | Self::ArticleStock
+            | Self::BinUsage
             | Self::QuotationDraft
             | Self::QuotationConversion
             | Self::PurchaseDrafts
