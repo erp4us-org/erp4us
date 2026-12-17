@@ -9,6 +9,9 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod holds;
+pub(crate) use holds::Hold;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Layer {
@@ -117,6 +120,41 @@ mod tests {
         assert_eq!(pool.compatible(None), (Some(12), 9));
         assert_eq!(pool.totals(), (Some(21), 17));
         assert!(legacy_stock::available(&row).is_err());
+    }
+
+    #[test]
+    fn split_hold_ships_oldest_first_and_releases_only_the_remainder() {
+        let row = doc! {"available": 16, "onHand": 19, "versionBalances": [
+            layer(4,"v1.10",5), layer(5,"v2.0",8), layer(3,"v1.2",3)
+        ]};
+        let mut pool = Pool::read(&row).unwrap();
+        let mut line = doc! {"offeredVersion": layer(3,"v1.2",3).get_document("version").unwrap(), "reserved": 0};
+        let hold = pool.resize(&line, 10).unwrap();
+        assert_eq!(hold.reserved, 8);
+        hold.write(&mut line).unwrap();
+        assert_eq!(pool.totals(), (Some(19), 8));
+        let (rest, shipped) = pool.ship(&line, 4).unwrap();
+        assert_eq!(
+            shipped
+                .iter()
+                .map(|p| (p.article_version.label.as_str(), p.quantity))
+                .collect::<Vec<_>>(),
+            [("v1.2", 3), ("v1.10", 1)]
+        );
+        assert_eq!(pool.totals(), (Some(15), 8));
+        let update = rest.update(doc! {}).unwrap();
+        assert!(
+            update
+                .get_document("$unset")
+                .unwrap()
+                .contains_key("reservedVersions")
+        );
+        let remaining = update.get_document("$set").unwrap();
+        assert_eq!(remaining.get_i32("reserved"), Ok(4));
+        assert!(pool.ship(remaining, 5).is_err());
+        pool.resize(remaining, 0).unwrap();
+        assert_eq!(pool.totals(), (Some(15), 12));
+        assert_eq!(pool.compatible(None), (Some(6), 4));
     }
 
     #[test]
