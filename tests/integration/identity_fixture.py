@@ -176,7 +176,7 @@ def initialize():
         # Books goods received against issued purchase orders and sees where they went.
         "synthetic-goods-receiver": {"actor_id": "3c9e4f1a-7b25-4d08-8e6a-92f1b0d4c5e7", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
-                "inventory.reservation.read", "inventory.purchase-receipt.write",
+                "inventory.reservation.read", "inventory.purchase-receipt.write", "master-data.article.read",
             ]},
         ]},
         # Ships confirmed orders from their reserved stock and prints the delivery note; reads
