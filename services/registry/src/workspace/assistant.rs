@@ -15,6 +15,7 @@ mod process;
 mod stock;
 mod tools;
 mod typed;
+pub(super) mod users;
 
 use super::{
     intent::{Catalog, Clarification},

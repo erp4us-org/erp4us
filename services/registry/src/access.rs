@@ -422,10 +422,21 @@ impl Access {
         scope: Scope,
         id: Uuid,
         roles: &[String],
+        expected: Option<&BTreeSet<String>>,
     ) -> Result<Value, Refusal> {
         let _change = self.changes.lock().await;
         let account = self.keycloak.account(id).await.map_err(keycloak_failure)?;
         let (_, views, members) = self.state(scope).await?;
+        if let Some(expected) = expected {
+            let current = members.iter().find(|m| m.subject == id);
+            if !current.map_or_else(|| expected.is_empty(), |m| &m.roles == expected) {
+                return Err(problem(
+                    StatusCode::CONFLICT,
+                    "Roles changed",
+                    "Review the current roles and ask again.",
+                ));
+            }
+        }
         let roles = Self::known_roles(&views, roles)?;
         let member = Member {
             subject: id,
@@ -751,7 +762,7 @@ fn audit(event: &'static str, scope: Scope, subject: Uuid) {
     );
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct UserView {
     pub(crate) id: Uuid,
     pub(crate) username: String,
@@ -808,6 +819,10 @@ pub(crate) struct RoleChange {
 struct Roles {
     roles: Vec<String>,
 }
+
+/// A pending role proposal must not overwrite an intervening edit.
+#[derive(Clone)]
+pub(crate) struct ReviewedRoles(pub(crate) BTreeSet<String>);
 
 // --- HTTP ----------------------------------------------------------------------------------
 
@@ -1010,8 +1025,9 @@ pub(crate) fn routes(access: Option<Shared>) -> Router {
                 result(async {
                     let scope = authorized(&access, request.headers())?;
                     let id = subject(&id)?;
+                    let expected = request.extensions().get::<ReviewedRoles>().cloned();
                     let Roles { roles } = body::<Roles>(request).await?;
-                    Ok(Json(access.set_roles(scope, id, &roles).await?).into_response())
+                    Ok(Json(access.set_roles(scope, id, &roles, expected.as_ref().map(|r| &r.0)).await?).into_response())
                 }.await)
             }),
         )
