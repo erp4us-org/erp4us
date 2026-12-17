@@ -61,6 +61,42 @@ impl Hold {
         Ok(Self { reserved, picks })
     }
 
+    pub(crate) fn quantity(&self, version: Option<&ArticleVersion>) -> i32 {
+        match version {
+            None => self.reserved,
+            Some(v) => self
+                .picks
+                .iter()
+                .find(|p| &p.article_version == v)
+                .map_or(0, |p| p.quantity),
+        }
+    }
+
+    pub(crate) fn adjust(&mut self, version: Option<&ArticleVersion>, delta: i32) -> Result<()> {
+        let new = self
+            .quantity(version)
+            .checked_add(delta)
+            .filter(|n| *n >= 0)
+            .ok_or_else(invalid)?;
+        self.reserved = self
+            .reserved
+            .checked_add(delta)
+            .filter(|n| *n >= 0)
+            .ok_or_else(invalid)?;
+        if let Some(version) = version {
+            self.picks.retain(|p| &p.article_version != version);
+            if new > 0 {
+                self.picks.push(Pick {
+                    article_version: version.clone(),
+                    quantity: new,
+                });
+                self.picks
+                    .sort_by_key(|pick| pick.article_version.numbers());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn write(&self, set: &mut Document) -> Result<()> {
         set.insert("reserved", self.reserved);
         match self.picks.as_slice() {
@@ -91,7 +127,7 @@ impl Hold {
 }
 
 impl Pool {
-    fn held(&self, row: &Document) -> Result<Hold> {
+    pub(crate) fn held(&self, row: &Document) -> Result<Hold> {
         let hold = Hold::read(row)?;
         if hold.reserved > 0
             && hold.picks.is_empty()
@@ -125,14 +161,7 @@ impl Pool {
         let offered = ArticleVersion::read(row, "offeredVersion")?;
         let mut hold = Hold::default();
         for layer in &mut self.0 {
-            let restored = match &layer.version {
-                None => old.reserved,
-                Some(version) => old
-                    .picks
-                    .iter()
-                    .find(|p| &p.article_version == version)
-                    .map_or(0, |p| p.quantity),
-            };
+            let restored = old.quantity(layer.version.as_ref());
             layer.available = layer.available.checked_add(restored).ok_or_else(invalid)?;
             if !ArticleVersion::satisfies(layer.version.as_ref(), offered.as_ref()) {
                 continue;

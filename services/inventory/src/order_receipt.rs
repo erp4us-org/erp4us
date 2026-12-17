@@ -101,7 +101,7 @@ pub(crate) struct ArticleVersion {
     #[serde(with = "uuid::serde::hyphenated")]
     article_id: Uuid,
     #[serde(with = "uuid::serde::hyphenated")]
-    version_id: Uuid,
+    pub(crate) version_id: Uuid,
     label: String,
 }
 
