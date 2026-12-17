@@ -81,8 +81,10 @@ async fn ship_the_received_release_against_an_older_offer() {
         purchase_order_id,
         receipt_id: Uuid::new_v4(),
         actor_name: None,
+        verified: Default::default(),
         lines: vec![ReceivedQuantity {
             line_id,
+            version_id: None,
             quantity: 3,
         }],
     };
@@ -141,13 +143,19 @@ async fn ship_the_received_release_against_an_older_offer() {
     } = &mut purchase
     {
         *purchase_order_id = second.purchase_order_id;
-        lines[0].article_version = Some(offered.clone());
         lines[0].ordered = 1;
     }
     apply(&db, wh, Uuid::new_v4(), &purchase).await.unwrap();
+    second.lines[0].version_id = Some(offered.version_id);
+    assert!(receive(&db, &second).await.is_err());
+    second.verified.insert(offered.version_id, offered.clone());
     let (a, b) = tokio::try_join!(receive(&db, &second), receive(&db, &second)).unwrap();
     assert_ne!(a.1, b.1);
     assert_eq!(a.0, b.0);
+    second.verified.clear();
+    assert!(!receive(&db, &second).await.unwrap().1);
+    second.lines[0].version_id = None;
+    assert!(receive(&db, &second).await.is_err());
     let next = || {
         let mut next = order.clone();
         next.order_id = Uuid::new_v4();
