@@ -116,6 +116,12 @@ async fn concurrent_invoice_commands_bill_a_delivery_once() {
     );
     use crate::{domain::payment::RecordPayment, store::invoice::PaymentResult};
     let today = time::OffsetDateTime::now_utc().date();
+    assert_eq!(orders.outstanding(caller, today, false).await.unwrap().1, 1);
+    assert_eq!(orders.outstanding(caller, today, true).await.unwrap().1, 0);
+    assert_eq!(
+        orders.monthly_revenue(caller, today).await.unwrap(),
+        saved.net
+    );
     let pay = RecordPayment {
         command_id: Uuid::new_v4(),
         amount: saved.total,
@@ -161,6 +167,18 @@ async fn concurrent_invoice_commands_bill_a_delivery_once() {
         1
     );
     use crate::delivery::BillingEvent;
+    assert_eq!(
+        orders.monthly_revenue(caller, today).await.unwrap(),
+        saved.net
+    );
+    assert_eq!(
+        orders
+            .monthly_revenue(caller, today + time::Duration::days(40))
+            .await
+            .unwrap()
+            .minor_units(),
+        0
+    );
     let issue = orders.pending_billing().await.unwrap().unwrap();
     let BillingEvent::Issued(event) = &issue.event else {
         panic!("expected issuance before payment")

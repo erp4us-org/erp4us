@@ -6,6 +6,7 @@ use crate::domain::{
     payment::{Item, Payment, RecordPayment},
 };
 use erp4us_identity::Scope;
+use erp4us_values::{Currency, Money};
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{Document, doc},
@@ -82,6 +83,13 @@ impl SavedInvoice {
 
 pub(super) async fn indexes(db: &Database) -> Result<(), Error> {
     db.collection::<SavedInvoice>("invoices")
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"tenant_id":1,"organization_id":1,"invoice.issued_at":1})
+                .build(),
+        )
+        .await?;
+    db.collection::<SavedInvoice>("invoices")
         .create_indexes(
             ["pending", "payments.pending"]
                 .map(|field| IndexModel::builder().keys(doc! {(field):1}).build()),
@@ -129,6 +137,18 @@ fn filter(scope: Scope, id: Uuid) -> Document {
     filter
 }
 
+fn balances(scope: Scope, today: Date, unpaid: bool, overdue: bool) -> Document {
+    let mut query = scoped(scope);
+    if unpaid || overdue {
+        query.insert("invoice.total.amount", doc! {"$ne":"0.00"});
+        query.insert("payments.entry.remaining.amount", doc! {"$ne":"0.00"});
+    }
+    if overdue {
+        query.insert("invoice.due_date", doc! {"$lt":today.to_string()});
+    }
+    query
+}
+
 impl Store {
     fn invoices(&self) -> Collection<SavedInvoice> {
         self.db.collection_with_options(
@@ -171,16 +191,9 @@ impl Store {
         unpaid: bool,
         overdue: bool,
     ) -> Result<(Vec<Item>, Option<Uuid>), Error> {
-        let mut query = scoped(scope);
+        let mut query = balances(scope, today, unpaid, overdue);
         if let Some(after) = after {
             query.insert("invoice.id", doc! {"$gt":after.to_string()});
-        }
-        if unpaid || overdue {
-            query.insert("invoice.total.amount", doc! {"$ne":"0.00"});
-            query.insert("payments.entry.remaining.amount", doc! {"$ne":"0.00"});
-        }
-        if overdue {
-            query.insert("invoice.due_date", doc! {"$lt":today.to_string()});
         }
         let mut cursor = self
             .invoices()
@@ -197,6 +210,62 @@ impl Store {
             items.push(cursor.deserialize_current()?.item(today));
         }
         Ok((items, None))
+    }
+
+    pub(crate) async fn outstanding(
+        &self,
+        scope: Scope,
+        today: Date,
+        overdue: bool,
+    ) -> Result<(Vec<Item>, u64), Error> {
+        let query = balances(scope, today, true, overdue);
+        let invoices = self.invoices();
+        let mut cursor = invoices
+            .find(query.clone())
+            .sort(doc! {"invoice.due_date":1,"invoice.id":1})
+            .limit(50)
+            .await?;
+        let mut items = Vec::new();
+        while cursor.advance().await? {
+            items.push(cursor.deserialize_current()?.item(today));
+        }
+        let count = if items.len() == 50 {
+            invoices.count_documents(query).await?
+        } else {
+            items.len() as u64
+        };
+        Ok((items, count))
+    }
+
+    pub(crate) async fn monthly_revenue(&self, scope: Scope, today: Date) -> Result<Money, Error> {
+        #[derive(Deserialize)]
+        struct Amount {
+            invoice: Net,
+        }
+        #[derive(Deserialize)]
+        struct Net {
+            net: Money,
+        }
+        let first = today.replace_day(1).map_err(Error::custom)?;
+        let mut query = scoped(scope);
+        query.insert(
+            "invoice.issued_at",
+            doc! {"$gte":first.to_string(),"$lt":format!("{today}~")},
+        );
+        let mut cursor = self
+            .invoices()
+            .clone_with_type::<Amount>()
+            .find(query)
+            .projection(doc! {"invoice.net":1,"_id":0})
+            .await?;
+        // Sales currently issues in EUR only. Mixed currencies must never be added.
+        let mut total = Money::zero(Currency::EUR).map_err(Error::custom)?;
+        while cursor.advance().await? {
+            total = total
+                .checked_add(&cursor.deserialize_current()?.invoice.net)
+                .map_err(Error::custom)?;
+        }
+        Ok(total)
     }
 
     pub(crate) async fn record_payment(
