@@ -1,0 +1,218 @@
+//! The serial claim is also the immutable delivery record. Its existing key
+//! still prevents shipping a number again, including numbers claimed before versioning.
+use super::{ArticleVersion, Command, Pick, Rejected, SERIAL_NUMBERS, ShippedQuantity, reject};
+use erp4us_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table};
+use erp4us_identity::Scope;
+use mongodb::{
+    Database, IndexModel,
+    bson::{self, DateTime, Document, doc},
+    error::{Error, Result},
+    options::IndexOptions,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+pub(super) async fn indexes(db: &Database) -> Result<()> {
+    let by = |field: &str| {
+        IndexModel::builder()
+            .keys(doc! {
+                "_id.tenantId": 1, "_id.organizationId": 1, field: 1, "shippedAt": -1,
+            })
+            .build()
+    };
+    db.collection::<Instance>(SERIAL_NUMBERS)
+        .create_indexes([
+            by("_id.serialNumber"),
+            by("customerId"),
+            by("articleVersion.versionId"),
+            IndexModel::builder()
+                .keys(doc! {"instanceId": 1})
+                .options(IndexOptions::builder().unique(true).sparse(true).build())
+                .build(),
+        ])
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Key {
+    tenant_id: String,
+    organization_id: String,
+    sku: String,
+    serial_number: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Instance {
+    #[serde(rename = "_id")]
+    key: Key,
+    instance_id: String,
+    shipment_id: String,
+    sales_order_id: String,
+    line_id: String,
+    shipped_at: DateTime,
+    shipped_by: String,
+    // Old orders and unversioned stock may lack evidence. Never substitute
+    // today's catalogue version or a guessed customer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    customer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
+}
+
+pub(super) struct Delivery<'a> {
+    pub command: &'a Command,
+    pub customer: Option<Uuid>,
+    pub shipped_at: DateTime,
+    pub sku: &'a str,
+}
+
+impl Delivery<'_> {
+    pub(super) fn records(
+        &self,
+        line: &ShippedQuantity,
+        picks: &[Pick],
+    ) -> Result<Vec<(String, Document)>> {
+        let invalid = || {
+            reject(Rejected::SerialNumbers(
+                "Assign each serial number to its actual picked version and check the counts",
+            ))
+        };
+        if line.serial_numbers.is_empty() && line.version_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let explicit = !line.version_ids.is_empty();
+        if (explicit && line.version_ids.len() != line.serial_numbers.len())
+            || (!explicit && picks.len() > 1)
+        {
+            return Err(invalid());
+        }
+        let mut remaining = picks.to_vec();
+        let mut rows = Vec::new();
+        for (index, serial) in line.serial_numbers.iter().enumerate() {
+            let version = if picks.is_empty() && !explicit {
+                None
+            } else {
+                let pick = remaining
+                    .iter_mut()
+                    .find(|p| {
+                        p.quantity > 0
+                            && (!explicit
+                                || p.article_version.version_id.to_string()
+                                    == line.version_ids[index])
+                    })
+                    .ok_or_else(invalid)?;
+                pick.quantity -= 1;
+                Some(pick.article_version.clone())
+            };
+            let scope = self.command.scope;
+            let instance = Instance {
+                key: Key {
+                    tenant_id: scope.tenant.to_string(),
+                    organization_id: scope.organization.to_string(),
+                    sku: self.sku.to_owned(),
+                    serial_number: serial.clone(),
+                },
+                instance_id: Uuid::new_v4().to_string(),
+                shipment_id: self.command.shipment_id.to_string(),
+                sales_order_id: self.command.order_id.to_string(),
+                line_id: line.line_id.to_string(),
+                shipped_at: self.shipped_at,
+                shipped_by: scope.actor.to_string(),
+                customer_id: self.customer.map(|id| id.to_string()),
+                article_version: version,
+            };
+            rows.push((
+                serial.clone(),
+                bson::to_document(&instance).map_err(Error::custom)?,
+            ));
+        }
+        if remaining.iter().any(|pick| pick.quantity != 0) {
+            return Err(invalid());
+        }
+        Ok(rows)
+    }
+}
+
+pub(crate) const TOOL: &str = "delivered_instances";
+
+pub(crate) fn spec() -> Spec {
+    Spec {
+        name: TOOL.into(),
+        description: "Serialized units as delivered. Filter by exact serial number, customer or shipped article version. Blank fields mean missing evidence.".into(),
+        permission: "inventory.instance.read".into(),
+        kind: "instance".into(),
+        parameters: vec![
+            Param::new("serial_number", ParamType::Text, "Exact serial number").maximum(64),
+            Param::new("customer_id", ParamType::Id, "Customer"),
+            Param::new("version_id", ParamType::Id, "Shipped version"),
+            Param::new("limit", ParamType::Integer, "Newest deliveries first").maximum(50),
+        ],
+        columns: [
+            ("serial_number", "Serial number"), ("sku", "SKU"), ("version", "Version"),
+            ("customer_id", "Customer"), ("shipped_at", "Shipped at"),
+            ("article_id", "Article ID"), ("version_id", "Version ID"),
+            ("instance_id", "Instance ID"), ("shipment_id", "Shipment ID"),
+        ].into_iter().map(|(key, label)| Column::new(key, label, ColumnType::Text)).collect(),
+    }
+}
+
+pub(crate) async fn search(
+    db: &Database,
+    scope: Scope,
+    spec: &Spec,
+    args: Map<String, Value>,
+) -> Result<Table> {
+    let mut filter = doc! {
+        "_id.tenantId": scope.tenant.to_string(), "_id.organizationId": scope.organization.to_string(),
+        "instanceId": {"$exists": true},
+    };
+    for (param, field) in [
+        ("serial_number", "_id.serialNumber"),
+        ("customer_id", "customerId"),
+        ("version_id", "articleVersion.versionId"),
+    ] {
+        if let Some(value) = args.get(param).and_then(Value::as_str) {
+            filter.insert(field, value);
+        }
+    }
+    let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(25);
+    let collection = db.collection::<Instance>(SERIAL_NUMBERS);
+    let total = collection.count_documents(filter.clone()).await?;
+    let mut cursor = collection
+        .find(filter)
+        .sort(doc! {"shippedAt": -1, "_id": 1})
+        .limit(limit)
+        .await?;
+    let mut rows = Vec::new();
+    while cursor.advance().await? {
+        let instance = cursor.deserialize_current()?;
+        let mut row = Map::from_iter([
+            ("serial_number".into(), instance.key.serial_number.into()),
+            ("sku".into(), instance.key.sku.into()),
+            ("instance_id".into(), instance.instance_id.into()),
+            ("shipment_id".into(), instance.shipment_id.into()),
+            (
+                "shipped_at".into(),
+                instance
+                    .shipped_at
+                    .try_to_rfc3339_string()
+                    .map_err(Error::custom)?
+                    .into(),
+            ),
+        ]);
+        if let Some(id) = instance.customer_id {
+            row.insert("customer_id".into(), id.into());
+        }
+        if let Some(version) = instance.article_version {
+            row.insert("article_id".into(), version.article_id.to_string().into());
+            row.insert("version_id".into(), version.version_id.to_string().into());
+            row.insert("version".into(), version.label.into());
+        }
+        rows.push(row);
+    }
+    Ok(Table::new(spec, args, rows, total))
+}

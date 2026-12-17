@@ -25,7 +25,7 @@ use uuid::Uuid;
 const READ: &str = "inventory.reservation.read";
 const SHIP: &str = "inventory.shipment.write";
 /// A shipment names up to 50 lines and 200 serial numbers.
-const BODY_LIMIT: usize = 32 * 1024;
+const BODY_LIMIT: usize = 64 * 1024;
 const DB_TIME: Duration = Duration::from_secs(8);
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
@@ -169,6 +169,15 @@ struct ShipLine {
     /// One per unit of a serial-numbered article.
     #[serde(default)]
     serial_numbers: Vec<String>,
+    #[serde(default)]
+    serials: Vec<Assigned>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assigned {
+    serial_number: String,
+    version_id: String,
 }
 
 #[derive(Deserialize)]
@@ -190,9 +199,18 @@ impl Ship {
             if lines.iter().any(|other| other.line_id == line_id) {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            if !line.serials.is_empty() && !line.serial_numbers.is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let version_ids = line
+                .serials
+                .iter()
+                .map(|item| id(&item.version_id).map(|id| id.to_string()))
+                .collect::<Result<_, _>>()?;
             let serial_numbers = line
                 .serial_numbers
                 .iter()
+                .chain(line.serials.iter().map(|item| &item.serial_number))
                 .map(|serial| serial_number(serial).filter(|serial| serials.insert(serial.clone())))
                 .collect::<Option<Vec<_>>>()
                 .ok_or(StatusCode::BAD_REQUEST)?;
@@ -200,6 +218,7 @@ impl Ship {
                 line_id,
                 quantity: counted(&line.quantity, MAX_PIECES).ok_or(StatusCode::BAD_REQUEST)?,
                 serial_numbers,
+                version_ids,
             });
         }
         if serials.len() > MAX_SERIAL_NUMBERS {
@@ -262,6 +281,8 @@ async fn ship(
 
 #[derive(Debug, PartialEq, Serialize)]
 struct LineView {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reserved_versions: Vec<PickView>,
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
@@ -286,6 +307,16 @@ struct OrderShipments {
 
 fn line_view(line: &OpenLine, serial_numbered: &BTreeSet<String>) -> Option<LineView> {
     Some(LineView {
+        reserved_versions: line
+            .reserved_versions
+            .iter()
+            .map(|p| {
+                Some(PickView {
+                    article_version: (&p.article_version).into(),
+                    quantity: pieces(p.quantity)?,
+                })
+            })
+            .collect::<Option<_>>()?,
         line_id: line.line_id,
         sku: line.sku.clone(),
         product_revision: line.product_revision.clone(),
@@ -367,6 +398,7 @@ mod tests {
                 line_id: Uuid::from_u128(6),
                 quantity: 2,
                 serial_numbers: Vec::new(),
+                version_ids: Vec::new(),
             }]
         );
         let numbered = |serials: serde_json::Value| {

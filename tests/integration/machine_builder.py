@@ -343,6 +343,14 @@ def main():
                             shipment_id=first_id, serials={machine_line: [f" {first_serial} "]})
     assert status == 201 and first["delivery_note_number"].startswith("DN-"), (status, first)
     assert first["lines"][0]["serials"] == [{"serial_number": first_serial}], first
+    instances = "/v1/assistant/tools/delivered_instances"
+    assert inventory(instances, {"serial_number": first_serial})[0] == 403
+    status, _, table = inventory(instances, {"serial_number": first_serial}, subject=SHIPPER)
+    assert status == 200 and table["total"] == 1, (status, table)
+    unit = table["rows"][0]
+    assert unit["customer_id"] == customer["id"] and unit["shipment_id"] == first_id
+    assert unit["version_id"] == first["lines"][0]["versions"][0]["article_version"]["version_id"]
+    assert unit["shipped_at"] == first["shipped_at"]
     machines, spares = booked_out(MACHINE, machines, 1), booked_out(SPARE, spares, 8)
     booked_out(SCREWS, screw_stock, 250)
     partly = eventually(lambda: sales_order(order["id"], "partly_shipped", 1), "partial shipment in Sales")

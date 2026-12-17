@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.14.0
+  version: 1.15.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1403,7 +1403,10 @@ paths:
         (trimmed, 1-64 characters, unique within the shipment); other articles ship without
         (problem+json 422 with the rule). A serial number that already shipped for the same
         article is a conflict (problem+json 409). Master Data is read with the caller's token,
-        so the caller also needs master-data.article.read.
+        so the caller also needs master-data.article.read. Each serial creates one immutable
+        delivery record in the shipment transaction. When different versions ship on one line,
+        supply serials instead of serial_numbers, pairing each number with its actual version.
+        Counts must match the oldest-first picks from reserved_versions or the whole shipment fails.
       requestBody:
         required: true
         content:
@@ -1959,7 +1962,7 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (article_stock, stock_age, bin_usage). An authenticated caller without any of their permissions gets an empty list.
+        scope (article_stock, stock_age, bin_usage, delivered_instances). An authenticated caller without any of their permissions gets an empty list.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -1981,6 +1984,10 @@ paths:
         bin_usage requires both grants of readBinUsage. Optional warehouse code and limit
         (1–100, default 25). Lists active bins of active warehouses, fullest first;
         unset bins have status "No capacity set" instead of used and capacity quantities.
+        delivered_instances requires inventory.instance.read; filter by exact serial_number,
+        customer_id or shipped version_id. Returns up to 50 units (default 25), newest first,
+        with instance_id, serial_number, sku, article_id, version_id, version, shipment_id,
+        customer_id and shipped_at. Missing legacy evidence is omitted.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -2529,6 +2536,16 @@ components:
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
               serial_numbers: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/SerialNumber' }, description: One per unit of a serial-numbered article. }
+              serials:
+                type: array
+                maxItems: 200
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [serial_number, version_id]
+                  properties:
+                    serial_number: { $ref: '#/components/schemas/SerialNumber' }
+                    version_id: { $ref: '#/components/schemas/CanonicalId' }
     SerialNumber: { type: string, minLength: 1, maxLength: 64 }
     ShippedSerial:
       type: object
@@ -2597,6 +2614,15 @@ components:
               ready: { $ref: '#/components/schemas/ReceiptQuantity', description: Reserved for the line; this much can ship now. }
               outstanding: { $ref: '#/components/schemas/ReceiptQuantity', description: Still waiting for stock. }
               serial_numbered: { type: boolean, enum: [true], description: Ship one serial number per unit. }
+              reserved_versions:
+                description: Versions ready to ship in picking order, when known.
+                type: array
+                items:
+                  type: object
+                  required: [article_version, quantity]
+                  properties:
+                    article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+                    quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
         shipments: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/Shipment' } }
     ArticleStock:
       type: object

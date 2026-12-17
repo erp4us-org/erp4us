@@ -18,6 +18,10 @@ fn invalid() -> Error {
 }
 
 impl Hold {
+    pub(crate) fn into_picks(self) -> Vec<Pick> {
+        self.picks
+    }
+
     pub(crate) fn read(row: &Document) -> Result<Self> {
         let reserved = row
             .get_i32("reserved")

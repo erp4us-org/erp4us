@@ -100,10 +100,10 @@ pub(crate) enum OrderState {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ArticleVersion {
     #[serde(with = "uuid::serde::hyphenated")]
-    article_id: Uuid,
+    pub(crate) article_id: Uuid,
     #[serde(with = "uuid::serde::hyphenated")]
     pub(crate) version_id: Uuid,
-    label: String,
+    pub(crate) label: String,
 }
 
 impl ArticleVersion {
