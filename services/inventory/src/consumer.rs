@@ -1,3 +1,4 @@
+use crate::order_receipt::ArticleVersion;
 use crate::preview::{self, Rule, Warehouse, Warehouses};
 use crate::sales_order;
 use crate::values::{CountUnit, counted, whole_count};
@@ -77,6 +78,8 @@ pub(super) struct OrderLine {
     sku: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     quantity: Quantity,
 }
 
@@ -85,6 +88,8 @@ pub(super) struct OrderLine {
 #[serde(rename_all = "camelCase")]
 pub(super) struct OrderLines {
     order_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    customer_id: Option<Uuid>,
     revision: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery_date: Option<String>,
@@ -121,6 +126,10 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
         && lines.iter().enumerate().all(|(index, line)| {
             !line.line_id.is_nil()
                 && valid_item(&line.sku, line.product_revision.as_deref())
+                && line
+                    .article_version
+                    .as_ref()
+                    .is_none_or(|version| line.product_revision.is_none() && version.valid())
                 && counted(&line.quantity, 1000).is_some()
                 && lines[..index]
                     .iter()
@@ -139,7 +148,7 @@ fn valid_item(sku: &str, revision: Option<&str>) -> bool {
 }
 
 macro_rules! order_contract {
-    ($name:ty, $action:literal, $version:literal, |$payload:ident| $valid:expr) => {
+    ($name:ty, $action:literal, $version:literal, $support:literal, |$payload:ident| $valid:expr) => {
         impl Contract for $name {
             const ROUTE: Route<'static> = Route {
                 layer: Layer::Business,
@@ -150,7 +159,7 @@ macro_rules! order_contract {
             };
             const SCHEMA_VERSION: &'static str = $version;
             const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
-            const SCHEMA_SUPPORT: &'static str = concat!("=", $version);
+            const SCHEMA_SUPPORT: &'static str = $support;
             const DELIVERY: Delivery = Delivery::JetStream(STREAM);
 
             fn validate(&self) -> Result<(), Error> {
@@ -168,9 +177,22 @@ macro_rules! order_contract {
 impl OrderLines {
     fn valid(&self, first_revision: u32) -> bool {
         !self.order_id.is_nil()
+            && self.customer_id.is_none_or(|id| !id.is_nil())
             && self.revision >= first_revision
             && self.delivery_date.as_deref().is_none_or(valid_date)
             && valid_lines(&self.lines)
+    }
+
+    fn matches_schema(&self, minor: u64, patch: u64) -> bool {
+        patch == 0
+            && match minor {
+                0 => {
+                    self.customer_id.is_none()
+                        && self.lines.iter().all(|line| line.article_version.is_none())
+                }
+                1 => self.customer_id.is_some(),
+                _ => false,
+            }
     }
 }
 
@@ -197,14 +219,28 @@ pub(super) fn valid_date(date: &str) -> bool {
         .is_some_and(|(month, day)| time::Date::from_calendar_date(year, month, day).is_ok())
 }
 
-order_contract!(OrderConfirmed, "confirmed", "2.0.0", |event| event
-    .0
-    .valid(2));
-order_contract!(OrderChanged, "changed", "1.0.0", |event| event.0.valid(3));
-order_contract!(OrderCancelled, "cancelled", "1.0.0", |event| {
+order_contract!(
+    OrderConfirmed,
+    "confirmed",
+    "2.1.0",
+    ">=2.0.0, <2.2.0",
+    |event| event.0.valid(2)
+);
+order_contract!(
+    OrderChanged,
+    "changed",
+    "1.1.0",
+    ">=1.0.0, <1.2.0",
+    |event| event.0.valid(3)
+);
+order_contract!(OrderCancelled, "cancelled", "1.0.0", "=1.0.0", |event| {
     !event.order_id.is_nil()
         && event.revision >= 3
         && !event.reason.trim().is_empty()
+        && event
+            .lines
+            .iter()
+            .all(|line| line.article_version.is_none())
         && valid_lines(&event.lines)
 });
 
@@ -233,6 +269,7 @@ pub(super) struct FactLine {
     pub sku: String,
     /// `None` for a Master Data article sold without a Manufacturing product revision.
     pub product_revision: Option<String>,
+    pub article_version: Option<ArticleVersion>,
     pub requested: i32,
 }
 
@@ -243,6 +280,7 @@ pub(super) struct OrderFact {
     pub message_id: Uuid,
     pub correlation_id: Uuid,
     pub order_id: Uuid,
+    pub customer_id: Option<Uuid>,
     pub revision: u32,
     pub intent: Intent,
     /// The order's lines at this revision; for a cancellation, the lines it had.
@@ -269,6 +307,7 @@ fn fact_lines(lines: &[OrderLine]) -> Option<Vec<FactLine>> {
                 line_id: line.line_id,
                 sku: line.sku.clone(),
                 product_revision: line.product_revision.clone(),
+                article_version: line.article_version.clone(),
                 requested: counted(&line.quantity, 1000)?,
             })
         })
@@ -328,6 +367,9 @@ impl SalesEvent {
             Self::LineConfirmed(event) => line_fact(event),
             Self::Confirmed(event) => {
                 let order = &event.payload.0;
+                if !order.matches_schema(event.schema_version.minor, event.schema_version.patch) {
+                    return None;
+                }
                 let lines = fact_lines(&order.lines)?;
                 let mut fact = OrderFact::new(
                     event,
@@ -337,10 +379,14 @@ impl SalesEvent {
                     lines,
                 );
                 fact.delivery_date = order.delivery_date.clone();
+                fact.customer_id = order.customer_id;
                 Some(fact)
             }
             Self::Changed(event) => {
                 let order = &event.payload.0;
+                if !order.matches_schema(event.schema_version.minor, event.schema_version.patch) {
+                    return None;
+                }
                 let lines = fact_lines(&order.lines)?;
                 let mut fact = OrderFact::new(
                     event,
@@ -350,6 +396,7 @@ impl SalesEvent {
                     lines,
                 );
                 fact.delivery_date = order.delivery_date.clone();
+                fact.customer_id = order.customer_id;
                 Some(fact)
             }
             Self::Cancelled(event) => {
@@ -374,6 +421,7 @@ pub(super) fn line_fact(event: &Envelope<ConfirmedOrder>) -> Option<OrderFact> {
         line_id: line.line_id,
         sku: line.sku.clone(),
         product_revision: Some(line.product_revision.clone()),
+        article_version: None,
         requested: line.quantity()?,
     }];
     let mut fact = OrderFact::new(
@@ -399,6 +447,7 @@ impl OrderFact {
             message_id: event.message_id,
             correlation_id: event.correlation_id,
             order_id,
+            customer_id: None,
             revision,
             intent,
             lines,
@@ -792,6 +841,33 @@ mod tests {
             preview::AUTOMATION_PRODUCT,
             None
         ));
+    }
+
+    #[test]
+    fn keeps_the_customer_and_offered_version_only_on_the_new_wire() {
+        let text = include_str!("../../../contracts/examples/nats/sales-order-confirmed-v2.1.json");
+        let decode = || serde_json::from_str::<Envelope<OrderConfirmed>>(text).unwrap();
+        let event = decode();
+        event.validate().unwrap();
+        let customer = event.payload.0.customer_id;
+        let fact = SalesEvent::Confirmed(event).fact().unwrap();
+        assert_eq!(fact.customer_id, customer);
+        assert!(fact.customer_id.is_some());
+        assert_eq!(
+            fact.lines[0]
+                .article_version
+                .as_ref()
+                .unwrap()
+                .document()
+                .get_str("label"),
+            Ok("v1.2")
+        );
+        let mut event = decode();
+        event.schema_version.minor = 0;
+        assert!(SalesEvent::Confirmed(event).fact().is_none());
+        let mut event = decode();
+        event.payload.0.lines[0].product_revision = Some("A".into());
+        assert!(event.validate().is_err());
     }
 
     #[test]

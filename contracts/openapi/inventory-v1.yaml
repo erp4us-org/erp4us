@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.8.0
+  version: 1.10.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1128,9 +1128,52 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing receipt grant or no actor }
         '404': { description: No issued purchase order known in the authorized scope }
-        '409': { description: 'The order was cancelled, or command_id was used for other lines' }
+        '409': { description: 'The order was cancelled, the ordered version differs from the stock pool, or command_id was used for other lines' }
         '422': { description: 'More than is still open on a line, or a line not on the order' }
         '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
+  /v1/inventory/stock-versions/migrate:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: migrateStockVersions
+      description: >
+        Requires inventory.stock-correction.write and master-data.article.read. Assigns the original
+        v1.0 to unversioned whole-piece warehouse balances and active reservations for up to 50
+        article numbers in order. Quantities are preserved. Missing articles and conflicting
+        receipt evidence are reported as unresolved. Continue with next_after_sku as after_sku
+        and a new command_id until null. The same command by the same actor replays the saved result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command_id]
+              properties:
+                command_id: { $ref: '#/components/schemas/CanonicalId' }
+                after_sku: { $ref: '#/components/schemas/ReceiptSku' }
+            example: { command_id: 'fa224a26-09d6-4e8e-afbf-170e89f78c91' }
+      responses:
+        '200':
+          description: Counts of newly assigned records and article numbers still needing attention.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [balances, reservations, unresolved, next_after_sku]
+                properties:
+                  balances: { type: integer, minimum: 0 }
+                  reservations: { type: integer, minimum: 0 }
+                  unresolved: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/ReceiptSku' } }
+                  next_after_sku: { oneOf: [{ $ref: '#/components/schemas/ReceiptSku' }, { type: 'null' }] }
+              example: { balances: 49, reservations: 6, unresolved: [NM-0030], next_after_sku: NM-0050 }
+        '400': { description: Invalid command or cursor }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing permission or actor }
+        '409': { description: No warehouse or conflicting retry }
+        '503': { description: Stock or article versions unavailable or inconsistent }
   /v1/inventory/stock-corrections/preview:
     get:
       operationId: previewStockCorrection
@@ -2381,6 +2424,15 @@ components:
             properties:
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
+    OrderedArticleVersion:
+      description: Article version fixed on the purchase order, when known. Independent of the product revision.
+      type: object
+      additionalProperties: false
+      required: [article_id, version_id, label]
+      properties:
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        version_id: { $ref: '#/components/schemas/CanonicalId' }
+        label: { type: string, maxLength: 16, pattern: '^v[1-9][0-9]*\.(0|[1-9][0-9]*)$' }
     PurchaseReceipt:
       type: object
       additionalProperties: false
@@ -2401,6 +2453,7 @@ components:
             additionalProperties: false
             required: [line_id, sku, product_revision, quantity, received_total, ordered]
             properties:
+              article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               sku: { $ref: '#/components/schemas/ReceiptSku' }
               product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
@@ -2443,6 +2496,7 @@ components:
             additionalProperties: false
             required: [line_id, sku, product_revision, ordered, received, open]
             properties:
+              article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               sku: { $ref: '#/components/schemas/ReceiptSku' }
               product_revision: { $ref: '#/components/schemas/ReceiptRevision' }

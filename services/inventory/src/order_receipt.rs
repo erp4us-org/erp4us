@@ -94,6 +94,50 @@ pub(crate) enum OrderState {
     Cancelled,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ArticleVersion {
+    #[serde(with = "uuid::serde::hyphenated")]
+    article_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    version_id: Uuid,
+    label: String,
+}
+
+impl ArticleVersion {
+    pub(crate) fn valid(&self) -> bool {
+        let Some((line, order)) = self.label.strip_prefix('v').and_then(|v| v.split_once('.'))
+        else {
+            return false;
+        };
+        let (Ok(line), Ok(order)) = (line.parse::<u32>(), order.parse::<u32>()) else {
+            return false;
+        };
+        !self.article_id.is_nil()
+            && !self.version_id.is_nil()
+            && line > 0
+            && self.label.len() <= 16
+            && self.label == format!("v{line}.{order}")
+    }
+
+    pub(crate) fn document(&self) -> Document {
+        doc! {
+            "articleId": self.article_id.to_string(),
+            "versionId": self.version_id.to_string(),
+            "label": &self.label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OrderedLine {
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    article_version: Option<ArticleVersion>,
+    ordered: i32,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExpectedLine {
@@ -101,6 +145,8 @@ struct ExpectedLine {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     /// The warehouse stock the line is received into.
     stock: Document,
     ordered: i32,
@@ -190,15 +236,22 @@ impl ExpectedOrder {
             return Err(Error::custom(ConflictingMessage));
         }
         for line in &mut self.lines {
-            let Some((_, _, _, ordered)) = lines.iter().find(|(id, sku, version, _)| {
-                *id == line.line_id && *sku == line.sku && *version == line.product_revision
+            let Some(updated) = lines.iter().find(|item| {
+                item.line_id == line.line_id
+                    && item.sku == line.sku
+                    && item.product_revision == line.product_revision
             }) else {
                 return Err(Error::custom(ConflictingMessage));
             };
-            if *ordered < line.received || *ordered <= 0 {
+            if updated.ordered < line.received
+                || updated.ordered <= 0
+                || (line.article_version.is_some()
+                    && line.article_version != updated.article_version)
+            {
                 return Err(Error::custom(ConflictingMessage));
             }
-            line.ordered = *ordered;
+            line.article_version.clone_from(&updated.article_version);
+            line.ordered = updated.ordered;
         }
         self.state = if self.lines.iter().all(|l| l.received == l.ordered) {
             OrderState::Received
@@ -212,10 +265,14 @@ impl ExpectedOrder {
 
     fn consistent(&self) -> bool {
         self.schema_version == SCHEMA_VERSION
-            && self
-                .lines
-                .iter()
-                .all(|line| (0..=line.ordered).contains(&line.received) && line.ordered > 0)
+            && self.lines.iter().all(|line| {
+                (0..=line.ordered).contains(&line.received)
+                    && line.ordered > 0
+                    && line
+                        .article_version
+                        .as_ref()
+                        .is_none_or(ArticleVersion::valid)
+            })
             && (self.state != OrderState::Received
                 || (!self.lines.is_empty()
                     && self.lines.iter().all(|line| line.received == line.ordered)))
@@ -239,6 +296,8 @@ struct ReceiptLine {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     quantity: i32,
     received_total: i32,
     ordered: i32,
@@ -337,8 +396,7 @@ pub(crate) enum PurchaseFact {
         /// None for a purchase order for stock.
         sales_order_id: Option<Uuid>,
         expected_date: String,
-        /// Line ID, SKU, product revision and ordered pieces.
-        lines: Vec<(Uuid, String, Option<String>, i32)>,
+        lines: Vec<OrderedLine>,
     },
     Cancelled {
         purchase_order_id: Uuid,
@@ -376,22 +434,34 @@ impl PurchaseFact {
             "kind": kind, "purchaseOrderId": self.purchase_order_id().to_string(),
             "revision": self.revision(),
         };
-        // A redelivery of an amendment must describe exactly the same expected stock.
+        // Retain the original inbox intent for issues recorded without versions.
         if let Self::Issued {
-            amended: true,
+            amended,
             number,
             sales_order_id,
             expected_date,
             lines,
             ..
         } = self
+            && (*amended || lines.iter().any(|line| line.article_version.is_some()))
         {
             intent.insert("number", number);
             intent.insert("salesOrderId", sales_order_id.map(|id| id.to_string()));
             intent.insert("expectedDate", expected_date);
-            intent.insert("lines", lines.iter().map(|(id, sku, version, pieces)| {
-                doc! {"id": id.to_string(), "sku": sku, "version": version, "pieces": pieces}
-            }).collect::<Vec<_>>());
+            let rows: Vec<_> = lines
+                .iter()
+                .map(|line| {
+                    let mut row = doc! {
+                        "id": line.line_id.to_string(), "sku": &line.sku,
+                        "version": &line.product_revision, "pieces": line.ordered,
+                    };
+                    if let Some(version) = &line.article_version {
+                        row.insert("articleVersion", version.document());
+                    }
+                    row
+                })
+                .collect();
+            intent.insert("lines", rows);
         }
         intent
     }
@@ -493,12 +563,13 @@ async fn apply_once(
                 state: OrderState::Open,
                 lines: lines
                     .iter()
-                    .map(|(line_id, sku, revision, ordered)| ExpectedLine {
-                        line_id: *line_id,
-                        sku: sku.clone(),
-                        product_revision: revision.clone(),
-                        stock: warehouse.stock_key(sku, revision.as_deref()),
-                        ordered: *ordered,
+                    .map(|line| ExpectedLine {
+                        line_id: line.line_id,
+                        sku: line.sku.clone(),
+                        product_revision: line.product_revision.clone(),
+                        article_version: line.article_version.clone(),
+                        stock: warehouse.stock_key(&line.sku, line.product_revision.as_deref()),
+                        ordered: line.ordered,
                         received: 0,
                     })
                     .collect(),
@@ -731,6 +802,16 @@ async fn book(
             balance
         }
     };
+    if let Some(stored) = balance.get("articleVersion") {
+        let version: ArticleVersion = bson::from_bson(stored.clone()).map_err(Error::custom)?;
+        if line
+            .article_version
+            .as_ref()
+            .is_some_and(|ordered| ordered != &version)
+        {
+            return Err(reject(Rejected::Conflict));
+        }
+    }
     let served = serve(
         session,
         db,
@@ -949,6 +1030,7 @@ async fn receive_once(
         allocations.extend(book(session, db, scope, line, received.quantity).await?);
         line.received = total;
         lines.push(ReceiptLine {
+            article_version: line.article_version.clone(),
             line_id: line.line_id,
             sku: line.sku.clone(),
             product_revision: line.product_revision.clone(),
@@ -1093,6 +1175,7 @@ mod tests {
     #[test]
     fn expected_orders_are_consistent_or_unavailable() {
         let line = ExpectedLine {
+            article_version: None,
             line_id: Uuid::from_u128(6),
             sku: "MB-GUIDE".into(),
             product_revision: Some("A".into()),
@@ -1133,15 +1216,37 @@ mod tests {
             sales_order_id: Some(Uuid::from_u128(4)),
             revision: 3,
             expected_date: "2027-01-05".into(),
-            lines: vec![(
-                Uuid::from_u128(6),
-                "MB-GUIDE".into(),
-                Some("A".into()),
-                count,
-            )],
+            lines: vec![OrderedLine {
+                line_id: Uuid::from_u128(6),
+                sku: "MB-GUIDE".into(),
+                product_revision: Some("A".into()),
+                article_version: None,
+                ordered: count,
+            }],
         };
         let mut changed = order.clone();
         assert_ne!(amendment(2).intent(), amendment(3).intent());
+        let version = ArticleVersion {
+            article_id: Uuid::from_u128(10),
+            version_id: Uuid::from_u128(11),
+            label: "v1.1".into(),
+        };
+        let mut versioned = amendment(4);
+        if let PurchaseFact::Issued { lines, .. } = &mut versioned {
+            lines[0].article_version = Some(version.clone());
+        }
+        assert_ne!(versioned.intent(), amendment(4).intent());
+        changed.amend(&versioned).unwrap();
+        assert_eq!(changed.lines[0].article_version.as_ref(), Some(&version));
+        assert!(changed.amend(&amendment(4)).is_err());
+        if let PurchaseFact::Issued { lines, .. } = &mut versioned {
+            lines[0].article_version.as_mut().unwrap().version_id = Uuid::from_u128(12);
+        }
+        assert!(changed.amend(&versioned).is_err());
+        assert_eq!(
+            bson::from_document::<ExpectedOrder>(bson::to_document(&changed).unwrap()).unwrap(),
+            changed
+        );
         changed.state = OrderState::Cancelled;
         changed.cancellation = Some(Cancellation {
             reason: "Cancelled".into(),
