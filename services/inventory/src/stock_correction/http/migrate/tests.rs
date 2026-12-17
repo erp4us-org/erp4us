@@ -125,6 +125,8 @@ async fn migrate_existing_stock_in_pages() {
         .unwrap()
         .unwrap();
     assert_eq!(held.get_i32("reserved"), Ok(2));
+    assert!(crate::sales_order::plain(&held));
+    assert!(crate::sales_order::plain_or_shipped(&held));
     assert_eq!(
         balance.get_document("articleVersion").unwrap(),
         &versions["PART-01"]
