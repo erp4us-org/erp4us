@@ -131,6 +131,7 @@ pub struct BomDetail {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct BomLine {
+    pub requirement: Option<crate::VersionRequirement>,
     pub position: u32,
     pub sku: String,
     pub name: String,
@@ -157,6 +158,7 @@ pub enum ArticleStatus {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ArticleFacts {
+    pub matching_version_ids: Option<Vec<erp4us_owner_http::Uuid>>,
     pub lifecycle: ArticleLifecycle,
     pub new_document_use: NewDocumentUse,
     pub replacement_count: u32,
@@ -247,6 +249,7 @@ pub struct ExplosionRoot {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct StructureNode {
+    pub requirement: Option<crate::VersionRequirement>,
     pub sku: String,
     pub name: String,
     pub revision: Option<String>,
@@ -262,6 +265,7 @@ pub struct StructureNode {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct StructureTotal {
+    pub requirement: Option<crate::VersionRequirement>,
     pub sku: String,
     pub name: String,
     pub revision: Option<String>,

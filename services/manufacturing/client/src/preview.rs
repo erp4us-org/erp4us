@@ -38,6 +38,7 @@ pub struct GrossRequirements {
 
 #[derive(Debug, Deserialize)]
 pub struct GrossNode {
+    pub requirement: Option<crate::VersionRequirement>,
     pub sku: String,
     pub name: String,
     pub pieces: WholeEa,
@@ -48,6 +49,7 @@ pub struct GrossNode {
 
 #[derive(Debug, Deserialize)]
 pub struct GrossMaterial {
+    pub requirement: Option<crate::VersionRequirement>,
     pub sku: String,
     pub name: String,
     pub pieces: WholeEa,

@@ -316,14 +316,22 @@ pub(crate) struct LineView {
 
 #[derive(Serialize, Clone)]
 pub(crate) struct ArticleView {
+    matching_version_ids: Vec<uuid::Uuid>,
     lifecycle: Lifecycle,
     new_document_use: &'static str,
     replacement_count: u32,
 }
 
 impl ArticleView {
-    pub(crate) fn from_facts(facts: &crate::bom::article::Facts) -> Self {
+    pub(crate) fn from_facts(
+        facts: &crate::bom::article::Facts,
+        matching_version_ids: Vec<uuid::Uuid>,
+    ) -> Self {
         Self {
+            matching_version_ids: match facts.new_document_use {
+                NewDocumentUse::Allowed | NewDocumentUse::Discouraged => matching_version_ids,
+                _ => Vec::new(),
+            },
             lifecycle: facts.lifecycle,
             new_document_use: match facts.new_document_use {
                 NewDocumentUse::Allowed => "allowed",

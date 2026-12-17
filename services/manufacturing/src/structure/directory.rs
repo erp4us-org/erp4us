@@ -460,12 +460,20 @@ pub(super) async fn detail(
     .await?;
     let mut article_status = None;
     let mut facts = std::collections::BTreeMap::new();
+    let mut versions = std::collections::BTreeMap::new();
     if with_status {
         let skus: Vec<String> = document.lines.iter().map(|line| line.sku.clone()).collect();
-        match within(async { Ok(article::facts_many(&bearer(&headers)?, scope, &skus).await?) })
-            .await
+        match within(async {
+            let token = bearer(&headers)?;
+            let found = article::facts_many(&token, scope, &skus).await?;
+            let releases =
+                crate::bom::versions::batch(&token, scope, found.values().flatten().map(|f| f.id))
+                    .await?;
+            Ok((found, releases))
+        })
+        .await
         {
-            Ok(found) => facts = found,
+            Ok(found) => (facts, versions) = found,
             Err(_) => article_status = Some("unavailable"),
         }
     }
@@ -473,10 +481,15 @@ pub(super) async fn detail(
         .lines
         .iter()
         .map(|line| {
-            let view = facts
-                .get(&line.sku)
-                .and_then(Option::as_ref)
-                .map(ArticleView::from_facts);
+            let view = facts.get(&line.sku).and_then(Option::as_ref).map(|f| {
+                ArticleView::from_facts(
+                    f,
+                    versions
+                        .get(&f.id)
+                        .map(|v| v.matching(line.requirement))
+                        .unwrap_or_default(),
+                )
+            });
             LineView::new(line, view)
         })
         .collect();
