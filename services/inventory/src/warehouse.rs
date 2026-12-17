@@ -20,6 +20,7 @@ mod stock_count;
 pub(super) mod stock_run;
 mod store;
 mod transfer;
+mod usage;
 
 pub(super) use http::routes;
 pub(crate) use store::{lock_for_stock, provision, single_active};
@@ -54,6 +55,8 @@ struct Location {
     name: String,
     parent_id: Option<Uuid>,
     active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capacity: Option<usage::Capacity>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +82,7 @@ impl Layout {
                 name: "General".into(),
                 parent_id: None,
                 active: true,
+                capacity: None,
             }],
         }
     }

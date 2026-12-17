@@ -1,7 +1,7 @@
 use super::{
     Layout, Location, MAX_PAGE, Reject, Warehouse, directory, journal,
     order_admission::{self, settlement},
-    relocation, reservation, stock, store, transfer, valid_code, valid_name,
+    relocation, reservation, stock, store, transfer, usage, valid_code, valid_name,
 };
 use crate::{
     netting,
@@ -22,7 +22,7 @@ mod count;
 mod fulfillment;
 mod kanban;
 
-const READ: &str = "inventory.warehouse.read";
+pub(super) const READ: &str = "inventory.warehouse.read";
 const WRITE: &str = "inventory.warehouse.write";
 const STOCK_READ: &str = "inventory.warehouse-stock.read";
 const DIRECTORY_READ: &str = "inventory.warehouse-stock.directory.read";
@@ -62,6 +62,10 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
             get(location).put(edit_location),
         )
         .route(
+            "/v1/inventory/warehouses/{warehouse_id}/bin-usage",
+            get(bin_usage),
+        )
+        .route(
             "/v1/inventory/warehouses/{warehouse_id}/stock",
             get(observe_stock),
         )
@@ -99,7 +103,9 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
         )
 }
 
-async fn bounded<T>(operation: impl Future<Output = MongoResult<T>>) -> Result<T, StatusCode> {
+pub(super) async fn bounded<T>(
+    operation: impl Future<Output = MongoResult<T>>,
+) -> Result<T, StatusCode> {
     bounded_with(operation, storage_status).await
 }
 
@@ -416,6 +422,18 @@ impl LocationView {
     }
 }
 
+async fn bin_usage(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Path(warehouse): Path<Uuid>,
+) -> Result<Json<usage::Usage>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    authorize(&state.auth, &headers, DIRECTORY_READ)?;
+    bounded(usage::read(&state.db, scope, id(warehouse)?))
+        .await
+        .map(Json)
+}
+
 async fn locations(
     State(state): State<Inventory>,
     headers: HeaderMap,
@@ -454,6 +472,7 @@ struct CreateLocation {
     code: String,
     name: String,
     parent_id: Option<Uuid>,
+    capacity: Option<usage::Capacity>,
 }
 
 async fn create_location(
@@ -472,6 +491,7 @@ async fn create_location(
         code: request.code,
         name: request.name,
         parent_id: request.parent_id.map(id).transpose()?,
+        capacity: request.capacity,
     };
     let layout = bounded(store::edit(
         &state.db,
@@ -493,6 +513,32 @@ struct EditLocation {
     name: String,
     parent_id: Option<Uuid>,
     active: bool,
+    #[serde(default, deserialize_with = "capacity_change")]
+    capacity: Option<Option<usage::Capacity>>,
+}
+
+// Older clients omit the field. Only an explicit null clears the saved limit.
+fn capacity_change<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<usage::Capacity>>, D::Error> {
+    Option::deserialize(input).map(Some)
+}
+
+#[test]
+fn older_edits_preserve_capacity_and_only_null_clears_it() {
+    use serde_json::json;
+    let mut body = json!({"expected_revision": 5, "name": "Rack", "active": true});
+    let edit = |value| serde_json::from_value::<EditLocation>(value);
+    assert!(edit(body.clone()).unwrap().capacity.is_none());
+    body["capacity"] = json!(null);
+    assert!(matches!(edit(body.clone()).unwrap().capacity, Some(None)));
+    body["capacity"] = json!({"value": "25", "unit": "EA"});
+    let saved = edit(body.clone()).unwrap().capacity.flatten().unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), body["capacity"]);
+    for (n, unit) in [("0", "EA"), ("1.5", "EA"), ("2", "KG")] {
+        body["capacity"] = json!({"value": n, "unit": unit});
+        assert!(edit(body.clone()).is_err());
+    }
 }
 
 async fn edit_location(
@@ -510,6 +556,7 @@ async fn edit_location(
         name: request.name,
         parent_id: request.parent_id.map(id).transpose()?,
         active: request.active,
+        capacity: request.capacity,
     };
     let layout = bounded(store::edit(
         &state.db,
