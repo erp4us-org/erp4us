@@ -29,6 +29,7 @@ pub(crate) fn router() -> Router<Sales> {
             get(payments).post(record),
         )
         .route("/v1/sales/invoices/{id}", get(detail))
+        .route("/v1/sales/invoices/by-number/{number}", get(by_number))
         .route("/v1/sales/invoices/{id}/pdf", get(pdf))
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
@@ -195,6 +196,20 @@ async fn issue(
         ResultOfIssue::Missing => Err(StatusCode::NOT_FOUND),
         ResultOfIssue::Invalid => Err(StatusCode::UNPROCESSABLE_ENTITY),
     }
+}
+
+async fn by_number(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(number): Path<String>,
+) -> Result<Json<Invoice>, StatusCode> {
+    let caller = scope(&app.auth, &headers, VIEW)?;
+    app.orders
+        .invoice_by_number(caller, &number)
+        .await
+        .map_err(storage)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn detail(

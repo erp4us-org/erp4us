@@ -148,6 +148,20 @@ impl Store {
         self.invoices().find_one(filter(scope, id)).await
     }
 
+    pub(crate) async fn invoice_by_number(
+        &self,
+        scope: Scope,
+        number: &str,
+    ) -> Result<Option<Invoice>, Error> {
+        let mut query = scoped(scope);
+        query.insert("invoice.invoice_number", number);
+        Ok(self
+            .invoices()
+            .find_one(query)
+            .await?
+            .map(|saved| saved.invoice))
+    }
+
     pub(crate) async fn items(
         &self,
         scope: Scope,

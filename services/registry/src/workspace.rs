@@ -293,6 +293,7 @@ impl Grants {
             Catalog::Reorder,
             Catalog::StockPurchase,
             Catalog::QuotationMail,
+            Catalog::InvoiceMail,
             Catalog::PurchaseOrderMail,
             Catalog::ManageUsers,
             Catalog::ConfirmationReview,
