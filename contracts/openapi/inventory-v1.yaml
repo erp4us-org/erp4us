@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.7.0
+  version: 1.8.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -428,6 +428,47 @@ paths:
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
         '503': { description: Warehouse storage or provisioned indexes unavailable }
+  /v1/inventory/warehouses/{warehouse_id}/bin-usage:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    get:
+      operationId: readBinUsage
+      description: >
+        Requires inventory.warehouse.read and inventory.warehouse-stock.directory.read.
+        Active bins, fullest first by actual ratio, then bins without a capacity. Counts
+        physical pieces including reservations, not unplaced stock or stock in child bins.
+      responses:
+        '200':
+          description: Layout and bin balances from one snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [warehouse_revision, rows]
+                properties:
+                  warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+                  rows:
+                    type: array
+                    maxItems: 256
+                    items:
+                      type: object
+                      required: [warehouse, location_id, code, used, capacity]
+                      properties:
+                        warehouse: { $ref: '#/components/schemas/WarehouseCode' }
+                        location_id: { $ref: '#/components/schemas/CanonicalId' }
+                        code: { $ref: '#/components/schemas/WarehouseCode' }
+                        used:
+                          description: Pieces in the capacity unit; null when no capacity is set.
+                          type: [string, 'null']
+                          pattern: '^(0|[1-9][0-9]*)$'
+                        capacity: { $ref: '#/components/schemas/BinCapacity' }
+        '400': { description: Invalid scope or warehouse ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No layout in this scope }
+        '503': { description: Warehouse storage unavailable }
   /v1/inventory/warehouses/{warehouse_id}/locations:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1873,7 +1914,7 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (article_stock, stock_age). An authenticated caller without any of their permissions gets an empty list.
+        scope (article_stock, stock_age, bin_usage). An authenticated caller without any of their permissions gets an empty list.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -1892,6 +1933,9 @@ paths:
       description: >
         Runs one read tool with the caller's own credentials and the permission its catalog entry
         names. Arguments are checked against the tool's parameters; nothing is written.
+        bin_usage requires both grants of readBinUsage. Optional warehouse code and limit
+        (1–100, default 25). Lists active bins of active warehouses, fullest first;
+        unset bins have status "No capacity set" instead of used and capacity quantities.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -2785,6 +2829,16 @@ components:
         revision: { $ref: '#/components/schemas/LayoutRevision' }
         active: { type: boolean }
         linked_existing: { type: boolean, description: This layout was attached to an existing warehouse UUID. }
+    BinCapacity:
+      description: Advisory maximum in whole pieces, not a restriction on stock movements.
+      oneOf:
+        - type: 'null'
+        - type: object
+          additionalProperties: false
+          required: [value, unit]
+          properties:
+            value: { type: string, pattern: '^[1-9][0-9]{0,9}$', description: At most 2147483647 pieces. }
+            unit: { type: string, description: Configured count unit (default EA). }
     LocationDetails:
       type: object
       required: [id, code, name, parent_id, active]
@@ -2794,6 +2848,7 @@ components:
         name: { $ref: '#/components/schemas/WarehouseName' }
         parent_id: { $ref: '#/components/schemas/NullableLocationId' }
         active: { type: boolean }
+        capacity: { $ref: '#/components/schemas/BinCapacity' }
     WarehouseCursor:
       description: Last returned code when another page exists; null at the end.
       oneOf:
@@ -2837,6 +2892,7 @@ components:
         code: { $ref: '#/components/schemas/WarehouseCode' }
         name: { $ref: '#/components/schemas/WarehouseName' }
         parent_id: { $ref: '#/components/schemas/NullableLocationId', description: Null or omitted creates a root. }
+        capacity: { $ref: '#/components/schemas/BinCapacity' }
     UpdateLocation:
       type: object
       additionalProperties: false
@@ -2845,6 +2901,7 @@ components:
         expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
         name: { $ref: '#/components/schemas/WarehouseName' }
         parent_id: { $ref: '#/components/schemas/NullableLocationId', description: Null or omitted makes the location a root. }
+        capacity: { $ref: '#/components/schemas/BinCapacity', description: Omit to keep the current limit or send null to clear it. }
         active: { type: boolean }
     WarehouseStockQuantity:
       type: string
