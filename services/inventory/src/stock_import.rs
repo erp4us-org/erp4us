@@ -382,6 +382,7 @@ fn request(row: &Row) -> Result<(Request, bool), Vec<String>> {
         Some(counted) if errors.is_empty() => Ok((
             Request {
                 sku: sku.to_owned(),
+                version_id: None,
                 product_revision: revision.map(str::to_owned),
                 counted,
                 expected: None,
@@ -425,11 +426,20 @@ async fn check_rows(
             warehouse,
             &request.sku,
             request.product_revision.as_deref(),
+            None,
             request.counted,
         )
         .await
         {
-            Ok(outcome) => outcome,
+            Ok((outcome, _)) => outcome,
+            Err(error) if error.get_custom::<Rejected>() == Some(&Rejected::VersionRequired) => {
+                reports.push(Report::error(
+                    row.row,
+                    &key,
+                    vec!["Count each article version separately".to_owned()],
+                ));
+                continue;
+            }
             Err(error) if error.get_custom::<Rejected>() == Some(&Rejected::Conflict) => {
                 reports.push(Report::error(
                     row.row,
@@ -495,6 +505,7 @@ async fn book_rows(
             correction_id,
             request: Request {
                 sku: report.key.clone(),
+                version_id: None,
                 product_revision: report.product_revision.clone(),
                 counted,
                 expected: Some(expected),
@@ -509,7 +520,7 @@ async fn book_rows(
             }
             Err(error) => match error.get_custom::<Rejected>() {
                 Some(Rejected::NoDifference) => row.status = Status::Unchanged,
-                Some(Rejected::Conflict) => {
+                Some(Rejected::Conflict | Rejected::VersionRequired) => {
                     row.status = Status::Error;
                     row.errors =
                         vec!["The stock changed since the check; check the file again".to_owned()];
@@ -686,6 +697,7 @@ mod tests {
             (
                 Request {
                     sku: "NM-1000".into(),
+                    version_id: None,
                     product_revision: Some("A".into()),
                     counted: 3,
                     expected: None,

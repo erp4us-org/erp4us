@@ -162,6 +162,44 @@ async fn ship_the_received_release_against_an_older_offer() {
     cancelled.message_id = Uuid::new_v4();
     cancelled.revision += 1;
     sales_order::apply(&db, wh, &cancelled).await.unwrap();
+    use crate::stock_correction::{self as count, Rejected as CountError};
+    for id in [None, Some(Uuid::new_v4())] {
+        let err = count::preview(&db, wh, &line.sku, None, id, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.get_custom::<CountError>(),
+            Some(&CountError::VersionRequired)
+        );
+    }
+    let mut correction = count::Command {
+        actor: scope.actor,
+        warehouse: wh,
+        correction_id: Uuid::new_v4(),
+        request: count::Request {
+            sku: line.sku.clone(),
+            product_revision: None,
+            version_id: Some(offered.version_id),
+            counted: 0,
+            expected: Some(1),
+            reason: "Missing piece".into(),
+        },
+    };
+    let (booked, created) = count::correct(&db, &correction).await.unwrap();
+    assert!(created);
+    assert_eq!(booked.outcome.changes[0].sales_order_id, waiting.order_id);
+    assert_eq!(booked.outcome.changes[0].quantity, -1);
+    assert!(!count::correct(&db, &correction).await.unwrap().1);
+    let (preview, _) = count::preview(&db, wh, &line.sku, None, Some(delivered.version_id), 2)
+        .await
+        .unwrap();
+    assert_eq!(preview.difference(), 0);
+    correction.correction_id = Uuid::new_v4();
+    correction.request.expected = Some(0);
+    correction.request.counted = 1;
+    correction.request.reason = "Piece found".into();
+    let (booked, _) = count::correct(&db, &correction).await.unwrap();
+    assert_eq!(booked.outcome.changes[0].quantity, 1);
     let mut ship = ship;
     ship.order_id = waiting.order_id;
     ship.shipment_id = Uuid::new_v4();

@@ -75,6 +75,47 @@ impl Pool {
         &self.0
     }
 
+    pub(crate) fn counted_layer(&self, id: Option<uuid::Uuid>) -> Option<&Layer> {
+        match id {
+            Some(id) => self
+                .0
+                .iter()
+                .find(|l| l.version.as_ref().is_some_and(|v| v.version_id == id)),
+            None if self.0.len() == 1 => self.0.first(),
+            None => None,
+        }
+    }
+
+    pub(crate) fn correct(
+        &mut self,
+        version: Option<&ArticleVersion>,
+        free: i32,
+        counted: i32,
+    ) -> Result<()> {
+        let invalid = || reject(Rejected::Inconsistent);
+        let (physical, available) = self.totals();
+        let single = self.0.len() == 1;
+        let layer = self
+            .0
+            .iter_mut()
+            .find(|l| l.version.as_ref() == version)
+            .ok_or_else(invalid)?;
+        if free < 0
+            || free > counted
+            || (available - layer.available).checked_add(free).is_none()
+            || physical
+                .zip(layer.on_hand)
+                .is_some_and(|(all, old)| (all - old).checked_add(counted).is_none())
+        {
+            return Err(invalid());
+        }
+        layer.available = free;
+        if single || physical.is_some() {
+            layer.on_hand = Some(counted);
+        }
+        Ok(())
+    }
+
     pub(crate) fn totals(&self) -> (Option<i32>, i32) {
         self.sum(|_| true)
     }
