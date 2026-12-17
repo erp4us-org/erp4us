@@ -10,35 +10,23 @@ mostly by talking to the assistant:
 
 | Step | What the user can do | State | Issues |
 |---|---|---|---|
-| 0. Clean foundation | Exact quantity and money types, one error format, no demo code in services | in progress: 109 `preview-*` feature sites remain in 27 service files; `ui/`, `crates/erpctl` and 10 root compose files are still in this repository | [#633](https://github.com/erp4us-org/erp4us/issues/633) [#634](https://github.com/erp4us-org/erp4us/issues/634) |
+| 0. Foundation | Exact quantities and money, consistent errors and service boundaries | in progress | [#633](https://github.com/erp4us-org/erp4us/issues/633) |
 | 1. Master data | Customers, suppliers, articles with unit and price, sold from Master Data | done | [#636](https://github.com/erp4us-org/erp4us/issues/636) [#671](https://github.com/erp4us-org/erp4us/issues/671) |
 | 2. Quotation | Quotation with several lines, price basis per N units | done | [#637](https://github.com/erp4us-org/erp4us/issues/637) [#673](https://github.com/erp4us-org/erp4us/issues/673) |
 | 3. Order | Convert the quotation into an order and confirm it | done | [#638](https://github.com/erp4us-org/erp4us/issues/638) |
 | 4. Purchase | See what is missing for an order, create purchase orders to suppliers | done | [#639](https://github.com/erp4us-org/erp4us/issues/639) |
 | 5. Goods receipt | Book incoming goods and allocate them to waiting orders | done | [#640](https://github.com/erp4us-org/erp4us/issues/640) |
-| 6. Shipment | Ship complete or partial orders with a delivery note | done | [#641](https://github.com/erp4us-org/erp4us/issues/641) |
+| 6. Shipment | Ship complete or partial orders with serial numbers where required and a delivery note | done | [#641](https://github.com/erp4us-org/erp4us/issues/641) |
 | 7. Assistant | Ask about any step and let it prepare the next action; answers from documents | done, documents in progress | [#642](https://github.com/erp4us-org/erp4us/issues/642) [#643](https://github.com/erp4us-org/erp4us/issues/643) [#675](https://github.com/erp4us-org/erp4us/issues/675) |
-| 8. Install | Self-host the whole stack with a few commands | done, updates open | [Platform #262](https://github.com/erp4us-org/erp4us-platform/issues/262) |
+| 8. Install | Self-host the whole stack with a few commands | done, including confirmed updates | [Platform #262](https://github.com/erp4us-org/erp4us-platform/issues/262) |
 
-All Goal 1 screens exist in the [Workspace UI](https://github.com/erp4us-org/erp4us-ui) and are moving to spartan/ui
-([erp4us-ui#398](https://github.com/erp4us-org/erp4us-ui/issues/398)).
+The [Workspace](https://github.com/erp4us-org/erp4us-ui) covers the business process.
+See [Using erp4us](https://erp4us-org.github.io/docs/using-erp4us/) for current screens.
 
-### To make Goal 1 usable by a real business
+### Remaining work
 
-| What | Issues |
-|---|---|
-| Own letterhead and logo on quotation, order confirmation, purchase order and delivery note | [#692](https://github.com/erp4us-org/erp4us/issues/692) (done; PO PDF [#695](https://github.com/erp4us-org/erp4us/issues/695) done for purchase orders of orders and stock; assistant [#696](https://github.com/erp4us-org/erp4us/issues/696) open) |
-| Start: import master data (done), set opening stock (done) | [#682](https://github.com/erp4us-org/erp4us/issues/682) [#683](https://github.com/erp4us-org/erp4us/issues/683) |
-| Sell services (installation hours) and propose delivery dates (both done) | [#684](https://github.com/erp4us-org/erp4us/issues/684) [#685](https://github.com/erp4us-org/erp4us/issues/685) |
-| Restock without a sales order, supplier article numbers (both done; printed on the PO PDF with [#695](https://github.com/erp4us-org/erp4us/issues/695), mail matching with [#652](https://github.com/erp4us-org/erp4us/issues/652)) | [#681](https://github.com/erp4us-org/erp4us/issues/681) [#686](https://github.com/erp4us-org/erp4us/issues/686) |
-| Cancel the rest of a partly shipped order (done), serial numbers at shipment | [#680](https://github.com/erp4us-org/erp4us/issues/680) [#687](https://github.com/erp4us-org/erp4us/issues/687) |
-| Company mailbox (IMAP/SMTP) connected in Documents, with "send quotation SQ-… to the customer" and "send purchase order PO-… to the supplier" (done); next: supplier order confirmations by mail, inbound mail proposals | [#712](https://github.com/erp4us-org/erp4us/issues/712) [#689](https://github.com/erp4us-org/erp4us/issues/689) [#652](https://github.com/erp4us-org/erp4us/issues/652) [#661](https://github.com/erp4us-org/erp4us/issues/661) |
-| Commercial rounding as decided in ADR 0009 | [#688](https://github.com/erp4us-org/erp4us/issues/688) |
-| Every action also works without a language model | [#690](https://github.com/erp4us-org/erp4us/issues/690) |
-| Several companies in one installation (done) | [#677](https://github.com/erp4us-org/erp4us/issues/677) |
-| Update the installation and single services from the admin panel | [erp4us-platform#257](https://github.com/erp4us-org/erp4us-platform/issues/257) [#262](https://github.com/erp4us-org/erp4us-platform/issues/262) |
-
-We work through the rows from top to bottom, one at a time, each across backend, UI and platform.
+- Supplier confirmations and proposals from incoming mail ([#652](https://github.com/erp4us-org/erp4us/issues/652), [#661](https://github.com/erp4us-org/erp4us/issues/661)).
+- Document answers and coverage without a language model ([#675](https://github.com/erp4us-org/erp4us/issues/675), [#690](https://github.com/erp4us-org/erp4us/issues/690)).
 
 The reference scenario for the whole goal is the end-to-end test
 [tests/integration/machine_builder.py](tests/integration/machine_builder.py).

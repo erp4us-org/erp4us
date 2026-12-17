@@ -18,9 +18,9 @@ deployment or wire format of its own. AI is off by default.
   revision and invariants on the separate, confirmed command.
 - A fake provider returns fixed synthetic output for tests.
 
-## OpenAI-compatible provider
+## HTTP provider
 
-`OpenAiProvider` talks to `POST /v1/chat/completions` (non-streaming) and `POST /v1/embeddings`:
+The provider talks to `POST /v1/chat/completions` (non-streaming) and `POST /v1/embeddings`:
 
 - `ModelRequest::Chat { system, user }` and plain text generation; `with_json_mode` adds
   `response_format: {"type":"json_object"}`. Tool calls are rejected.

@@ -17,13 +17,13 @@ flowchart LR
 
 | Service | Owns |
 |---|---|
-| master-data | Articles, units, business partners (customers and suppliers) |
+| master-data | Articles and versions, units, partners, company profile and imports |
 | sales | Quotations, orders, order confirmation, dispatch |
 | procurement | Purchase proposals, supplier quotes, purchase orders |
 | inventory | Warehouse, stock ledger, reservations, goods receipt, shortages |
-| documents | Uploaded files (PDF, mail) in S3-compatible storage |
-| registry | Assistant: questions in natural language, intent, proposals, notifications |
-| diagnostics | Read-only health of the running stack for operators |
+| documents | Files and versions, private downloads and company mail |
+| registry | Assistant: questions in natural language, proposals and notifications; users and roles |
+| diagnostics | Health and logs; previews and confirmation of host agent actions |
 | article-delivery | Article event relay and receipt consumer |
 | manufacturing | Bills of material and production runs (not needed for the current focus) |
 
@@ -43,7 +43,8 @@ without one, and the operator chooses a local or remote model.
   index and event. Service and agent calls get the same checks as people.
 - Writes and their events are committed together (transactional outbox); consumers deduplicate.
   Delivery is at least once, never assumed exactly once. No distributed transactions.
-- Quantities have a unit, money has an ISO 4217 currency, both are exact decimals. Business dates
+- Quantities have a unit, money has an ISO 4217 currency, both are exact decimals. Sales and purchase orders use commercial rounding (half-up);
+  issued records retain their saved amounts. Business dates
   are separate from UTC timestamps.
 - Wire formats: OpenAPI 3.1 and JSON Schema in [`contracts/`](../contracts), NATS subjects and
   envelope per [nats-messaging](specifications/nats-messaging.md).

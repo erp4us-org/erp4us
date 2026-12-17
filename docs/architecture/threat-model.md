@@ -12,13 +12,16 @@ Protect business documents, personal data, tenant boundaries, inventory and fina
 
 ## Current exposure and limits
 
-The local bootstrap Compose publishes only the API on loopback; MongoDB has no host port. Use this bootstrap with synthetic data on a trusted local machine only. The API validates signed access tokens and checks both scope selectors and an operation-specific permission against an operator-managed subject binding. Lookup queries use both scope fields. Trusted configuration and the issuer signing keys are part of the authorization boundary; never use fixture keys outside local tests. `.env` is visible to trusted host/Docker operators and must not be shared. The service does not fetch keys from token-supplied URLs. Key and grant changes require replacing the files and recreating the service; the bootstrap does not provide real-time token revocation, online key rotation, TLS termination, audit trail, rate limiting, or disaster recovery.
+The local bootstrap Compose publishes only the API on loopback; the database has no host port. Use this bootstrap with synthetic data on a trusted local machine only. The API validates signed access tokens and checks both scope selectors and an operation-specific permission against an operator-managed subject binding. Lookup queries use both scope fields. Trusted configuration and the issuer signing keys are part of the authorization boundary; never use fixture keys outside local tests. `.env` is visible to trusted host/Docker operators and must not be shared. The service does not fetch keys from token-supplied URLs. The bootstrap uses local fixture credentials. In an installed stack, the identity library
+can refresh signing keys on an unknown key ID and reload managed grants from the configured
+principals file. Neither guarantees instant token revocation. Keep the administration console
+private and protect the host agent socket and backup bundles as operator access.
+See [installation and recovery](https://github.com/erp4us-org/erp4us-platform/blob/main/docs/operations.md).
 
-Review the operational risks of the actual configuration before any non-local deployment. Apply the controls above to the intended trust boundaries and follow the [stage policy](../engineering/release-stages.md) for exposure and recovery evidence. The Alpha demo requires a proven stop and recovery path for disposable synthetic data; coordinated backup/restore and supported upgrade evidence belong to Beta and Production qualification.
+## Retrieval boundaries
 
-## Federated knowledge — fixture evidence and proposed controls
-
-The [Registry Article evidence pilot](../rfc/federated-knowledge.md#article-evidence-pilot) exercises verified tenant, organization and actor admission, per-row fixture ACL filtering and Master Data reauthorization against a fixed owner route. OIDC and owner authorization remain the selected architecture. External retrieval, ingestion, index recovery and evidence passed to a model require the proposed controls below and their own qualification.
+Treat retrieved material as untrusted. Enforce the caller's scope at the source,
+independently of any model or search configuration.
 
 | Crossing | Failure to prevent | Required control before activation |
 |---|---|---|
