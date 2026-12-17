@@ -229,10 +229,10 @@ impl Tool {
                 r#"article_by_sku {"sku": text}: the Article with exactly this SKU, with its commercial facts when set."#
             }
             Self::ArticleGet => {
-                r#"article_get {"article_id": uuid}: one Article by an id returned by an earlier tool result. When set, commercial holds its kind (machine, spare_part, bought_in_part or service, sold per hour), sales and purchase price, and preferred supplier partner_id with lead time in days."#
+                r#"article_get {"article_id": uuid}: article by earlier result ID, including kind, prices, preferred supplier and lead time when set."#
             }
             Self::PartnerSearch => {
-                r#"partner_search {"role": "customer"|"supplier", "query": text}: ranked business partners by code or name."#
+                r#"partner_search {"role": "customer"|"supplier"}: list customers (Kunden) or suppliers. Optional "query": non-empty code or name to search."#
             }
             Self::PartnerGet => {
                 r#"partner_get {"partner_id": uuid}: one business partner by an id returned by an earlier tool result, with its addresses, contact and payment days when set."#
@@ -403,13 +403,21 @@ pub(super) fn validate(
             json!({"article_id": known_id(arguments, "article_id", seen)?})
         }
         Tool::PartnerSearch => {
-            only(arguments, &["role", "query"])?;
+            if arguments.contains_key("query") {
+                only(arguments, &["role", "query"])?;
+            } else {
+                only(arguments, &["role"])?;
+            }
             let role = match arguments.get("role").and_then(Value::as_str) {
                 Some("customer") => PartnerRole::Customer,
                 Some("supplier") => PartnerRole::Supplier,
                 _ => return Err(InvalidArguments),
             };
-            json!({"role": role, "query": text(arguments, "query")?})
+            if arguments.contains_key("query") {
+                json!({"role": role, "query": text(arguments, "query")?})
+            } else {
+                json!({"role": role})
+            }
         }
         Tool::PartnerGet => {
             only(arguments, &["partner_id"])?;
@@ -878,6 +886,26 @@ pub(super) async fn execute(
             return searched(result);
         }
         Tool::PartnerSearch => {
+            if invocation.arguments.get("query").is_none() {
+                let path = format!("/v1/partners?role={}&limit=25", argument("role"));
+                let page = owners
+                    .get(Owner::MasterData, &path, scope, bearer)
+                    .await?
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                let items = page["items"]
+                    .as_array()
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                let matches: Vec<_> = items
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "partner_id": p["id"], "name": p["name"], "code": p["code"]
+                        })
+                    })
+                    .collect();
+                let data = json!({"matches": matches, "truncated": !page["next_after"].is_null()});
+                return searched(Ok((path, data, matches.is_empty())));
+            }
             let role = if argument("role") == "supplier" {
                 PartnerRole::Supplier
             } else {

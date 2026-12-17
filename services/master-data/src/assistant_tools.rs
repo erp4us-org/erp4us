@@ -22,6 +22,7 @@ use erp4us_assistant_tools::{
 use erp4us_identity::{Auth, Denial};
 use erp4us_values::UnitPrice;
 use mongodb::bson::{Document, doc};
+use num_bigint::BigInt;
 use serde_json::{Map, Value, json};
 use std::{cmp::Ordering, collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
@@ -30,29 +31,39 @@ use uuid::Uuid;
 const ARTICLE_READ: &str = "master-data.article.read";
 const PARTNER_READ: &str = "master-data.partner.read";
 const DEADLINE: Duration = Duration::from_secs(5);
-/// Filters and sorting consider at most this many matching Articles.
-const CANDIDATES: i64 = 1000;
+/// Keep only the best rows after each batch, even in a large catalogue.
+const SORT_BATCH: usize = 1000;
 const KINDS: [&str; 4] = ["machine", "spare_part", "bought_in_part", "service"];
 
 fn article_search() -> Spec {
     Spec {
         name: "article_search".into(),
-        description: "Find articles by words of their SKU or name, by a list of SKUs (for \
-                      example from the previous result) and by kind, sorted by SKU, name, sales \
-                      price or purchase price. Without text or SKUs it lists all articles."
+        description: "List articles (Artikel). Omit filters to list all, use limit for a count. \
+                      Most expensive: sort sales_price, direction desc. Combine filters as needed."
             .into(),
         permission: ARTICLE_READ.into(),
         kind: "article".into(),
         parameters: vec![
             Param::new("text", ParamType::Text, "Words or the SKU of the article"),
+            Param::new(
+                "name_contains",
+                ParamType::Text,
+                "Literal part of the name only, ignoring case",
+            ),
             Param::new("skus", ParamType::Texts, "Only these SKUs"),
             Param::new("kind", ParamType::Choice, "Only articles of this kind").choices(&KINDS),
             Param::new(
                 "sort",
                 ParamType::Choice,
-                "Order of the rows; prices ascending, articles without a price last",
+                "Sort key (default sku); prices by currency, missing prices last",
             )
             .choices(&["sku", "name", "sales_price", "purchase_price"]),
+            Param::new(
+                "direction",
+                ParamType::Choice,
+                "Sort direction (default asc)",
+            )
+            .choices(&["asc", "desc"]),
             Param::new(
                 "limit",
                 ParamType::Integer,
@@ -66,6 +77,7 @@ fn article_search() -> Spec {
             Column::new("kind", "Kind", ColumnType::Text),
             Column::new("sales_price", "Sales price", ColumnType::Money),
             Column::new("purchase_price", "Purchase price", ColumnType::Money),
+            Column::new("article_id", "Article ID", ColumnType::Id),
         ],
     }
 }
@@ -216,17 +228,46 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// Prices of one currency compare by amount; articles without a price come last.
-fn by_price(left: Option<&UnitPrice>, right: Option<&UnitPrice>) -> Ordering {
+/// Compare per unit, including prices quoted per 100 pieces. Cross multiplication
+/// avoids rounding, even for the largest supported price and quantity basis.
+fn unit_order(left: &UnitPrice, right: &UnitPrice) -> Ordering {
+    if left.per.value == right.per.value {
+        return left.amount.cmp(&right.amount);
+    }
+    let cross = |a: &UnitPrice, b: &UnitPrice| {
+        BigInt::from(a.amount.units())
+            * b.per.value.units()
+            * 10u64.pow(u32::from(b.amount.scale() + a.per.value.scale()))
+    };
+    cross(left, right).cmp(&cross(right, left))
+}
+
+/// Group by currency and always place articles without a price last.
+fn by_price(left: Option<&UnitPrice>, right: Option<&UnitPrice>, descending: bool) -> Ordering {
     match (left, right) {
         (Some(left), Some(right)) => left
             .currency
             .to_string()
             .cmp(&right.currency.to_string())
-            .then_with(|| left.amount.cmp(&right.amount)),
+            .then_with(|| {
+                if descending {
+                    unit_order(right, left)
+                } else {
+                    unit_order(left, right)
+                }
+            }),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
+    }
+}
+
+fn sort_price(article: &Article, sales: bool) -> Option<&UnitPrice> {
+    let facts = &article.commercial.as_ref()?.facts;
+    if sales {
+        facts.sales_price.as_ref()
+    } else {
+        facts.purchase_price.as_ref()
     }
 }
 
@@ -268,40 +309,54 @@ async fn search(
     if let Some(kind) = arguments.get("kind").and_then(Value::as_str) {
         filter.insert("commercial.kind", kind);
     }
-    let mut articles = read(store, filter.clone()).await?;
-    let total = if articles.len() < CANDIDATES as usize {
-        articles.len() as u64
-    } else {
-        store.articles().count_documents(filter).await?
+    let name = arguments
+        .get("name_contains")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase);
+    let sort = arguments
+        .get("sort")
+        .and_then(Value::as_str)
+        .unwrap_or("sku");
+    let descending = arguments.get("direction").and_then(Value::as_str) == Some("desc");
+    let compare = |l: &Article, r: &Article| {
+        let (a, b) = if descending { (r, l) } else { (l, r) };
+        match sort {
+            "name" => a.name.cmp(&b.name),
+            "sales_price" | "purchase_price" => {
+                let sales = sort == "sales_price";
+                by_price(sort_price(l, sales), sort_price(r, sales), descending)
+            }
+            _ => a.sku.cmp(&b.sku),
+        }
+        .then_with(|| l.sku.cmp(&r.sku))
     };
-    let sales = |article: &Article| {
-        article
-            .commercial
-            .as_ref()
-            .and_then(|c| c.facts.sales_price.clone())
-    };
-    let purchase = |article: &Article| {
-        article
-            .commercial
-            .as_ref()
-            .and_then(|c| c.facts.purchase_price.clone())
-    };
-    match arguments.get("sort").and_then(Value::as_str) {
-        Some("name") => articles.sort_by(|l, r| l.name.cmp(&r.name).then(l.sku.cmp(&r.sku))),
-        Some("sales_price") => articles
-            .sort_by(|l, r| by_price(sales(l).as_ref(), sales(r).as_ref()).then(l.sku.cmp(&r.sku))),
-        Some("purchase_price") => articles.sort_by(|l, r| {
-            by_price(purchase(l).as_ref(), purchase(r).as_ref()).then(l.sku.cmp(&r.sku))
-        }),
-        _ => articles.sort_by(|l, r| l.sku.cmp(&r.sku)),
-    }
     let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
+    let mut articles = Vec::new();
+    let mut total = 0;
+    let mut cursor = store.articles().find(filter).max_time(DEADLINE).await?;
+    while cursor.advance().await? {
+        let article = cursor.deserialize_current()?;
+        if name
+            .as_ref()
+            .is_some_and(|part| !article.name.to_lowercase().contains(part))
+        {
+            continue;
+        }
+        total += 1;
+        articles.push(article);
+        if articles.len() == SORT_BATCH {
+            articles.sort_unstable_by(compare);
+            articles.truncate(limit);
+        }
+    }
+    articles.sort_unstable_by(compare);
     let rows = articles
         .iter()
         .take(limit)
         .map(|article| {
             let facts = article.commercial.as_ref().map(|c| &c.facts);
             row(json!({
+                "article_id": article.id,
                 "sku": article.sku,
                 "name": article.name,
                 "kind": facts.map(|f| kind_name(f.kind)),
@@ -386,7 +441,6 @@ async fn read(store: &Store, filter: Document) -> mongodb::error::Result<Vec<Art
         .find(filter)
         .sort(doc! { "sku": 1 })
         .collation(Store::binary_collation())
-        .limit(CANDIDATES)
         .await?;
     let mut articles = Vec::new();
     while cursor.advance().await? {
@@ -436,5 +490,23 @@ mod tests {
         for spec in specs() {
             assert!(spec.valid(), "{}", spec.name);
         }
+    }
+
+    #[test]
+    fn most_expensive_first_compares_unit_prices_and_keeps_unpriced_articles_last() {
+        let price = |amount: &str, per: &str| {
+            serde_json::from_value::<UnitPrice>(
+                json!({"amount":amount,"currency":"EUR","per":{"value":per,"unit":"EA"}}),
+            )
+            .unwrap()
+        };
+        let single = price("1.52", "1");
+        let bulk = price("151.999999", "100");
+        assert_eq!(by_price(Some(&single), Some(&bulk), true), Ordering::Less);
+        assert_eq!(
+            by_price(Some(&single), Some(&bulk), false),
+            Ordering::Greater
+        );
+        assert_eq!(by_price(None, Some(&bulk), true), Ordering::Greater);
     }
 }

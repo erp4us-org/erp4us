@@ -28,6 +28,7 @@ pub(in crate::workspace) enum Question {
     /// Words or the SKU of an article on order.
     Arrival(String),
     TopCustomers,
+    OpenQuotations,
     Invoices {
         overdue: bool,
     },
@@ -531,6 +532,26 @@ fn words(text: &str) -> Option<String> {
     .then(|| text.to_owned())
 }
 
+/// A simple list/count request with no other criteria. Leave names, dates, supplier
+/// offers, commands and compound questions to the regular routing.
+fn open_offers(text: &str) -> Option<Language> {
+    let mut noun = None;
+    let mut open = false;
+    for word in text.split_whitespace() {
+        match word {
+            "angebote" | "verkaufsangebote" | "kundenangebote" => noun = Some(Language::German),
+            "quotations" | "quotes" => noun = Some(Language::English),
+            "offen" | "offene" | "offenen" | "open" | "outstanding" => open = true,
+            "bitte" | "welche" | "wie" | "viele" | "sind" | "noch" | "zeige" | "zeig" | "mir"
+            | "alle" | "unsere" | "die" | "liste" | "auf" | "wir" | "haben" | "aktuell"
+            | "which" | "how" | "many" | "are" | "still" | "list" | "show" | "me" | "our"
+            | "all" | "the" | "sales" | "customer" | "please" => {}
+            _ => return None,
+        }
+    }
+    noun.filter(|_| open)
+}
+
 pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
     let lower = question
         .split_whitespace()
@@ -540,6 +561,9 @@ pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
     let text = lower.trim_end_matches(['?', '!', '.', ' ']);
     let exact = |list: &[&str]| list.contains(&text);
     let found = |question, language| Some(Lookup { question, language });
+    if let Some(language) = open_offers(text) {
+        return found(Question::OpenQuotations, language);
+    }
     if exact(CHEAPEST_DE) {
         return found(Question::Cheapest, Language::German);
     }
@@ -594,6 +618,23 @@ pub(in crate::workspace) async fn answer(
     };
     let english = lookup.language == Language::English;
     let (text, table) = match lookup.question {
+        Question::OpenQuotations => {
+            let Some(table) = run.call("open_quotations", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let count = table.total;
+            let mut text = pick(
+                english,
+                format!("Open sales quotations: {count}."),
+                format!("Offene Verkaufsangebote: {count}."),
+            );
+            let numbers = table.texts("quotation_number");
+            if !numbers.is_empty() {
+                text.push(' ');
+                text.push_str(&numbers.join(", "));
+            }
+            (text, table)
+        }
         Question::WhereUsed(sku) => {
             let Some(table) = run.call("bom_where_used", json!({"sku": sku})).await? else {
                 return Ok(Err(Clarification::Unsupported));

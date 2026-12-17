@@ -51,7 +51,7 @@ impl Source {
 #[derive(Clone)]
 pub(in crate::workspace) struct Offered {
     pub(super) source: Source,
-    pub(super) spec: Spec,
+    pub(in crate::workspace) spec: Spec,
 }
 
 /// The tools the configured owners offer to the caller, each name once. An owner that does
@@ -70,6 +70,20 @@ pub(in crate::workspace) async fn discover(
             continue;
         };
         for spec in catalog.tools {
+            // These names also drive exact reads and record selection. Only their owner
+            // can supply the corresponding facts.
+            if matches!(spec.name.as_str(), "article_search" | "open_quotations")
+                && !matches!(
+                    (owner, spec.name.as_str(), spec.permission.as_str()),
+                    (
+                        Owner::MasterData,
+                        "article_search",
+                        "master-data.article.read"
+                    ) | (Owner::Sales, "open_quotations", "sales.quotation.read")
+                )
+            {
+                continue;
+            }
             if spec.valid()
                 && spec.name != attention::TOOL
                 && offered.len() < MAX_TOOLS
@@ -148,6 +162,9 @@ pub(super) fn describe(tool: &Offered) -> String {
             if param.required {
                 text.push_str(", required");
             }
+            if let Some(maximum) = param.maximum {
+                text.push_str(&format!(", 1..{maximum}"));
+            }
             if !param.choices.is_empty() {
                 text.push_str(": ");
                 text.push_str(&param.choices.join("|"));
@@ -164,8 +181,9 @@ pub(super) fn describe(tool: &Offered) -> String {
         .map(|column| column.key.as_str())
         .collect();
     format!(
-        "{}: {} Arguments: {}. Returns a table of {} rows with {}.",
+        "{} ({}): {} Arguments: {}. Returns a table of {} rows with {}.",
         tool.spec.name,
+        tool.source.service(),
         tool.spec.description,
         if parameters.is_empty() {
             "none".to_owned()

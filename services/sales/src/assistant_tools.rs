@@ -1,4 +1,4 @@
-//! The assistant's typed read tool over orders: which customers ordered the most in a period.
+//! The assistant's typed reads over customer quotations, orders and invoices.
 //! Registry discovers it at `GET /v1/assistant/tools`; it runs with the caller's own
 //! credentials and permission.
 use crate::{READ, Sales, domain::Draft, invoice::VIEW};
@@ -32,7 +32,7 @@ const PERIODS: [&str; 5] = [
 fn top_customers() -> Spec {
     Spec {
         name: "top_customers".into(),
-        description: "The customers with the highest order value in a period: the net total \
+        description: "Ranking only, not a customer directory. The customers with the highest order value in a period: the net total \
                       of their confirmed orders (cancelled orders do not count), by the date \
                       each order was confirmed. Without a period: this year."
             .into(),
@@ -74,6 +74,25 @@ fn top_customers() -> Spec {
     }
 }
 
+fn open_quotations() -> Spec {
+    Spec {
+        name: "open_quotations".into(),
+        description: "Open sales quotations (offene Angebote) to customers: issued, still valid \
+                      and awaiting a customer decision. Up to 50, highest number first."
+            .into(),
+        permission: crate::quotation::READ.into(),
+        kind: "quotation".into(),
+        parameters: vec![],
+        columns: vec![
+            Column::new("quotation_number", "Quotation", ColumnType::Text),
+            Column::new("customer", "Customer", ColumnType::Text),
+            Column::new("total", "Net total", ColumnType::Money),
+            Column::new("valid_until", "Valid until", ColumnType::Text),
+            Column::new("quotation_id", "Quotation ID", ColumnType::Id),
+        ],
+    }
+}
+
 fn invoice_tools() -> [Spec; 3] {
     let balances = |name: &str, description: &str| Spec {
         name: name.into(),
@@ -100,13 +119,36 @@ fn invoice_tools() -> [Spec; 3] {
     ]
 }
 
-async fn billing(
+async fn sales_table(
     app: &Sales,
     scope: erp4us_identity::Scope,
     spec: &Spec,
-    today: Date,
+    now: OffsetDateTime,
 ) -> Result<Table, StatusCode> {
-    let (rows, count) = if spec.name == "monthly_revenue" {
+    let today = now.date();
+    let (rows, count) = if spec.name == "open_quotations" {
+        let (items, count) = app
+            .orders
+            .open_quotations(scope, now)
+            .await
+            .map_err(crate::storage)?;
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            let issued = item.issuance.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let total = item.offer.total_amount();
+            rows.push(Map::from_iter([
+                ("quotation_number".into(), issued.quotation_number.into()),
+                ("customer".into(), item.offer.customer().name().into()),
+                (
+                    "total".into(),
+                    money(&total.amount(), &total.currency().to_string()),
+                ),
+                ("valid_until".into(), issued.valid_until.into()),
+                ("quotation_id".into(), item.id.to_string().into()),
+            ]));
+        }
+        (rows, count)
+    } else if spec.name == "monthly_revenue" {
         let sum = app
             .orders
             .monthly_revenue(scope, today)
@@ -143,20 +185,24 @@ pub(crate) fn router() -> Router<Sales> {
         .route("/v1/assistant/tools/{name}", post(run))
 }
 
+fn specs() -> impl Iterator<Item = Spec> {
+    [top_customers(), open_quotations()]
+        .into_iter()
+        .chain(invoice_tools())
+}
+
 /// The tools the caller may run in the requested scope.
 async fn catalog(
     State(app): State<Sales>,
     headers: HeaderMap,
 ) -> Result<Json<Catalog>, StatusCode> {
-    let mut tools = match app.auth.authorize(&headers, READ) {
-        Ok(_) => vec![top_customers()],
-        Err(Denial::Forbidden) => Vec::new(),
-        Err(denial) => return Err(denial.scoped_http_status()),
-    };
-    match app.auth.authorize(&headers, VIEW) {
-        Ok(_) => tools.extend(invoice_tools()),
-        Err(Denial::Forbidden) => {}
-        Err(denial) => return Err(denial.scoped_http_status()),
+    let mut tools = Vec::new();
+    for spec in specs() {
+        match app.auth.authorize(&headers, &spec.permission) {
+            Ok(_) => tools.push(spec),
+            Err(Denial::Forbidden) => {}
+            Err(denial) => return Err(denial.scoped_http_status()),
+        }
     }
     Ok(Json(Catalog { tools }))
 }
@@ -167,8 +213,7 @@ async fn run(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Table>, StatusCode> {
-    let spec = std::iter::once(top_customers())
-        .chain(invoice_tools())
+    let spec = specs()
         .find(|spec| spec.name == name)
         .ok_or(StatusCode::NOT_FOUND)?;
     let scope = crate::scope(&app.auth, &headers, &spec.permission)?;
@@ -176,10 +221,10 @@ async fn run(
         .ok()
         .and_then(|arguments| spec.arguments(&arguments).ok())
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    if spec.permission == VIEW {
+    if spec.name != "top_customers" {
         return tokio::time::timeout(
             Duration::from_secs(5),
-            billing(&app, scope, &spec, OffsetDateTime::now_utc().date()),
+            sales_table(&app, scope, &spec, OffsetDateTime::now_utc()),
         )
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -310,8 +355,7 @@ mod tests {
 
     #[test]
     fn the_catalog_is_valid() {
-        assert!(top_customers().valid());
-        assert!(invoice_tools().iter().all(Spec::valid));
+        assert!(specs().all(|spec| spec.valid()));
     }
 
     #[test]

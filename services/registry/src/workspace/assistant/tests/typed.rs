@@ -22,7 +22,12 @@ fn column(key: &str, kind: &str) -> Value {
 }
 
 fn spec(name: &str, kind: &str, parameters: Vec<Value>, columns: Vec<Value>) -> Value {
-    json!({"name": name, "description": format!("Synthetic {name}."), "permission": "synthetic.read",
+    let permission = match name {
+        "article_search" => "master-data.article.read",
+        "open_quotations" => "sales.quotation.read",
+        _ => "synthetic.read",
+    };
+    json!({"name": name, "description": format!("Synthetic {name}."), "permission": permission,
            "kind": kind, "parameters": parameters, "columns": columns})
 }
 
@@ -55,10 +60,14 @@ fn specs() -> Vec<Value> {
             "article_search",
             "articles",
             vec![
+                param("text", "text", false),
+                param("name_contains", "text", false),
                 param("skus", "texts", false),
                 json!({"name": "sort", "description": "Order.", "type": "choice",
                        "choices": ["sku", "sales_price", "purchase_price"]}),
-                param("limit", "integer", false),
+                json!({"name":"direction", "description":"Direction.", "type":"choice",
+                    "choices":["asc","desc"]}),
+                json!({"name":"limit", "type":"integer", "description":"Rows.", "maximum":50}),
             ],
             articles(),
         ),
@@ -89,6 +98,164 @@ fn specs() -> Vec<Value> {
             ],
         ),
     ]
+}
+
+#[tokio::test]
+async fn german_directory_reads_use_the_owner_schema_and_repair_a_malformed_call_once() {
+    let owner = serve(|request| match request.path.as_str() {
+        "/v1/assistant/tools" => Reply::json(200, &json!({"tools": specs()})),
+        "/v1/assistant/tools/article_search" => {
+            let args: Value = serde_json::from_str(&request.body).unwrap();
+            let rows = (1..=args["limit"].as_u64().unwrap_or(1))
+                .map(|n| article(&format!("MCH-{n}"), "Conveyor", "12.50")).collect();
+            Reply::json(200, &table("article_search", &args, rows))
+        }
+        "/v1/articles:find-by-sku?sku=MCH-1001" => Reply::json(200, &json!({
+            "article_id": super::ARTICLE_ID, "sku":"MCH-1001","name":"Conveyor"
+        })),
+        "/v1/partners?role=customer&limit=25" => Reply::json(200, &json!({
+            "items":[{"id":super::PARTNER_ID, "code":"K-1","name":"Testkunde", "contact":"private"}],
+            "next_after":null
+        })),
+        _ => Reply::json(404, &json!({})),
+    }).await;
+    let cases = [
+        (
+            "Zeige mir drei Artikel.",
+            "article_search",
+            json!({"limit":3}),
+            "3 Artikel.",
+        ),
+        (
+            "Zeige mir die fünf teuersten Artikel.",
+            "article_search",
+            json!({"sort":"sales_price","direction":"desc","limit":5}),
+            "5 Artikel.",
+        ),
+        (
+            "Welche Artikel enthalten Conveyor im Namen?",
+            "article_search",
+            json!({"name_contains":"Conveyor"}),
+            "Conveyor",
+        ),
+        (
+            "Wie heißt der Artikel MCH-1001?",
+            "article_by_sku",
+            json!({"sku":"MCH-1001"}),
+            "Conveyor",
+        ),
+        (
+            "Welche Kunden haben wir?",
+            "partner_search",
+            json!({"role":"customer"}),
+            "Testkunde",
+        ),
+    ];
+    let mut script = vec![super::completion(
+        r#"{"action":"article_search","tool":"article_search","arguments":{"query":""}}"#,
+        Some((20, 10)),
+    )];
+    for (_, name, args, answer) in &cases {
+        script.extend([tool(name, args), done(answer, &[1])]);
+    }
+    let model = scripted(script).await;
+    let gateway = Gateway::start(&Setup::new(), Some(&model), &owner).await;
+    for (i, (question, name, args, answer)) in cases.into_iter().enumerate() {
+        let (status, body) = gateway.ask(question).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["answer"], answer, "{body}");
+        assert_eq!(body["usage"]["model_calls"], if i == 0 { 3 } else { 2 });
+        assert_eq!(body["usage"]["tool_calls"], 1);
+        assert_eq!(body["steps"][0]["tool"], name);
+        assert_eq!(body["steps"][0]["arguments"], args);
+        assert_eq!(owner.count(), i + 1);
+        if name == "article_search" {
+            assert_eq!(
+                serde_json::from_str::<Value>(&owner.requests()[i].body).unwrap(),
+                args
+            );
+        }
+    }
+    let prompts = model.requests();
+    assert!(prompts[1].body.contains("Correct your last response"));
+    assert!(prompts[1].body.contains("call_tool"));
+    assert!(!prompts.last().unwrap().body.contains("private"));
+}
+
+#[tokio::test]
+async fn open_quotations_use_sales_even_when_purchasing_has_an_empty_list() {
+    let sales = serve(|request| {
+        let spec = spec(
+            "open_quotations",
+            "quotation",
+            vec![],
+            vec![column("quotation_number", "text")],
+        );
+        if request.path == "/v1/assistant/tools" {
+            return Reply::json(200, &json!({"tools":[spec]}));
+        }
+        assert_eq!(request.path, "/v1/assistant/tools/open_quotations");
+        Reply::json(
+            200,
+            &json!({"kind":"quotation","columns":spec["columns"],"total":2,
+            "query":{"tool":"open_quotations", "arguments":{}},
+            "rows":[{"quotation_number":"SQ-00000001"},{"quotation_number":"SQ-00000002"}]}),
+        )
+    })
+    .await;
+    let purchasing = owner(vec![(
+        "/v1/assistant/tools",
+        200,
+        json!({"tools":[
+            spec("open_po_lines","purchase_line",vec![],vec![column("sku","text")])
+        ]}),
+    )])
+    .await;
+    let mut cfg = config(&purchasing);
+    cfg["sales"] = json!(sales.addr);
+    let gateway =
+        Gateway::start_with_config(&["sales.quotation.read", BUYER[0]], cfg.clone(), None).await;
+    for text in [
+        "Welche Angebote sind noch offen?",
+        "Liste alle offenen Verkaufsangebote auf.",
+        "Open sales quotations",
+    ] {
+        let (status, body) = gateway.ask(text).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["result"]["query"]["service"], "sales", "{body}");
+        assert_eq!(body["result"]["rows"].as_array().unwrap().len(), 2);
+        assert!(body["answer"].as_str().unwrap().contains('2'));
+        assert!(body["answer"].as_str().unwrap().contains("SQ-00000001"));
+    }
+    let buyer = Gateway::start_with_config(&BUYER, cfg, None).await;
+    let (_, body) = buyer.ask("Welche Angebote sind noch offen?").await;
+    assert_eq!(body["kind"], "clarification");
+    assert_eq!((sales.count(), purchasing.count()), (3, 0));
+}
+
+#[tokio::test]
+async fn an_invalid_typed_argument_cannot_spend_a_second_retry_or_leak_into_the_hint() {
+    let owner = owners().await;
+    for args in [
+        json!({"limit":51}),
+        json!({"query":"private-marker"}),
+        json!({"text":""}),
+        json!({"direction":"down"}),
+    ] {
+        let model = scripted(vec![
+            tool("article_search", &args),
+            tool("article_search", &args),
+            done("None", &[1]),
+        ])
+        .await;
+        let gateway = Gateway::start(&Setup::new(), Some(&model), &owner).await;
+        let (_, body) = gateway.ask("Zeige mir einige Artikel.").await;
+        assert_eq!(super::reason(&body), "model_invalid");
+        assert!(body["message"].as_str().unwrap().contains("Suchkriterien"));
+        assert_eq!(model.count(), 2);
+        assert!(!model.requests()[1].body.contains("private-marker"));
+    }
+    assert_eq!(owner.count(), 0);
 }
 
 fn eur(amount: &str) -> Value {
@@ -424,11 +591,12 @@ async fn the_model_runs_an_owner_tool_and_answers_with_its_typed_result() {
     assert_eq!(body["result"]["total"], 3);
     let request: Value = serde_json::from_str(&model.requests()[0].body).unwrap();
     let system = request["messages"][0]["content"].as_str().unwrap();
-    // Owner tools are offered next to the built-in reads; a built-in read keeps its name.
+    // The model and follow-ups share the owner's article schema.
     for name in ["bom_where_used", "article_prices", "article_search"] {
         assert!(system.contains(name), "{name}");
     }
-    assert!(!system.contains("Synthetic article_search."), "{system}");
+    assert!(system.contains("Synthetic article_search."), "{system}");
+    assert!(!system.contains("article_search {\"query\""), "{system}");
     // The model's result is the conversation's last result: the follow-up needs no model.
     let stocked = ask(&gateway, "nur die mit Bestand", Some(SESSION)).await;
     assert_eq!(stocked["source"], "deterministic", "{stocked}");

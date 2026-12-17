@@ -2680,6 +2680,7 @@ dependencies = [
  "hyper-util",
  "image",
  "mongodb",
+ "num-bigint",
  "serde",
  "serde_json",
  "sha2",

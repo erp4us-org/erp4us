@@ -32,6 +32,7 @@ pub(super) enum Catalog {
     Shortage,
     /// Sales orders by business number.
     SalesOrder,
+    Quotations,
     /// What a confirmed Sales order still needs, from Procurement and Inventory.
     OrderAvailability,
     /// Purchase orders raised for Sales orders.
@@ -100,6 +101,7 @@ impl Catalog {
                 "master-data.article.read",
             ],
             Self::SalesOrder => &["sales.order.read"],
+            Self::Quotations => &["sales.quotation.read"],
             Self::OrderAvailability => &[
                 "procurement.purchase-order.read",
                 "inventory.reservation.read",
@@ -210,6 +212,7 @@ impl Catalog {
             | Self::SavedQuotes
             | Self::Shortage
             | Self::SalesOrder
+            | Self::Quotations
             | Self::OrderAvailability
             | Self::PurchaseOrders
             | Self::ArticleStock

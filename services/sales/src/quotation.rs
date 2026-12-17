@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-const READ: &str = "sales.quotation.read";
+pub(crate) const READ: &str = "sales.quotation.read";
 const WRITE_DRAFT: &str = "sales.quotation.draft.write";
 const ISSUE: &str = "sales.quotation.issue";
 const DECIDE: &str = "sales.quotation.record-decision";

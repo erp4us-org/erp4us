@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.14.0
+  version: 0.15.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -2469,7 +2469,10 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (article_search, article_prices). An authenticated caller without any of their permissions gets an empty list.
+        scope (article_search, article_prices). article_search accepts an empty object, optional text,
+        name_contains (literal, case insensitive), skus and kind filters, sort (sku, name, sales_price
+        or purchase_price), direction (asc or desc) and limit (1–50). An authenticated caller without
+        any of their permissions gets an empty list.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
