@@ -128,6 +128,7 @@ def main():
     # The issued order reaches Inventory through its durable event.
     expected = eventually(lambda: expected_in_inventory(draft["purchase_order_id"]), "issued order in Inventory")
     assert expected["purchase_order_number"] == issued["purchase_order_number"]
+    assert expected["lines"][0]["article_version"] == po_line["article_version"]
     assert expected["sales_order_id"] == later["id"] and expected["receipts"] == []
     assert [(row["line_id"], row["ordered"], row["open"]) for row in expected["lines"]] == [
         (po_line["line_id"], each(5), each(5))]
@@ -148,6 +149,7 @@ def main():
     status, _, first = inventory(receipts, receive)
     assert status == 201, (status, first)
     assert [(row["quantity"], row["received_total"]) for row in first["lines"]] == [(each(3), each(3))]
+    assert first["lines"][0]["article_version"] == po_line["article_version"]
     assert [(row["sales_order_id"], row["line_id"], row["quantity"], row["delivery_date"])
             for row in first["allocations"]] == [
         (sooner["id"], sooner_line, each(2), sooner_date), (later["id"], later_line, each(1), later_date)]
