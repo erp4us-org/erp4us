@@ -264,7 +264,7 @@ def convert_and_verify(path, offer, issued, command):
     assert confirmed["status"] == "confirmed" and confirmed["source_quotation"] == order["source_quotation"]
     outbox = json.loads(mongo_confirmation(order["id"])["envelope_json"])
     assert outbox["messageType"].endswith(".sales.event.order.confirmed.v2")
-    assert outbox["payload"] == {"orderId": order["id"], "revision": 2, "lines": [{
+    assert outbox["payload"] == {"orderId": order["id"], "customerId": order["customer"]["id"], "revision": 2, "lines": [{
         "lineId": order["line"]["id"], "sku": quoted["sku"],
         "productRevision": quoted["product_revision"], "quantity": each("10"),
     }]}
@@ -345,7 +345,7 @@ def convert_multi_line(path, accepted):
     number = headers["Sales-Order-Number"]
     outbox = json.loads(mongo_confirmation(order["id"])["envelope_json"])
     assert outbox["payload"] == {
-        "orderId": order["id"], "revision": 2, "deliveryDate": "2099-03-15",
+        "orderId": order["id"], "customerId": order["customer"]["id"], "revision": 2, "deliveryDate": "2099-03-15",
         "lines": [{"lineId": line["id"], "sku": line["sku"], "productRevision": line["product_revision"],
                    "quantity": line["quantity"]} for line in order["lines"]],
     }

@@ -125,11 +125,11 @@ def main():
     assert event["messageId"] == event["correlationId"] == event_id
     assert event["tenantId"] == TENANT and event["organizationId"] == ORGANIZATION
     assert event["payload"] == {
-        "orderId": draft["id"], "revision": 2,
+        "orderId": draft["id"], "customerId": draft["customer"]["id"], "revision": 2,
         "lines": [{"lineId": draft["line"]["id"], "sku": "NM-1000", "productRevision": "A",
                    "quantity": {"value": "10", "unit": "EA"}}],
     }
-    assert event["schemaVersion"] == "2.0.0" and event["protocolVersion"] == "1.0.0"
+    assert event["schemaVersion"] == "2.1.0" and event["protocolVersion"] == "1.0.0"
     assert f"Nats-Msg-Id: {event_id}".lower() in headers.lower()
     assert f"Erp4us-Message-Id: {event_id}".lower() in headers.lower()
     assert subject_count() == baseline + 1

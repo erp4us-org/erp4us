@@ -75,7 +75,47 @@ pub(crate) struct OrderLine {
     pub sku: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub article_version: Option<OfferedVersion>,
     pub quantity: Quantity,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OfferedVersion {
+    article_id: Uuid,
+    version_id: Uuid,
+    label: String,
+}
+
+impl From<&crate::domain::ArticleVersion> for OfferedVersion {
+    fn from(version: &crate::domain::ArticleVersion) -> Self {
+        Self {
+            article_id: version.article_id,
+            version_id: version.version_id,
+            label: version.label.clone(),
+        }
+    }
+}
+
+impl OfferedVersion {
+    fn valid(&self) -> bool {
+        let Some((line, order)) = self
+            .label
+            .strip_prefix('v')
+            .and_then(|label| label.split_once('.'))
+        else {
+            return false;
+        };
+        let (Ok(line), Ok(order)) = (line.parse::<u32>(), order.parse::<u32>()) else {
+            return false;
+        };
+        !self.article_id.is_nil()
+            && !self.version_id.is_nil()
+            && line > 0
+            && self.label.len() <= 16
+            && self.label == format!("v{line}.{order}")
+    }
 }
 
 /// The order at one revision: every line and the delivery date.
@@ -83,6 +123,8 @@ pub(crate) struct OrderLine {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OrderLines {
     pub order_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<Uuid>,
     pub revision: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_date: Option<String>,
@@ -100,6 +142,10 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
                     .as_deref()
                     .is_none_or(valid_product_revision)
                 && valid_pieces(&line.quantity)
+                && line
+                    .article_version
+                    .as_ref()
+                    .is_none_or(|version| line.product_revision.is_none() && version.valid())
                 && lines[..index]
                     .iter()
                     .all(|other| other.line_id != line.line_id)
@@ -107,6 +153,10 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
 }
 
 impl OrderLines {
+    fn original(&self) -> bool {
+        self.customer_id.is_none() && self.lines.iter().all(|line| line.article_version.is_none())
+    }
+
     fn valid(&self) -> bool {
         !self.order_id.is_nil()
             && self.revision >= 2
@@ -127,6 +177,15 @@ pub(crate) struct OrderConfirmed(pub OrderLines);
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub(crate) struct OrderChanged(pub OrderLines);
+
+// Pending outbox entries retain their original wire contract on retry.
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct OriginalConfirmed(OrderLines);
+
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct OriginalChanged(OrderLines);
 
 /// `sales.event.order.cancelled.v1`: the confirmed order was cancelled; `lines` are the lines
 /// it had before.
@@ -169,20 +228,38 @@ macro_rules! sales_contract {
 }
 
 sales_contract!(
-    OrderConfirmed,
+    OriginalConfirmed,
     "order",
     "confirmed",
     "2.0.0",
     "=2.0.0",
-    |event| event.0.valid()
+    |event| event.0.valid() && event.0.original()
+);
+sales_contract!(
+    OriginalChanged,
+    "order",
+    "changed",
+    "1.0.0",
+    "=1.0.0",
+    |event| event.0.valid() && event.0.original() && event.0.revision >= 3
+);
+sales_contract!(
+    OrderConfirmed,
+    "order",
+    "confirmed",
+    "2.1.0",
+    "=2.1.0",
+    |event| event.0.valid() && event.0.customer_id.is_some_and(|id| !id.is_nil())
 );
 sales_contract!(
     OrderChanged,
     "order",
     "changed",
-    "1.0.0",
-    "=1.0.0",
-    |event| event.0.valid() && event.0.revision >= 3
+    "1.1.0",
+    "=1.1.0",
+    |event| event.0.valid()
+        && event.0.revision >= 3
+        && event.0.customer_id.is_some_and(|id| !id.is_nil())
 );
 sales_contract!(
     OrderCancelled,
@@ -196,6 +273,10 @@ sales_contract!(
             && event.revision >= 3
             && reason == event.reason
             && (1..=500).contains(&reason.chars().count())
+            && event
+                .lines
+                .iter()
+                .all(|line| line.article_version.is_none())
             && valid_lines(&event.lines)
     }
 );
@@ -248,6 +329,8 @@ impl BillingEvent {
 /// A stored outbox envelope, in whichever Sales order event it holds.
 pub(crate) enum Outgoing {
     LineConfirmed(Envelope<ConfirmedOrder>),
+    OriginalConfirmed(Envelope<OriginalConfirmed>),
+    OriginalChanged(Envelope<OriginalChanged>),
     Confirmed(Envelope<OrderConfirmed>),
     Changed(Envelope<OrderChanged>),
     Cancelled(Envelope<OrderCancelled>),
@@ -257,6 +340,7 @@ pub(crate) enum Outgoing {
 #[serde(rename_all = "camelCase")]
 struct MessageType {
     message_type: String,
+    schema_version: String,
 }
 
 fn decode<T: Contract>(json: &str) -> Result<Envelope<T>, Error> {
@@ -271,6 +355,12 @@ impl Outgoing {
         let subject: Subject = probe.message_type.parse()?;
         match (subject.action.as_str(), subject.schema_major) {
             ("confirmed", 1) => decode(json).map(Self::LineConfirmed),
+            ("confirmed", 2) if probe.schema_version == "2.0.0" => {
+                decode(json).map(Self::OriginalConfirmed)
+            }
+            ("changed", 1) if probe.schema_version == "1.0.0" => {
+                decode(json).map(Self::OriginalChanged)
+            }
             ("confirmed", 2) => decode(json).map(Self::Confirmed),
             ("changed", 1) => decode(json).map(Self::Changed),
             ("cancelled", 1) => decode(json).map(Self::Cancelled),
@@ -290,6 +380,8 @@ impl Outgoing {
         }
         match self {
             Self::LineConfirmed(event) => of(event, event.payload.order_id),
+            Self::OriginalConfirmed(event) => of(event, event.payload.0.order_id),
+            Self::OriginalChanged(event) => of(event, event.payload.0.order_id),
             Self::Confirmed(event) => of(event, event.payload.0.order_id),
             Self::Changed(event) => of(event, event.payload.0.order_id),
             Self::Cancelled(event) => of(event, event.payload.order_id),
@@ -299,6 +391,8 @@ impl Outgoing {
     async fn publish(&self, jetstream: &JetStream) -> Result<(), Error> {
         match self {
             Self::LineConfirmed(event) => jetstream.publish(event).await.map(drop),
+            Self::OriginalConfirmed(event) => jetstream.publish(event).await.map(drop),
+            Self::OriginalChanged(event) => jetstream.publish(event).await.map(drop),
             Self::Confirmed(event) => jetstream.publish(event).await.map(drop),
             Self::Changed(event) => jetstream.publish(event).await.map(drop),
             Self::Cancelled(event) => jetstream.publish(event).await.map(drop),
@@ -349,6 +443,7 @@ impl Outgoing {
                     line_id: payload.line_id,
                     sku: payload.sku.clone(),
                     product_revision: Some(payload.product_revision.clone()),
+                    article_version: None,
                     quantity: from_v1_pieces(&payload.pieces)?,
                 };
                 let (order, revision) = (payload.order_id, payload.revision);
@@ -364,7 +459,12 @@ impl Outgoing {
                 let lines = lines.clone();
                 Some(snapshot(event, order_id, revision, lines))
             }
-            Self::Changed(_) | Self::Cancelled(_) => None,
+            Self::OriginalConfirmed(event) => {
+                let order = &event.payload.0;
+                let (id, revision, lines) = (order.order_id, order.revision, order.lines.clone());
+                Some(snapshot(event, id, revision, lines))
+            }
+            Self::Changed(_) | Self::OriginalChanged(_) | Self::Cancelled(_) => None,
         }
     }
 }
@@ -518,6 +618,32 @@ pub(crate) async fn relay(orders: Store) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_order_events_keep_their_original_wire_identity() {
+        let original =
+            include_str!("../../../contracts/examples/nats/sales-order-confirmed-v2.json");
+        let event = Outgoing::decode(original).unwrap();
+        assert!(matches!(event, Outgoing::OriginalConfirmed(_)));
+        let identity = event.identity();
+        let mut current: serde_json::Value = serde_json::from_str(original).unwrap();
+        current["payload"]["customerId"] = serde_json::json!(Uuid::from_u128(12));
+        assert!(Outgoing::decode(&current.to_string()).is_err());
+        current["schemaVersion"] = "2.1.0".into();
+        let read = Outgoing::decode(&current.to_string()).unwrap();
+        assert!(matches!(read, Outgoing::Confirmed(_)));
+        assert_eq!(read.identity(), identity);
+        assert_eq!(
+            read.confirmation().unwrap().lines,
+            event.confirmation().unwrap().lines
+        );
+        assert!(matches!(
+            Outgoing::decode(include_str!(
+                "../../../contracts/examples/nats/sales-order-changed-v1.json"
+            )),
+            Ok(Outgoing::OriginalChanged(_))
+        ));
+    }
 
     #[test]
     fn validates_the_published_order_event_fixture() {
