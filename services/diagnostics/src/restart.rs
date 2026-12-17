@@ -284,7 +284,18 @@ impl Confirmation {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Maintenance {
+    deployment_id: Uuid,
+    on: bool,
+    reason: Option<String>,
+    revision: Option<Uuid>,
+}
+
 trait Host: Send + Sync {
+    fn maintenance(&self, actor: Uuid, change: Maintenance) -> BoxFuture<'_, Result<(), Reason>>;
+
     fn snapshot(&self, target: Target) -> BoxFuture<'_, Result<Snapshot, Reason>>;
 
     fn releases(&self) -> BoxFuture<'_, Result<ReleaseList, Reason>>;
@@ -609,6 +620,7 @@ fn router(auth: Auth, boundary: Boundary) -> Router {
         .merge(family(
             Family::Update,
             Router::new()
+                .route("/v1/admin/maintenance", post(maintenance))
                 .route("/v1/admin/service-updates:preview", post(preview))
                 .route("/v1/admin/service-updates:execute", post(execute))
                 .route(
@@ -652,6 +664,28 @@ async fn authorize(
         }
     };
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+async fn maintenance(
+    State(boundary): State<Arc<Boundary>>,
+    Extension(actor): Extension<Uuid>,
+    input: Result<Json<Maintenance>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Reason> {
+    let Json(change) = input.map_err(|_| Reason::InvalidRequest)?;
+    boundary.check_deployment(change.deployment_id)?;
+    let on = change.on;
+    match (on, &change.reason, change.revision) {
+        (true, Some(reason), None)
+            if !reason.trim().is_empty()
+                && reason.chars().count() <= 200
+                && !reason.chars().any(char::is_control) => {}
+        (false, None, Some(revision)) if !revision.is_nil() => {}
+        _ => return Err(Reason::InvalidRequest),
+    }
+    let outcome = boundary.host.maintenance(actor, change).await;
+    tracing::info!(%actor, on, ?outcome, action = "maintenance_change", "Service operation audit");
+    outcome?;
+    Ok(Json(serde_json::json!({ "on": on })))
 }
 
 async fn preview(

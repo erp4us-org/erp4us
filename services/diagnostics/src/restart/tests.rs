@@ -85,6 +85,11 @@ impl TestHost {
 }
 
 impl Host for TestHost {
+    fn maintenance(&self, actor: Uuid, change: Maintenance) -> BoxFuture<'_, Result<(), Reason>> {
+        assert_eq!((actor, change.deployment_id), (ACTOR, TARGET.deployment_id));
+        async { Ok(()) }.boxed()
+    }
+
     fn snapshot(&self, target: Target) -> BoxFuture<'_, Result<Snapshot, Reason>> {
         async move {
             assert_eq!(target.deployment_id, TARGET.deployment_id);
@@ -688,6 +693,33 @@ async fn one_service_is_updated_rolled_back_and_a_failed_update_returns_to_its_i
     let failing = confirmation(boundary.preview(ACTOR, UPDATE).await.unwrap());
     assert_eq!(boundary.execute(ACTOR, failing).await, Reason::RolledBack);
     assert_eq!(host.0.lock().unwrap().installed, OLD);
+}
+
+#[tokio::test]
+async fn maintenance_requires_a_platform_updater_and_the_observed_hold_to_reopen() {
+    let path = "/v1/admin/maintenance";
+    let host = TestHost::new();
+    let denied = router(auth(&[PERMISSION], &[UPDATE_PERMISSION]), host.boundary());
+    let allowed = router(auth(&[UPDATE_PERMISSION], &[]), host.boundary());
+    let mut body = json!({"deployment_id": TARGET.deployment_id, "on":true, "reason":"Restore"});
+    assert_eq!(
+        call(denied, path, Some(BEARER), &[], body.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(allowed.clone(), path, Some(BEARER), &[], body.clone()).await,
+        (StatusCode::OK, json!({"on":true}))
+    );
+    body["deployment_id"] = json!(Uuid::from_u128(71));
+    assert_eq!(
+        call(allowed.clone(), path, Some(BEARER), &[], body).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let off = json!({"deployment_id":TARGET.deployment_id, "on":false});
+    assert_eq!(
+        call(allowed, path, Some(BEARER), &[], off).await.0,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
