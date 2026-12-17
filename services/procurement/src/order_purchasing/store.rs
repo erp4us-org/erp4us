@@ -1793,6 +1793,7 @@ mod tests {
     #[test]
     fn received_quantities_set_the_state_and_leave_the_open_remainder_on_order() {
         let part = Part {
+            offered_version: None,
             sku: "MB-GUIDE".into(),
             product_revision: Some("A".into()),
         };
@@ -1979,6 +1980,7 @@ mod tests {
         ];
         let open = Store::sum(&records).unwrap();
         let part = Part {
+            offered_version: None,
             sku: "MB-GUIDE".into(),
             product_revision: Some("A".into()),
         };

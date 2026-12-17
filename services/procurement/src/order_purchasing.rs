@@ -93,6 +93,9 @@ impl Pieces {
 pub(super) struct Part {
     pub sku: String,
     pub product_revision: Option<String>,
+    /// What Sales promised, distinct from the release a supplier will deliver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_version: Option<ArticleVersion>,
 }
 
 /// One line of Inventory's stock coverage of a Sales order.
@@ -102,6 +105,7 @@ pub(super) struct CoverageLine {
     pub line_id: Uuid,
     pub sku: String,
     pub product_revision: Option<String>,
+    pub offered_version: Option<ArticleVersion>,
     pub needed: Pieces,
     pub reserved: Pieces,
     pub outstanding: Pieces,
@@ -180,7 +184,15 @@ pub(super) fn availability(
         let part = Part {
             sku: line.sku.clone(),
             product_revision: line.product_revision.clone(),
+            offered_version: line.offered_version.clone(),
         };
+        if part
+            .offered_version
+            .as_ref()
+            .is_some_and(|v| !owners::valid_label(&v.label))
+        {
+            return Err(Inconsistent);
+        }
         let entry = parts.entry(part.clone()).or_insert_with(|| {
             (
                 index,
@@ -244,7 +256,7 @@ pub(super) struct ArticleFacts {
 }
 
 /// The exact article version a purchase order line orders (#753), with the label it prints.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct ArticleVersion {
     #[serde(with = "canonical_id")]
     pub article_id: Uuid,
@@ -252,6 +264,21 @@ pub(crate) struct ArticleVersion {
     pub version_id: Uuid,
     /// `v1.1`.
     pub label: String,
+}
+
+impl ArticleVersion {
+    fn covers(&self, minimum: Option<&Self>) -> bool {
+        let Some((major, minor)) = owners::numbers(&self.label) else {
+            return false;
+        };
+        let Some(minimum) = minimum else {
+            return major == 1;
+        };
+        self == minimum
+            || (self.article_id == minimum.article_id
+                && self.version_id != minimum.version_id
+                && owners::numbers(&minimum.label).is_some_and(|(m, n)| major == m && minor > n))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -269,6 +296,7 @@ pub(super) struct PreferredSupplier {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Unresolved {
     UnknownArticle,
+    IncompatibleVersion,
     NoPreferredSupplier,
     SupplierUnavailable,
     NoPurchasePrice,
@@ -347,6 +375,7 @@ pub(super) fn propose(
     today: Date,
 ) -> Result<Proposal, Inconsistent> {
     let (purchase_orders, unresolved) = group(
+        Purpose::SalesOrder,
         availability
             .parts
             .iter()
@@ -364,10 +393,17 @@ pub(super) fn propose(
     })
 }
 
+#[derive(Clone, Copy)]
+enum Purpose {
+    SalesOrder,
+    Stock,
+}
+
 /// Groups what is to be bought into one purchase order per preferred supplier and currency.
 /// `facts` has an entry for every SKU (`None` = no such article); `suppliers` has the suppliers
 /// that Master Data still confirms as suppliers of this company.
-pub(super) fn group<'a>(
+fn group<'a>(
+    purpose: Purpose,
     wanted: impl Iterator<Item = (&'a Part, Pieces)>,
     facts: &HashMap<String, Option<ArticleFacts>>,
     suppliers: &HashMap<Uuid, Supplier>,
@@ -389,6 +425,17 @@ pub(super) fn group<'a>(
             skip(Unresolved::UnknownArticle);
             continue;
         };
+        // The supplier and price belong to the current release. Never reuse
+        // them to quote an older major when the new one cannot fulfil the order.
+        if matches!(purpose, Purpose::SalesOrder)
+            && !match &article.version {
+                Some(version) => version.covers(part.offered_version.as_ref()),
+                None => part.offered_version.is_none(),
+            }
+        {
+            skip(Unresolved::IncompatibleVersion);
+            continue;
+        }
         let Some(preferred) = &article.preferred_supplier else {
             skip(Unresolved::NoPreferredSupplier);
             continue;
@@ -526,6 +573,7 @@ pub(super) fn reorder(
         });
     }
     let (purchase_orders, unresolved) = group(
+        Purpose::Stock,
         articles.iter().map(|row| (&row.part, row.reorder)),
         facts,
         suppliers,
@@ -668,6 +716,7 @@ pub(super) mod tests {
     fn line(n: u128, sku: &str, needed: i64, reserved: i64) -> CoverageLine {
         CoverageLine {
             line_id: Uuid::from_u128(n),
+            offered_version: None,
             sku: sku.into(),
             product_revision: Some("A".into()),
             needed: Pieces(needed),
@@ -697,6 +746,7 @@ pub(super) mod tests {
 
     fn part(sku: &str) -> Part {
         Part {
+            offered_version: None,
             sku: sku.into(),
             product_revision: Some("A".into()),
         }
@@ -721,6 +771,57 @@ pub(super) mod tests {
             }),
             minimum_stock: None,
         })
+    }
+
+    #[test]
+    fn the_same_sku_can_need_two_different_releases_without_double_counting_purchases() {
+        let version = |id, label: &str| ArticleVersion {
+            article_id: Uuid::from_u128(50),
+            version_id: Uuid::from_u128(id),
+            label: label.into(),
+        };
+        let mut order = coverage();
+        order.lines.retain(|l| l.sku == "MB-GUIDE");
+        order.lines[0].offered_version = Some(version(51, "v1.2"));
+        order.lines[1].offered_version = Some(version(52, "v2.0"));
+        let mut article = facts(Some(price("12", "1")), Some((1, 2))).unwrap();
+        let suppliers = HashMap::from([(Uuid::from_u128(1), supplier(1, "SUP-A"))]);
+        let today = Date::constant(2026, 12, 20);
+        let view = availability(&order, &HashMap::new()).unwrap();
+        assert_eq!(view.parts.len(), 2);
+        article.version = Some(version(53, "v1.10"));
+        let proposal = propose(
+            &view,
+            &HashMap::from([("MB-GUIDE".into(), Some(article))]),
+            &suppliers,
+            today,
+        )
+        .unwrap();
+        assert_eq!(proposal.unresolved.len(), 1);
+        assert_eq!(
+            proposal.unresolved[0].reason,
+            Unresolved::IncompatibleVersion
+        );
+        assert_eq!(proposal.unresolved[0].missing, Pieces(2));
+        let line = &proposal.purchase_orders[0].lines[0];
+        assert_eq!(line.article_version, Some(version(53, "v1.10")));
+        let stored: ProposedLine =
+            mongodb::bson::from_document(mongodb::bson::to_document(line).unwrap()).unwrap();
+        let bought = stored.part.unwrap();
+        assert_eq!(bought.offered_version, Some(version(51, "v1.2")));
+        let open = HashMap::from([(
+            bought,
+            OnOrder {
+                drafted: line.quantity,
+                ordered: Pieces(0),
+            },
+        )]);
+        let after = availability(&order, &open).unwrap();
+        assert_eq!(after.parts[0].missing, Pieces(0));
+        assert_eq!(after.parts[1].missing, Pieces(2));
+        assert!(!version(52, "v2.0").covers(None));
+        assert!(!version(52, "v2.0").covers(Some(&version(51, "v1.2"))));
+        assert!(!version(54, "v1.1").covers(Some(&version(51, "v1.2"))));
     }
 
     #[test]
@@ -857,6 +958,7 @@ pub(super) mod tests {
     fn level(sku: &str, minimum: i64, available: i64, on_order: i64, waiting: i64) -> StockLevel {
         StockLevel {
             part: Part {
+                offered_version: None,
                 sku: sku.into(),
                 product_revision: None,
             },
@@ -927,6 +1029,7 @@ pub(super) mod tests {
         let suppliers = HashMap::from([(Uuid::from_u128(1), supplier(1, "SUP-A"))]);
         let today = Date::constant(2026, 12, 15);
         let (orders, _) = group(
+            Purpose::Stock,
             [(&part("MB-BELT"), Pieces(2))].into_iter(),
             &known,
             &suppliers,
