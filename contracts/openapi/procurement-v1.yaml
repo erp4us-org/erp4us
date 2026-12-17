@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.18.0
+  version: 1.19.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1494,6 +1494,10 @@ paths:
         confirmation replaces the earlier one. The order is overdue once the latest confirmed
         date has passed. A retry of the same command by the same actor returns the order; a
         stale revision or an order that is not open is a conflict.
+        Amending quantities or prices also requires procurement.purchase-order.issue.
+        Each amendment names a dated article line once and retains currency and price basis.
+        Quantity changes after a receipt on that line conflict. A quantity change publishes
+        the revised expected lines to Inventory in the same transaction.
       requestBody:
         required: true
         content:
@@ -3119,6 +3123,17 @@ components:
         expected_revision: { type: integer, minimum: 1 }
         delivery_date: { type: string, format: date, description: The date the supplier confirmed for the whole order. }
         supplier_reference: { $ref: '#/components/schemas/SupplierReference' }
+        amendments:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, quantity, unit_price]
+            properties:
+              line_id: { $ref: '#/components/schemas/CanonicalId' }
+              quantity: { $ref: '#/components/schemas/CountQuantity' }
+              unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
         lines:
           type: array
           maxItems: 50
