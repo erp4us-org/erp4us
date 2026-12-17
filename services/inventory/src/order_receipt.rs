@@ -105,19 +105,49 @@ pub(crate) struct ArticleVersion {
 }
 
 impl ArticleVersion {
-    pub(crate) fn valid(&self) -> bool {
-        let Some((line, order)) = self.label.strip_prefix('v').and_then(|v| v.split_once('.'))
-        else {
-            return false;
-        };
-        let (Ok(line), Ok(order)) = (line.parse::<u32>(), order.parse::<u32>()) else {
-            return false;
-        };
-        !self.article_id.is_nil()
+    fn numbers(&self) -> Option<(u32, u32)> {
+        let (line, order) = self.label.strip_prefix('v')?.split_once('.')?;
+        let (line, order) = (line.parse::<u32>().ok()?, order.parse::<u32>().ok()?);
+        (!self.article_id.is_nil()
             && !self.version_id.is_nil()
             && line > 0
             && self.label.len() <= 16
-            && self.label == format!("v{line}.{order}")
+            && self.label == format!("v{line}.{order}"))
+        .then_some((line, order))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.numbers().is_some()
+    }
+
+    pub(crate) fn read(row: &Document, field: &str) -> Result<Option<Self>> {
+        row.get(field)
+            .map(|stored| {
+                bson::from_bson::<Self>(stored.clone())
+                    .ok()
+                    .filter(Self::valid)
+                    .ok_or_else(|| reject(Rejected::Inconsistent))
+            })
+            .transpose()
+    }
+
+    /// Sales promises at least the offered release. Orders predating versions need v1.
+    pub(crate) fn satisfies(stock: Option<&Self>, offered: Option<&Self>) -> bool {
+        let Some(stock) = stock else {
+            return offered.is_none();
+        };
+        let Some((major, minor)) = stock.numbers() else {
+            return false;
+        };
+        let Some(offered) = offered else {
+            return major == 1;
+        };
+        stock == offered
+            || (stock.article_id == offered.article_id
+                && stock.version_id != offered.version_id
+                && offered
+                    .numbers()
+                    .is_some_and(|(line, order)| major == line && minor > order))
     }
 
     pub(crate) fn document(&self) -> Document {
@@ -770,7 +800,7 @@ async fn book(
     scope: erp4us_identity::Scope,
     line: &ExpectedLine,
     quantity: i32,
-) -> Result<Vec<Allocation>> {
+) -> Result<(Option<ArticleVersion>, Vec<Allocation>)> {
     let stock = &line.stock;
     for (field, expected) in [
         ("tenantId", scope.tenant),
@@ -782,7 +812,7 @@ async fn book(
     }
     stock_admission::legacy(db, stock, session).await?;
     let balances = db.collection::<Document>("balances");
-    let balance = match balances
+    let mut balance = match balances
         .find_one(doc! {"_id": stock})
         .session(&mut *session)
         .await?
@@ -802,16 +832,30 @@ async fn book(
             balance
         }
     };
-    if let Some(stored) = balance.get("articleVersion") {
-        let version: ArticleVersion = bson::from_bson(stored.clone()).map_err(Error::custom)?;
-        if line
-            .article_version
-            .as_ref()
-            .is_some_and(|ordered| ordered != &version)
-        {
+    let version = match (
+        ArticleVersion::read(&balance, "articleVersion")?,
+        &line.article_version,
+    ) {
+        (Some(stored), Some(ordered)) if &stored != ordered => {
             return Err(reject(Rejected::Conflict));
         }
-    }
+        (Some(stored), None) => {
+            if stored.label != "v1.0" {
+                return Err(reject(Rejected::Conflict));
+            }
+            Some(stored)
+        }
+        (None, Some(ordered)) => {
+            // Only empty stock can take a release from the receipt. Older stock needs
+            // the explicit migration, never a guess based on a later purchase.
+            if balance.get_i32("onHand") != Ok(0) || balance.get_i32("available") != Ok(0) {
+                return Err(reject(Rejected::Conflict));
+            }
+            balance.insert("articleVersion", ordered.document());
+            Some(ordered.clone())
+        }
+        (stored, _) => stored,
+    };
     let served = serve(
         session,
         db,
@@ -820,17 +864,20 @@ async fn book(
         quantity,
     )
     .await?;
-    Ok(served
-        .into_iter()
-        .map(|served| Allocation {
-            sales_order_id: served.sales_order_id,
-            line_id: served.line_id,
-            sku: line.sku.clone(),
-            product_revision: line.product_revision.clone(),
-            quantity: served.quantity,
-            delivery_date: served.delivery_date,
-        })
-        .collect())
+    Ok((
+        version,
+        served
+            .into_iter()
+            .map(|served| Allocation {
+                sales_order_id: served.sales_order_id,
+                line_id: served.line_id,
+                sku: line.sku.clone(),
+                product_revision: line.product_revision.clone(),
+                quantity: served.quantity,
+                delivery_date: served.delivery_date,
+            })
+            .collect(),
+    ))
 }
 
 /// Pieces handed to one waiting Sales order line.
@@ -881,6 +928,18 @@ pub(crate) async fn serve(
     )
     .await?;
     let mut waiting = waiting_lines(&rows, &dates)?;
+    let version = ArticleVersion::read(balance, "articleVersion")?;
+    for candidate in &mut waiting {
+        let row = &rows[candidate.row];
+        let offered = ArticleVersion::read(row, "offeredVersion")?;
+        if !ArticleVersion::satisfies(version.as_ref(), offered.as_ref()) {
+            candidate.outstanding = 0;
+        } else if row.get_i32("reserved").is_ok_and(|n| n > 0)
+            && ArticleVersion::read(row, "articleVersion")? != version
+        {
+            return Err(reject(Rejected::Inconsistent));
+        }
+    }
     let mut served = Vec::new();
     for (index, take) in share(free, &mut waiting) {
         let line_waiting = &waiting[index];
@@ -897,14 +956,15 @@ pub(crate) async fn serve(
                     .map_err(|_| reject(Rejected::Inconsistent))?,
             );
         }
+        let mut set = doc! {
+            "reserved": reserved + take, "outstanding": outstanding - take,
+            "updatedAt": DateTime::now(),
+        };
+        if let Some(version) = &version {
+            set.insert("articleVersion", version.document());
+        }
         let result = preview::reservations(db)
-            .update_one(
-                filter,
-                doc! {"$set": {
-                    "reserved": reserved + take, "outstanding": outstanding - take,
-                    "updatedAt": DateTime::now(),
-                }},
-            )
+            .update_one(filter, doc! {"$set": set})
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
@@ -923,7 +983,11 @@ pub(crate) async fn serve(
     if free == available && received == 0 {
         return Ok(served);
     }
-    let mut update = doc! {"$set": {"available": free}};
+    let mut set = doc! {"available": free};
+    if let Some(version) = version {
+        set.insert("articleVersion", version.document());
+    }
+    let mut update = doc! {"$set": set};
     // A pool that tracks physical stock counts the goods on hand as well.
     if balance.contains_key("onHand") && received != 0 {
         update.insert("$inc", doc! {"onHand": received});
@@ -1027,10 +1091,11 @@ async fn receive_once(
             .checked_add(received.quantity)
             .filter(|total| *total <= line.ordered)
             .ok_or_else(|| reject(Rejected::OverReceipt))?;
-        allocations.extend(book(session, db, scope, line, received.quantity).await?);
+        let (article_version, served) = book(session, db, scope, line, received.quantity).await?;
+        allocations.extend(served);
         line.received = total;
         lines.push(ReceiptLine {
-            article_version: line.article_version.clone(),
+            article_version,
             line_id: line.line_id,
             sku: line.sku.clone(),
             product_revision: line.product_revision.clone(),
@@ -1130,6 +1195,9 @@ async fn mark_sent(db: &Database, order: &ExpectedOrder, message_id: Uuid) -> Re
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod version_tests;
 
 #[cfg(test)]
 mod tests {

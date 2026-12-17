@@ -19,7 +19,8 @@ pub(crate) mod http;
 use crate::{
     legacy_stock,
     order_receipt::{
-        MAX_PIECES, MAX_WAITING, Waiting, delivery_dates, priority, row_ids, share, waiting_filter,
+        ArticleVersion, MAX_PIECES, MAX_WAITING, Waiting, delivery_dates, priority, row_ids, share,
+        waiting_filter,
     },
     preview::{self, Warehouse},
     sales_order, stock_admission,
@@ -118,6 +119,8 @@ pub(crate) struct Correction {
     key: CorrectionKey,
     pub sku: String,
     pub product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     request: Request,
     pub outcome: Outcome,
     pub reason: String,
@@ -237,6 +240,7 @@ fn plan(
 /// What Inventory reads to plan a correction, within or outside a transaction.
 struct Stock {
     key: Document,
+    version: Option<ArticleVersion>,
     warehouse_id: Uuid,
     /// `None` before the article's first receipt, order or correction.
     balance: Option<Document>,
@@ -290,6 +294,11 @@ impl Stock {
             session,
         )
         .await?;
+        let version = balance
+            .as_ref()
+            .map(|row| ArticleVersion::read(row, "articleVersion"))
+            .transpose()?
+            .flatten();
         let mut lines = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             let (order_id, line_id) = row_ids(row).ok_or_else(|| reject(Rejected::Inconsistent))?;
@@ -299,6 +308,11 @@ impl Stock {
                     .filter(|value| *value >= 0)
                     .ok_or_else(|| reject(Rejected::Inconsistent))
             };
+            let offered = ArticleVersion::read(row, "offeredVersion")?;
+            let reserved = amount("reserved")?;
+            if reserved > 0 && ArticleVersion::read(row, "articleVersion")? != version {
+                return Err(reject(Rejected::Inconsistent));
+            }
             lines.push(Line {
                 waiting: Waiting {
                     row: index,
@@ -311,12 +325,14 @@ impl Stock {
                         .unwrap_or(i64::MAX),
                     outstanding: amount("outstanding")?,
                 },
-                reserved: amount("reserved")?,
-                plain: sales_order::plain_or_shipped(row),
+                reserved,
+                plain: sales_order::plain_or_shipped(row)
+                    && ArticleVersion::satisfies(version.as_ref(), offered.as_ref()),
             });
         }
         Ok(Self {
             key,
+            version,
             warehouse_id: warehouse.id,
             balance,
             rows,
@@ -505,15 +521,16 @@ async fn correct_once(
                     .map_err(|_| reject(Rejected::Inconsistent))?,
             );
         }
+        let mut set = doc! {
+            "reserved": line.reserved + quantity,
+            "outstanding": line.waiting.outstanding - quantity,
+            "updatedAt": DateTime::now(),
+        };
+        if let Some(version) = &stock.version {
+            set.insert("articleVersion", version.document());
+        }
         let result = preview::reservations(db)
-            .update_one(
-                filter,
-                doc! {"$set": {
-                    "reserved": line.reserved + quantity,
-                    "outstanding": line.waiting.outstanding - quantity,
-                    "updatedAt": DateTime::now(),
-                }},
-            )
+            .update_one(filter, doc! {"$set": set})
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
@@ -527,6 +544,7 @@ async fn correct_once(
             correction_id: command.correction_id,
         },
         sku: request.sku.clone(),
+        article_version: stock.version,
         product_revision: request.product_revision.clone(),
         request: request.clone(),
         outcome,

@@ -91,12 +91,19 @@ fn line(row: &Document, balance: Option<&Document>) -> Result<Option<Line>, ()> 
     }
     let (in_stock, available) = match balance {
         Some(balance) => {
+            use crate::order_receipt::ArticleVersion;
+            let version = ArticleVersion::read(balance, "articleVersion").map_err(|_| ())?;
+            let offered = ArticleVersion::read(row, "offeredVersion").map_err(|_| ())?;
             let available = legacy_stock::available(balance).map_err(|_| ())?;
             let on_hand = match balance.get("onHand") {
                 None => None,
                 Some(value) => Some(value.as_i32().filter(|n| *n >= available).ok_or(())?),
             };
-            (on_hand, available)
+            if ArticleVersion::satisfies(version.as_ref(), offered.as_ref()) {
+                (on_hand, available)
+            } else {
+                (on_hand.map(|_| 0), 0)
+            }
         }
         None => (None, 0),
     };

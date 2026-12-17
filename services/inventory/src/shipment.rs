@@ -20,7 +20,7 @@ pub(crate) mod events;
 pub(crate) mod http;
 
 use crate::{
-    order_receipt::{MAX_LINES, MAX_PIECES, pieces},
+    order_receipt::{ArticleVersion, MAX_LINES, MAX_PIECES, pieces},
     preview, sales_order, stock_admission,
 };
 use futures_util::{FutureExt, TryStreamExt};
@@ -115,6 +115,13 @@ pub(crate) fn serial_number(value: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Pick {
+    pub article_version: ArticleVersion,
+    pub quantity: i32,
+}
+
 /// One shipped line: this shipment's quantity, the line's running total and what it ordered.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +130,8 @@ struct ShipmentLine {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<Pick>,
     quantity: i32,
     shipped_total: i32,
     ordered: i32,
@@ -363,7 +372,7 @@ async fn book_out(
     row: &Document,
     line: &OpenLine,
     quantity: i32,
-) -> Result<()> {
+) -> Result<Option<ArticleVersion>> {
     let stock = row
         .get_document("stock")
         .map_err(|_| reject(Rejected::Inconsistent))?;
@@ -384,6 +393,13 @@ async fn book_out(
         .ok_or_else(|| reject(Rejected::Inconsistent))?;
     let available =
         crate::legacy_stock::available(&balance).map_err(|_| reject(Rejected::Inconsistent))?;
+    let version = ArticleVersion::read(row, "articleVersion")?;
+    let offered = ArticleVersion::read(row, "offeredVersion")?;
+    if ArticleVersion::read(&balance, "articleVersion")? != version
+        || !ArticleVersion::satisfies(version.as_ref(), offered.as_ref())
+    {
+        return Err(reject(Rejected::Conflict));
+    }
     // A pool that tracks physical stock loses the goods that leave.
     if let Some(on_hand) = balance.get("onHand") {
         let on_hand = on_hand
@@ -424,7 +440,7 @@ async fn book_out(
     if result.matched_count != 1 {
         return Err(Error::custom("reservation changed during the shipment"));
     }
-    Ok(())
+    Ok(version)
 }
 
 async fn ship_once(
@@ -487,9 +503,16 @@ async fn ship_once(
             shipped.quantity,
             &shipped.serial_numbers,
         )?;
-        book_out(session, db, scope, row, &line, shipped.quantity).await?;
+        let article_version = book_out(session, db, scope, row, &line, shipped.quantity).await?;
         claim_serial_numbers(session, db, command, &line, &shipped.serial_numbers).await?;
         lines.push(ShipmentLine {
+            versions: article_version
+                .into_iter()
+                .map(|article_version| Pick {
+                    article_version,
+                    quantity: shipped.quantity,
+                })
+                .collect(),
             line_id: line.line_id,
             sku: line.sku.clone(),
             product_revision: line.product_revision.clone(),
@@ -717,6 +740,7 @@ mod tests {
                 serial_numbers: vec!["SN-1".into(), "SN-2".into()],
             }],
             lines: vec![ShipmentLine {
+                versions: vec![],
                 line_id: Uuid::from_u128(6),
                 sku: "NM-1000".into(),
                 product_revision: Some("A".into()),

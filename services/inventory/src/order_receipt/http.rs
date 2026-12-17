@@ -81,7 +81,7 @@ async fn bounded<T>(
 }
 
 #[derive(Debug, PartialEq, Serialize)]
-struct VersionView {
+pub(crate) struct VersionView {
     article_id: Uuid,
     version_id: Uuid,
     label: String,
