@@ -240,6 +240,14 @@ pub(crate) fn issued(
     envelope(scope, actor, payload)
 }
 
+pub(crate) fn amended(
+    scope: Scope,
+    actor: Uuid,
+    payload: PurchaseOrderIssued,
+) -> Result<Envelope<PurchaseOrderAmended>, Error> {
+    envelope(scope, actor, PurchaseOrderAmended(payload))
+}
+
 pub(crate) fn cancelled(
     scope: Scope,
     actor: Uuid,

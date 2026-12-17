@@ -11,8 +11,8 @@ use crate::{
     order_purchasing::{
         Availability, Proposal, UnresolvedPart, availability, document, owners, propose,
         store::{
-            Basis, Change, Failure, LineDate, MAX_PAGE, OtherVersionLine, Printed, PurchaseOrder,
-            Selection, State as OrderState, SupplierConfirmation,
+            Amendment, Basis, Change, Failure, LineDate, MAX_PAGE, OtherVersionLine, Printed,
+            PurchaseOrder, Selection, State as OrderState, SupplierConfirmation,
         },
     },
     partners,
@@ -84,8 +84,8 @@ pub(super) fn routes() -> Router<Api> {
         )
 }
 
-/// A confirmation can name a delivery date for each of up to 50 lines.
-const CONFIRMATION_BODY_LIMIT: usize = 8 * 1024;
+/// Up to 50 dates and 50 reviewed quantity and price changes.
+const CONFIRMATION_BODY_LIMIT: usize = 24 * 1024;
 
 impl From<Failure> for StatusCode {
     fn from(error: Failure) -> Self {
@@ -446,6 +446,8 @@ struct Confirm {
     supplier_reference: Option<String>,
     #[serde(default)]
     lines: Vec<LineDate>,
+    #[serde(default)]
+    amendments: Vec<Amendment>,
 }
 
 /// A calendar date in its canonical `YYYY-MM-DD` form.
@@ -466,6 +468,7 @@ fn valid_reference(reference: &str) -> bool {
 impl Confirm {
     fn confirmation(self) -> Result<(Uuid, i32, SupplierConfirmation), StatusCode> {
         if self.lines.len() > MAX_LINES
+            || self.amendments.len() > MAX_LINES
             || self
                 .supplier_reference
                 .as_deref()
@@ -484,6 +487,7 @@ impl Confirm {
             SupplierConfirmation {
                 delivery_date: date(&self.delivery_date)?,
                 supplier_reference: self.supplier_reference,
+                amendments: self.amendments,
                 lines,
             },
         ))
@@ -545,7 +549,11 @@ async fn change(
             )
         }
         Kind::Confirm => {
+            let headers = request.headers().clone();
             let command: Confirm = body(&api, request).await?;
+            if !command.amendments.is_empty() {
+                authorize(&api.auth, &headers, ISSUE_PURCHASE_PERMISSION)?;
+            }
             let (command_id, expected_revision, confirmation) = command.confirmation()?;
             (command_id, expected_revision, Change::Confirm(confirmation))
         }
