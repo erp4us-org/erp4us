@@ -24,10 +24,11 @@ use uuid::Uuid;
 const ACTOR: &str = "inventory.sales-order";
 
 /// Reservation fields of a line no warehouse step has touched yet.
-const PLAIN_LINE: [&str; 12] = [
+const PLAIN_LINE: [&str; 13] = [
     "_id",
     "stock",
     "articleVersion",
+    "offeredVersion",
     "requested",
     "reserved",
     "outstanding",
@@ -147,7 +148,14 @@ fn plan(
             }
         }
         let stock = warehouse.stock_key(&line.sku, line.product_revision.as_deref());
-        if row.contains_key("cancellation") || row.get_document("stock") != Ok(&stock) {
+        let offered = line
+            .article_version
+            .as_ref()
+            .map(|version| version.document());
+        if row.contains_key("cancellation")
+            || row.get_document("stock") != Ok(&stock)
+            || row.get("offeredVersion") != offered.map(Bson::Document).as_ref()
+        {
             return Ok(Err("line-conflict"));
         }
         if ordered(row) == Some(line.requested) {
@@ -176,17 +184,25 @@ fn intent(warehouse: Warehouse, fact: &OrderFact) -> Document {
         .lines
         .iter()
         .map(|line| {
-            Bson::Document(doc! {
+            let mut item = doc! {
                 "line": line_key(&scope, fact.order_id, line.line_id),
                 "stock": warehouse.stock_key(&line.sku, line.product_revision.as_deref()),
                 "requested": line.requested,
-            })
+            };
+            if let Some(version) = &line.article_version {
+                item.insert("offeredVersion", version.document());
+            }
+            Bson::Document(item)
         })
         .collect();
-    doc! {
+    let mut intent = doc! {
         "order": fact.order_id.to_string(), "revision": i64::from(fact.revision),
         "kind": fact.intent.name(), "lines": lines,
+    };
+    if let Some(customer) = fact.customer_id {
+        intent.insert("customerId", customer.to_string());
     }
+    intent
 }
 
 /// The inbox intent a v1 confirmation recorded before order events.
@@ -194,6 +210,9 @@ fn line_intent(warehouse: Warehouse, fact: &OrderFact) -> Option<Document> {
     let [line] = fact.lines.as_slice() else {
         return None;
     };
+    if fact.customer_id.is_some() || line.article_version.is_some() {
+        return None;
+    }
     let scope = scoped(warehouse.tenant, warehouse.organization);
     Some(doc! {
         "line": line_key(&scope, fact.order_id, line.line_id),
@@ -259,6 +278,12 @@ async fn apply_once(
     let outcome = if fact.whole_order && i64::from(fact.revision) <= applied {
         Outcome::Ignored
     } else {
+        if let Some(customer) = fact.customer_id
+            && let Some(previous) = record.as_ref().and_then(|row| row.get("customerId"))
+            && previous.as_str() != Some(customer.to_string().as_str())
+        {
+            return Err(Error::custom(Rule::ConflictingMessage));
+        }
         let rows: Vec<Document> = reservations(db)
             .find(doc! {
                 "_id.tenantId": scope.get_str("tenantId").map_err(Error::custom)?,
@@ -322,6 +347,9 @@ async fn apply_once(
                     "updatedAt": DateTime::now(), "schemaVersion": 1,
                 };
                 // Goods receipt serves waiting orders by this date.
+                if let Some(customer) = fact.customer_id {
+                    set.insert("customerId", customer.to_string());
+                }
                 if fact.whole_order && fact.intent != Intent::Cancelled {
                     set.insert(
                         "deliveryDate",
@@ -373,13 +401,17 @@ async fn run(
             let stock = warehouse.stock_key(&line.sku, line.product_revision.as_deref());
             open_stock(session, db, &stock).await?;
             allocate(session, db, &stock, &key, line.requested).await?;
+            let mut metadata = doc! {
+                "sourceEventId": fact.message_id.to_string(),
+                "actor": "inventory.sales-confirmed", "salesRevision": revision,
+            };
+            if let Some(version) = &line.article_version {
+                metadata.insert("offeredVersion", version.document());
+            }
             reservations(db)
                 .update_one(
                     doc! {"_id": &key, "sourceEventId": {"$exists": false}},
-                    doc! {"$set": {
-                        "sourceEventId": fact.message_id.to_string(),
-                        "actor": "inventory.sales-confirmed", "salesRevision": revision,
-                    }},
+                    doc! {"$set": metadata},
                 )
                 .session(session)
                 .await?;
@@ -564,6 +596,7 @@ mod tests {
             line_id: Uuid::from_u128(id),
             sku: "NM-2000".into(),
             product_revision: Some("A".into()),
+            article_version: None,
             requested,
         }
     }
@@ -573,6 +606,7 @@ mod tests {
             message_id: Uuid::from_u128(9),
             correlation_id: Uuid::from_u128(9),
             order_id: Uuid::from_u128(7),
+            customer_id: None,
             revision: 3,
             intent,
             lines,
@@ -590,6 +624,33 @@ mod tests {
             "schemaVersion": 1, "createdAt": DateTime::from_millis(0),
             "actor": "inventory.sales-confirmed", "sourceEventId": "x",
         }
+    }
+
+    #[test]
+    fn changes_preserve_the_offered_version_even_if_reserved_stock_differs() {
+        let version = doc! {"articleId": Uuid::from_u128(20).to_string(),
+        "versionId": Uuid::from_u128(21).to_string(), "label": "v1.1"};
+        let mut saved = row(10, 2);
+        saved.insert("stock", WAREHOUSE.stock_key("NM-2000", None));
+        saved.insert("offeredVersion", version.clone());
+        saved.insert(
+            "articleVersion",
+            doc! {"articleId": Uuid::from_u128(20).to_string(),
+            "versionId": Uuid::from_u128(22).to_string(), "label": "v1.2"},
+        );
+        let mut wanted = line(10, 3);
+        wanted.product_revision = None;
+        wanted.article_version = Some(mongodb::bson::from_document(version).unwrap());
+        let mut change = fact(Intent::Changed, vec![wanted]);
+        let original = intent(WAREHOUSE, &change);
+        let rows = [saved];
+        assert!(matches!(plan(WAREHOUSE, &change, &rows), Ok(Ok(_))));
+        change.lines[0].article_version = None;
+        assert_ne!(intent(WAREHOUSE, &change), original);
+        assert_eq!(
+            plan(WAREHOUSE, &change, &rows).unwrap(),
+            Err("line-conflict")
+        );
     }
 
     #[test]

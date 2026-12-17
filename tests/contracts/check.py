@@ -910,6 +910,15 @@ def check_sales_order_changes(sales):
     assert events["confirmed-v2"]["messageId"] == confirmed["confirmation_event_id"]
     assert events["confirmed-v2"]["payload"]["deliveryDate"] == confirmed["delivery_date"]
     assert events["cancelled-v1"]["payload"]["reason"] == example["cancel"]["reason"]
+    versioned = load(ROOT / "examples/nats/sales-order-confirmed-v2.1.json")
+    for event_name, minor in (("confirmed-v2", "2.1.0"), ("changed-v1", "1.1.0")):
+        original = events[event_name]
+        wire = validator(f"nats-sales-order-{event_name}.json")
+        payload = {**versioned["payload"], "revision": original["payload"]["revision"]}
+        wire.validate({**original, "schemaVersion": minor, "payload": payload})
+        assert not wire.is_valid({**original, "payload": payload})
+        invalid = {**payload["lines"][0], "productRevision": "B"}
+        assert not wire.is_valid({**original, "schemaVersion": minor, "payload": {**payload, "lines": [invalid]}})
     assert not validator("nats-sales-order-confirmed-v1.json").is_valid(events["confirmed-v2"])
     assert not validator("nats-sales-order-confirmed-v2.json").is_valid(
         load(ROOT / "examples/nats/sales-order-confirmed-v1.json"))

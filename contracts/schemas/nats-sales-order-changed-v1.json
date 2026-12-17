@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "A confirmed order was changed before shipment. Carries the new revision and the complete line set; lines not listed were removed. Apply the highest revision; ignore older or repeated ones.",
   "$ref": "nats-envelope-v1.json",
+  "allOf": [{ "$ref": "nats-sales-order-confirmed-v2.json#/$defs/releaseSnapshot" }],
   "required": [
     "tenantId",
     "organizationId",
@@ -9,6 +10,7 @@
   ],
   "$defs": {
     "orderLine": {
+      "not": { "required": ["productRevision", "articleVersion"] },
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -17,6 +19,7 @@
         "quantity"
       ],
       "properties": {
+        "articleVersion": { "$ref": "nats-sales-order-confirmed-v2.json#/$defs/articleVersion" },
         "lineId": {
           "$ref": "nats-envelope-v1.json#/$defs/id"
         },
@@ -60,7 +63,7 @@
       "const": "1.0.0"
     },
     "schemaVersion": {
-      "const": "1.0.0"
+      "enum": ["1.0.0", "1.1.0"]
     },
     "sourceService": {
       "const": "erp4us.sales"
@@ -74,6 +77,7 @@
         "lines"
       ],
       "properties": {
+        "customerId": { "$ref": "nats-envelope-v1.json#/$defs/id" },
         "orderId": {
           "$ref": "nats-envelope-v1.json#/$defs/id"
         },
