@@ -119,43 +119,27 @@ async fn allocate(
     stock_admission::legacy(db, stock_key, session).await?;
     let stock = db.collection::<Document>("balances");
     let stock_filter = doc! { "_id": stock_key };
-    let balance = stock
-        .find_one(stock_filter.clone())
-        .session(&mut *session)
-        .await?;
-    let available = balance
-        .as_ref()
-        .map(legacy_stock::available)
-        .transpose()
-        .map_err(Error::custom)?
-        .unwrap_or(0);
-    let version = balance
-        .as_ref()
-        .map(|row| order_receipt::ArticleVersion::read(row, "articleVersion"))
-        .transpose()?
-        .flatten();
-    let reserved = if order_receipt::ArticleVersion::satisfies(version.as_ref(), offered) {
-        requested.min(available)
-    } else {
-        0
-    };
-    let outstanding = requested - reserved;
-    if reserved > 0 {
-        stock
-            .update_one(stock_filter, doc! { "$inc": {"available": -reserved} })
-            .session(&mut *session)
-            .await?;
-    }
+    let balance = stock.find_one(stock_filter).session(&mut *session).await?;
     let mut record = doc! {
         "_id": line_key, "stock": stock_key, "requested": requested,
-        "reserved": reserved, "outstanding": outstanding, "schemaVersion": 1,
+        "reserved": 0, "schemaVersion": 1,
         "createdAt": DateTime::now(), "actor": "inventory.local-fixture",
     };
-    if reserved > 0
-        && let Some(version) = version
-    {
-        record.insert("articleVersion", version.document());
+    if let Some(version) = offered {
+        record.insert("offeredVersion", version.document());
     }
+    let mut reserved = 0;
+    if let Some(balance) = balance {
+        let mut pool = order_receipt::stock::Pool::read(&balance)?;
+        let hold = pool.resize(&record, requested)?;
+        reserved = hold.reserved;
+        if reserved > 0 {
+            pool.save(session, db, &balance).await?;
+            hold.write(&mut record)?;
+        }
+    }
+    let outstanding = requested - reserved;
+    record.insert("outstanding", outstanding);
     reservations
         .insert_one(record)
         .session(session)

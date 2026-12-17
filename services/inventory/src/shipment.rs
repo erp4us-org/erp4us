@@ -372,7 +372,7 @@ async fn book_out(
     row: &Document,
     line: &OpenLine,
     quantity: i32,
-) -> Result<Option<ArticleVersion>> {
+) -> Result<Vec<Pick>> {
     let stock = row
         .get_document("stock")
         .map_err(|_| reject(Rejected::Inconsistent))?;
@@ -391,32 +391,9 @@ async fn book_out(
         .session(&mut *session)
         .await?
         .ok_or_else(|| reject(Rejected::Inconsistent))?;
-    let available =
-        crate::legacy_stock::available(&balance).map_err(|_| reject(Rejected::Inconsistent))?;
-    let version = ArticleVersion::read(row, "articleVersion")?;
-    let offered = ArticleVersion::read(row, "offeredVersion")?;
-    if ArticleVersion::read(&balance, "articleVersion")? != version
-        || !ArticleVersion::satisfies(version.as_ref(), offered.as_ref())
-    {
-        return Err(reject(Rejected::Conflict));
-    }
-    // A pool that tracks physical stock loses the goods that leave.
-    if let Some(on_hand) = balance.get("onHand") {
-        let on_hand = on_hand
-            .as_i32()
-            .filter(|n| *n - quantity >= available)
-            .ok_or_else(|| reject(Rejected::Inconsistent))?;
-        let result = balances
-            .update_one(
-                doc! {"_id": stock, "available": available, "onHand": on_hand},
-                doc! {"$set": {"onHand": on_hand - quantity}},
-            )
-            .session(&mut *session)
-            .await?;
-        if result.matched_count != 1 {
-            return Err(Error::custom("stock balance changed during the shipment"));
-        }
-    }
+    let mut pool = crate::order_receipt::stock::Pool::read(&balance)?;
+    let (hold, shipped) = pool.ship(row, quantity)?;
+    pool.save(session, db, &balance).await?;
     let mut filter = doc! {"_id": row.get("_id")};
     for (field, value) in [
         ("requested", line.requested),
@@ -428,19 +405,18 @@ async fn book_out(
     let result = preview::reservations(db)
         .update_one(
             filter,
-            doc! {"$set": {
+            hold.update(doc! {
                 "requested": line.requested - quantity,
-                "reserved": line.reserved - quantity,
                 "shipped": line.shipped + quantity,
                 "updatedAt": DateTime::now(),
-            }},
+            })?,
         )
         .session(&mut *session)
         .await?;
     if result.matched_count != 1 {
         return Err(Error::custom("reservation changed during the shipment"));
     }
-    Ok(version)
+    Ok(shipped)
 }
 
 async fn ship_once(
@@ -503,16 +479,10 @@ async fn ship_once(
             shipped.quantity,
             &shipped.serial_numbers,
         )?;
-        let article_version = book_out(session, db, scope, row, &line, shipped.quantity).await?;
+        let versions = book_out(session, db, scope, row, &line, shipped.quantity).await?;
         claim_serial_numbers(session, db, command, &line, &shipped.serial_numbers).await?;
         lines.push(ShipmentLine {
-            versions: article_version
-                .into_iter()
-                .map(|article_version| Pick {
-                    article_version,
-                    quantity: shipped.quantity,
-                })
-                .collect(),
+            versions,
             line_id: line.line_id,
             sku: line.sku.clone(),
             product_revision: line.product_revision.clone(),

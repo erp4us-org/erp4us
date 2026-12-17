@@ -9,8 +9,8 @@
 use crate::{
     allocate,
     consumer::{FactLine, Intent, OrderFact},
-    legacy_stock, line_key,
-    order_receipt::ArticleVersion,
+    line_key,
+    order_receipt::stock::{Hold, Pool},
     preview::{Rule, Warehouse, reservations, scoped},
     stock_admission,
 };
@@ -25,10 +25,11 @@ use uuid::Uuid;
 const ACTOR: &str = "inventory.sales-order";
 
 /// Reservation fields of a line no warehouse step has touched yet.
-const PLAIN_LINE: [&str; 13] = [
+const PLAIN_LINE: [&str; 14] = [
     "_id",
     "stock",
     "articleVersion",
+    "reservedVersions",
     "offeredVersion",
     "requested",
     "reserved",
@@ -410,13 +411,10 @@ async fn run(
                 line.article_version.as_ref(),
             )
             .await?;
-            let mut metadata = doc! {
+            let metadata = doc! {
                 "sourceEventId": fact.message_id.to_string(),
                 "actor": "inventory.sales-confirmed", "salesRevision": revision,
             };
-            if let Some(version) = &line.article_version {
-                metadata.insert("offeredVersion", version.document());
-            }
             reservations(db)
                 .update_one(
                     doc! {"_id": &key, "sourceEventId": {"$exists": false}},
@@ -428,19 +426,14 @@ async fn run(
         Step::Adjust { row, requested } => {
             let row = &rows[row];
             let before = row.get_i32("reserved").map_err(Error::custom)?;
-            let (reserved, version) = rebalance(session, db, warehouse, row, requested).await?;
-            let mut set = doc! {
-                "requested": requested, "reserved": reserved,
-                "outstanding": requested - reserved, "salesRevision": revision,
+            let hold = rebalance(session, db, warehouse, row, requested).await?;
+            let set = doc! {
+                "requested": requested,
+                "outstanding": requested - hold.reserved, "salesRevision": revision,
                 "updatedAt": DateTime::now(),
             };
-            if reserved > 0
-                && let Some(version) = version
-            {
-                set.insert("articleVersion", version.document());
-            }
-            guarded(session, db, row, doc! {"$set": set}).await?;
-            if reserved < before {
+            guarded(session, db, row, hold.update(set)?).await?;
+            if hold.reserved < before {
                 return Ok(Some(stock_of(row)?));
             }
         }
@@ -529,8 +522,7 @@ async fn rebalance(
     warehouse: Warehouse,
     row: &Document,
     requested: i32,
-) -> Result<(i32, Option<ArticleVersion>)> {
-    let reserved = row.get_i32("reserved").map_err(Error::custom)?;
+) -> Result<Hold> {
     let stock = row.get_document("stock").map_err(Error::custom)?;
     for (field, expected) in [
         ("tenantId", warehouse.tenant),
@@ -547,34 +539,10 @@ async fn rebalance(
         .session(&mut *session)
         .await?
         .ok_or_else(|| Error::custom("missing stock balance"))?;
-    let available = legacy_stock::available(&balance).map_err(Error::custom)?;
-    let free = available
-        .checked_add(reserved)
-        .ok_or_else(|| Error::custom("cannot restore stock balance"))?;
-    let version = ArticleVersion::read(&balance, "articleVersion")?;
-    if reserved > 0 && ArticleVersion::read(row, "articleVersion")? != version {
-        return Err(Error::custom(Rule::ConflictingLine));
-    }
-    let offered = ArticleVersion::read(row, "offeredVersion")?;
-    let again = if ArticleVersion::satisfies(version.as_ref(), offered.as_ref()) {
-        requested.min(free)
-    } else {
-        0
-    };
-    let after = free - again;
-    if after != available {
-        let result = balances
-            .update_one(
-                doc! {"_id": stock, "available": available},
-                doc! {"$set": {"available": after}},
-            )
-            .session(&mut *session)
-            .await?;
-        if result.matched_count != 1 {
-            return Err(Error::custom("cannot restore stock balance"));
-        }
-    }
-    Ok((again, version))
+    let mut pool = Pool::read(&balance)?;
+    let hold = pool.resize(row, requested)?;
+    pool.save(session, db, &balance).await?;
+    Ok(hold)
 }
 
 /// Updates the row only if its amounts are still as read.
