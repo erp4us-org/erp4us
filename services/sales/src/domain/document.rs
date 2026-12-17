@@ -259,7 +259,10 @@ fn row(pages: &mut Document, position: usize, line: &Line, detail: Option<&str>)
     pages.grey(true);
     let reference = match line.product_revision() {
         Some(revision) => format!("{} rev. {revision}", line.sku()),
-        None => line.sku().to_owned(),
+        None => match &line.article_version {
+            Some(version) => format!("{} {}", line.sku(), version.label),
+            None => line.sku().to_owned(),
+        },
     };
     pages.left(REGULAR, 7.5, ARTICLE, y - 10.0 - grown, &reference);
     if let Some(detail) = detail {
@@ -360,6 +363,7 @@ pub(crate) fn render_invoice(invoice: &Invoice, letterhead: Option<&Letterhead>)
             id: item.line_id,
             sku: item.sku.clone(),
             product_revision: None,
+            article_version: None,
             name: item.name.clone(),
             quantity: item.quantity.clone(),
             unit_price: item.unit_price.clone(),
@@ -610,8 +614,14 @@ mod tests {
             json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
         )
         .unwrap();
-        let screws =
+        let mut screws =
             Product::article("PRT-3028".into(), "Synthetic screw".into(), price, false).unwrap();
+        let version = crate::domain::ArticleVersion {
+            article_id: uuid::Uuid::from_u128(10),
+            version_id: uuid::Uuid::from_u128(11),
+            label: "v1.2".into(),
+        };
+        screws.article_version = Some(version.clone());
         let input: OfferInput = serde_json::from_value(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
             "lines": [{"sku": "PRT-3028", "quantity": {"value": "250", "unit": "EA"}}],
@@ -619,9 +629,21 @@ mod tests {
         .unwrap();
         let offer = Offer::new(&input, one.customer().clone(), &[screws]).unwrap();
         let text = String::from_utf8_lossy(&render(&heading(), &offer, None)).into_owned();
-        for expected in ["(250 EA)", "(23.78)", "(per 100 EA)", "(59.45 EUR)"] {
+        for expected in [
+            "(PRT-3028 v1.2)",
+            "(250 EA)",
+            "(23.78)",
+            "(per 100 EA)",
+            "(59.45 EUR)",
+        ] {
             assert!(text.contains(expected), "{expected}");
         }
+        let saved: Offer = serde_json::from_value(serde_json::to_value(&offer).unwrap()).unwrap();
+        let order = saved.copy_for_order();
+        let changed = order.lines()[0]
+            .with_quantity(erp4us_values::Quantity::parse("300", "EA").unwrap())
+            .unwrap();
+        assert_eq!(changed.article_version, Some(version));
         let text = String::from_utf8_lossy(&render(&heading(), &one, None)).into_owned();
         assert!(!text.contains("(per "), "no basis for a price per one EA");
     }

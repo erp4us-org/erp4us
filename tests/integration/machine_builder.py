@@ -232,6 +232,8 @@ def main():
             cents(250 * Decimal(screws["sales_price"]["amount"]) / 100),
             cents(Decimal("2.5") * Decimal(service["sales_price"]["amount"]))]
     lines = quote["offer"]["lines"]
+    assert all(line["article_version"]["version_id"] for line in lines[:3]), lines
+    assert "article_version" not in lines[3], lines
     assert [line["net"] for line in lines] == [eur(net) for net in nets], lines
     assert [(line["name"], Decimal(line["unit_price"]["amount"]), line["unit_price"]["per"]) for line in lines] == [
         (article["name"], Decimal(article["sales_price"]["amount"]), article["sales_price"]["per"])
@@ -257,8 +259,10 @@ def main():
     assert order_number.startswith("SO-")
     assert [line["unit_price"]["per"] for line in order["lines"]] == [each(1), each(1), each(100), hours(1)], order
     assert [line["net"] for line in order["lines"]] == [eur(net) for net in nets], order
+    assert [line.get("article_version") for line in order["lines"]] == [line.get("article_version") for line in lines]
     machine_line, spare_line, screw_line, service_line = (line["id"] for line in order["lines"])
     for pdf in (document(path), document(f"{ORDERS}/{order['id']}")):
+        assert f"({MACHINE} {lines[0]['article_version']['label']})".encode() in pdf
         assert b"(per 100 EA)" in pdf and f"({nets[2]} EUR)".encode() in pdf
 
     # 3. What is missing: no machine in stock, a few spare parts and screws at most. The screws
