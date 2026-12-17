@@ -1,8 +1,9 @@
-//! The owners' typed read tools through the real gateway, without a model: discovery, the
-//! exact questions and follow-ups on the conversation's last result (#725).
-use super::support::{Mock, Reply, serve};
-use super::{Gateway, Setup, TENANT, done, scripted, tool};
+//! Typed reads through the real gateway: discovery, exact questions, follow-ups and
+//! model-selected tools (#725).
+use super::support::{Mock, Reply, get, owner, serve};
+use super::{BEARER, Gateway, ORGANIZATION, Setup, TENANT, done, scripted, tool};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const SESSION: &str = "00000000-0000-4000-8000-0000000000e1";
 const PERMISSIONS: [&str; 4] = [
@@ -172,6 +173,142 @@ async fn ask(gateway: &Gateway, text: &str, session: Option<&str>) -> Value {
     let (status, body) = gateway.send(TENANT, &goal).await;
     assert_eq!(status, 200, "{body}");
     body
+}
+
+const TODAY: &str = "/v1/workspace/attention-today";
+const COUNTS: &str = "/v1/procurement/order-purchase-orders/attention-today";
+const BUYER: [&str; 1] = ["procurement.purchase-order.read"];
+
+async fn today(gateway: &Gateway, path: &str, tenant: Uuid, organization: Uuid) -> (u16, Value) {
+    get(
+        gateway.addr,
+        path,
+        &[
+            ("authorization", BEARER),
+            ("x-erp4us-tenant", &tenant.to_string()),
+            ("x-erp4us-organization", &organization.to_string()),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn attention_today_uses_one_scoped_owner_read_for_each_entry_point() {
+    let source = owner(vec![(
+        COUNTS,
+        200,
+        json!({"overdue": 0, "unconfirmed": 501}),
+    )])
+    .await;
+    let gateway = Gateway::start_with_config(&BUYER, config(&source), None).await;
+    let (status, body) = today(&gateway, TODAY, TENANT, ORGANIZATION).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({"items": [
+            {"key": "overdue_purchase_orders", "count": 0, "filter": {"overdue": true}},
+            {"key": "unconfirmed_purchase_orders", "count": 501, "filter": {"unconfirmed": true}}
+        ]})
+    );
+    for question in ["What needs my attention today?", "Was steht heute an?"] {
+        let answer = ask(&gateway, question, Some(SESSION)).await;
+        assert_eq!(answer["source"], "deterministic");
+        assert_eq!(answer["result"]["query"]["tool"], "attention_today");
+        assert_eq!(answer["result"]["query"]["service"], "registry");
+        assert_eq!(
+            answer["result"]["rows"],
+            json!([{
+                "overdue_purchase_orders": 0, "unconfirmed_purchase_orders": 501
+            }])
+        );
+    }
+    assert_eq!(source.count(), 3);
+    for read in source.requests() {
+        assert_eq!(read.method, "GET");
+        assert_eq!(read.path, COUNTS);
+        assert_eq!(read.headers["authorization"], BEARER);
+        assert_eq!(read.headers["x-erp4us-tenant"], TENANT.to_string());
+        assert_eq!(
+            read.headers["x-erp4us-organization"],
+            ORGANIZATION.to_string()
+        );
+    }
+}
+
+#[tokio::test]
+async fn attention_today_is_also_a_typed_model_tool() {
+    let source = owner(vec![(COUNTS, 200, json!({"overdue": 2, "unconfirmed": 3}))]).await;
+    let model = scripted(vec![
+        tool("attention_today", &json!({})),
+        done("2 purchase orders are overdue.", &[1]),
+    ])
+    .await;
+    let mut config = config(&source);
+    config["model"] = Setup::new().model(model.addr);
+    let gateway = Gateway::start_with_config(&BUYER, config, None).await;
+    let (status, answer) = gateway
+        .ask("Which buying tasks should I check first?")
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["source"], "model", "{answer}");
+    assert_eq!(answer["result"]["query"]["tool"], "attention_today");
+    assert_eq!(answer["result"]["rows"][0]["overdue_purchase_orders"], 2);
+    assert_eq!(source.count(), 1);
+    assert_eq!(source.requests()[0].path, COUNTS);
+}
+
+#[tokio::test]
+async fn attention_today_rejects_foreign_scope_missing_grant_and_query_overrides() {
+    let source = owner(Vec::new()).await;
+    let denied = Gateway::start_with_config(&PERMISSIONS, config(&source), None).await;
+    assert_eq!(today(&denied, TODAY, TENANT, ORGANIZATION).await.0, 403);
+    assert_eq!(denied.ask("Was steht heute an?").await.0, 403);
+    let gateway = Gateway::start_with_config(&BUYER, config(&source), None).await;
+    let other = Uuid::from_u128(77);
+    assert_eq!(today(&gateway, TODAY, TENANT, other).await.0, 403);
+    assert_eq!(today(&gateway, TODAY, other, ORGANIZATION).await.0, 403);
+    let path = format!("{TODAY}?tenant_id={other}");
+    assert_eq!(today(&gateway, &path, TENANT, ORGANIZATION).await.0, 400);
+    assert_eq!(source.count(), 0);
+}
+
+#[tokio::test]
+async fn attention_today_requires_a_configured_procurement_owner() {
+    let source = owner(Vec::new()).await;
+    let mut config = config(&source);
+    config["procurement"] = Value::Null;
+    let gateway = Gateway::start_with_config(&BUYER, config, None).await;
+    assert_eq!(today(&gateway, TODAY, TENANT, ORGANIZATION).await.0, 503);
+    assert_eq!(gateway.ask("Was steht heute an?").await.0, 503);
+    assert_eq!(source.count(), 0);
+}
+
+#[tokio::test]
+async fn attention_today_never_turns_denial_or_partial_data_into_counts() {
+    for (status, response, expected) in [
+        (401, json!({}), 401),
+        (403, json!({}), 403),
+        (404, json!({}), 503),
+        (503, json!({}), 503),
+        (200, json!({"overdue": 2}), 503),
+        (200, json!({"overdue": 2, "unconfirmed": -1}), 503),
+        (
+            200,
+            json!({"overdue": 2, "unconfirmed": 4, "truncated": true}),
+            503,
+        ),
+    ] {
+        let source = owner(vec![(COUNTS, status, response)]).await;
+        let gateway = Gateway::start_with_config(&BUYER, config(&source), None).await;
+        assert_eq!(
+            today(&gateway, TODAY, TENANT, ORGANIZATION).await.0,
+            expected
+        );
+        assert_eq!(
+            gateway.ask("What needs my attention today?").await.0,
+            expected
+        );
+    }
 }
 
 #[tokio::test]

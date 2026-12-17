@@ -1626,6 +1626,7 @@ validate_url(manufacturing_v2_path.as_uri())
 check_measured_planning_contract(yaml.safe_load(manufacturing_v2_path.read_text()))
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/registry-workspace-attention-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-proposals-v1.yaml").as_uri())
 access_path = ROOT / "openapi/registry-access-v1.yaml"

@@ -1210,13 +1210,15 @@ paths:
         Requires procurement.purchase-order.read. Purchase orders raised for Sales orders and
         for stock, sorted by ascending purchase order ID. overdue=true selects issued or partly received
         orders whose due date (the confirmed delivery date, else the expected date; UTC) has
-        passed. purchase_order_number selects the issued order with that number. Pass
+        passed. unconfirmed=true selects issued or partly received orders without a supplier
+        confirmation. Filters intersect. purchase_order_number selects the issued order with that number. Pass
         next_cursor as after with the same filters.
       parameters:
         - { in: query, name: sales_order_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: supplier_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: state, schema: { $ref: '#/components/schemas/OrderPurchaseState' } }
         - { in: query, name: overdue, schema: { type: boolean, default: false } }
+        - { in: query, name: unconfirmed, schema: { type: boolean, default: false } }
         - { in: query, name: purchase_order_number, schema: { $ref: '#/components/schemas/PurchaseOrderNumber' } }
         - { in: query, name: after, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
@@ -1378,6 +1380,32 @@ paths:
                         received: { $ref: '#/components/schemas/CountQuantity' }
                         article_version:
                           oneOf: [{ $ref: '#/components/schemas/OrderedArticleVersion' }, { type: 'null' }]
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders/attention-today:
+    get:
+      operationId: getOrderPurchaseAttentionToday
+      description: >
+        Requires procurement.purchase-order.read. Counts all orders matching each of the
+        listOrderPurchaseOrders filters overdue=true and unconfirmed=true independently, in
+        the verified scope. An open order may count in both. No paging or line limit.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      responses:
+        '200':
+          description: Both counts, including zeros.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [overdue, unconfirmed]
+                properties:
+                  overdue: { type: integer, minimum: 0 }
+                  unconfirmed: { type: integer, minimum: 0 }
         '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/OrderPurchaseProblem' }

@@ -1,6 +1,7 @@
 //! Read-only Agent Gateway pilot mounted in the existing Registry process.
 mod admin;
 mod assistant;
+mod attention;
 mod events;
 mod intent;
 mod knowledge;
@@ -350,7 +351,7 @@ async fn evaluate_goal(
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let quote_enabled = workspace.owners.quote_enabled();
     let mut grants = Grants::resolve(&workspace.auth, request.headers(), quote_enabled)?;
-    grants.local = workspace.local.offer(request.headers());
+    grants.local = workspace.local.offer(request.headers(), &workspace.owners);
     let mut bearer = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -483,7 +484,17 @@ async fn evaluate_goal(
             return Err(StatusCode::BAD_REQUEST);
         }
         let session = goal.session()?;
-        let typed = typed_tools(&workspace, &grants, &bearer).await;
+        let typed = if lookup.attention_today() {
+            if !grants.catalog.contains(&Catalog::PurchaseOrders) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if !workspace.owners.serves(owner::Owner::Procurement) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            grants.local
+        } else {
+            typed_tools(&workspace, &grants, &bearer).await
+        };
         let previous = workspace.memory.recall(grants.scope, session);
         if lookup.follows_up() && previous.is_none() {
             return Ok(clarify_assistant(Clarification::FollowUp, &typed));
@@ -900,6 +911,7 @@ fn router(
 fn goal_routes(state: Workspace) -> Router {
     Router::new()
         .route("/v1/workspace/goals", post(evaluate))
+        .route("/v1/workspace/attention-today", get(attention::today))
         .route(
             "/v1/workspace/proposals/{id}",
             get(proposal::show).delete(proposal::cancel),

@@ -2,7 +2,10 @@
 //! caller may run (`GET /v1/assistant/tools`), offers them to the model and to the exact
 //! questions, runs them with the caller's own credentials, and keeps each conversation's last
 //! result so a follow-up ("the cheapest", "only those in stock") can narrow it.
-use super::super::owner::{Owner, Owners};
+use super::super::{
+    attention,
+    owner::{Owner, Owners},
+};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_assistant_tools::{CATALOG_PATH, Catalog, Spec, Table, tool_path};
 use erp4us_identity::Scope;
@@ -68,6 +71,7 @@ pub(in crate::workspace) async fn discover(
         };
         for spec in catalog.tools {
             if spec.valid()
+                && spec.name != attention::TOOL
                 && offered.len() < MAX_TOOLS
                 && !offered.iter().any(|known| known.spec.name == spec.name)
             {
@@ -112,7 +116,11 @@ pub(super) async fn run(
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             serde_json::from_value::<Table>(data).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         }
-        Source::Registry(local) => local.run(&tool.spec, arguments, scope).await?,
+        Source::Registry(local) => {
+            local
+                .run(&tool.spec, arguments, scope, owners, bearer)
+                .await?
+        }
     };
     if table.kind != tool.spec.kind
         || table.columns != tool.spec.columns
@@ -201,6 +209,12 @@ impl Memory {
         let Ok(mut kept) = self.0.lock() else {
             return;
         };
+        let key = [scope.tenant, scope.organization, scope.actor, session];
+        // Today's counts must be read afresh. Forget only this scoped conversation.
+        if table.query.tool == attention::TOOL {
+            kept.remove(&key);
+            return;
+        }
         let now = Instant::now();
         kept.retain(|_, (at, _)| now.duration_since(*at) < REMEMBER);
         if kept.len() >= MAX_CONVERSATIONS
@@ -211,10 +225,7 @@ impl Memory {
         {
             kept.remove(&oldest);
         }
-        kept.insert(
-            [scope.tenant, scope.organization, scope.actor, session],
-            (now, table),
-        );
+        kept.insert(key, (now, table));
     }
 
     pub(in crate::workspace) fn recall(&self, scope: Scope, session: Uuid) -> Option<Table> {
@@ -293,5 +304,17 @@ mod tests {
         );
         memory.remember(alice, Uuid::nil(), table("article_prices"));
         assert!(memory.recall(alice, Uuid::nil()).is_none());
+        // A follow-up after Today must use neither stale counts nor the earlier article set.
+        let other_company = Scope {
+            organization: Uuid::from_u128(6),
+            ..alice
+        };
+        memory.remember(other_company, session, table("article_prices"));
+        memory.remember(alice, session, table(attention::TOOL));
+        assert!(memory.recall(alice, session).is_none());
+        assert_eq!(
+            memory.recall(other_company, session).map(|t| t.query.tool),
+            Some("article_prices".into())
+        );
     }
 }

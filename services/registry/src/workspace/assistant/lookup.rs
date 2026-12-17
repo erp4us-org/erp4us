@@ -9,7 +9,7 @@ use super::{
     tools::{Outcome, compact},
     typed::{self, Offered},
 };
-use crate::workspace::{intent::Clarification, owner::Owners};
+use crate::workspace::{attention, intent::Clarification, owner::Owners};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_assistant_tools::{Column, ColumnType, Table};
 use erp4us_identity::Scope;
@@ -22,6 +22,7 @@ pub(in crate::workspace) enum Question {
     Prices(String),
     Cheapest,
     InStock,
+    AttentionToday,
     BinUsage,
     ArrivingTomorrow,
     /// Words or the SKU of an article on order.
@@ -38,6 +39,10 @@ pub(in crate::workspace) struct Lookup {
 }
 
 impl Lookup {
+    pub(in crate::workspace) fn attention_today(&self) -> bool {
+        self.question == Question::AttentionToday
+    }
+
     /// Whether it narrows the conversation's last result.
     pub(in crate::workspace) fn follows_up(&self) -> bool {
         matches!(self.question, Question::Cheapest | Question::InStock)
@@ -192,6 +197,31 @@ const ARRIVAL_SHAPES: &[(&str, &str, Language)] = &[
 
 /// Exact questions without an argument.
 const FIXED: &[(&str, Question, Language)] = &[
+    (
+        "was steht heute an",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was ist heute wichtig",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was braucht heute meine aufmerksamkeit",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was erfordert heute meine aufmerksamkeit",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "what needs my attention today",
+        Question::AttentionToday,
+        Language::English,
+    ),
     (
         "do we still have room in the warehouse",
         Question::BinUsage,
@@ -378,6 +408,9 @@ pub(in crate::workspace) fn examples(offered: &[Offered]) -> Vec<&'static str> {
     }
     if has("bom_components") {
         examples.extend(["Woraus besteht NM-1000?", "What is NM-1000 made of?"]);
+    }
+    if has(attention::TOOL) {
+        examples.extend(["Was steht heute an?", "What needs my attention today?"]);
     }
     if has("open_po_lines") {
         examples.extend(["Was kommt morgen?", "When do the motors arrive?"]);
@@ -653,6 +686,31 @@ pub(in crate::workspace) async fn answer(
                     ),
                 )
             };
+            (text, table)
+        }
+        Question::AttentionToday => {
+            let Some(table) = run.call(attention::TOOL, json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let count = |key| {
+                table
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(key))
+                    .and_then(Value::as_u64)
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+            };
+            let late = count("overdue_purchase_orders")?;
+            let waiting = count("unconfirmed_purchase_orders")?;
+            let text = pick(
+                english,
+                format!(
+                    "Open purchase orders today: {late} overdue, {waiting} awaiting supplier confirmation."
+                ),
+                format!(
+                    "Offene Bestellungen heute: {late} überfällig, {waiting} ohne Lieferantenbestätigung."
+                ),
+            );
             (text, table)
         }
         Question::ArrivingTomorrow => {

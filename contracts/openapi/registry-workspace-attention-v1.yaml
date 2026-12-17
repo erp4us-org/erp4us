@@ -1,0 +1,68 @@
+openapi: 3.1.0
+info:
+  title: Workspace attention today
+  version: 1.0.0
+security:
+  - bearer: []
+paths:
+  /v1/workspace/attention-today:
+    get:
+      operationId: getWorkspaceAttentionToday
+      description: >
+        Requires procurement.purchase-order.read. The same read as the assistant's
+        attention_today tool. Covers issued or partly received purchase orders only.
+        Overdue means the confirmed date (otherwise the expected date) has passed in UTC.
+        Unconfirmed means no supplier confirmation. Counts may overlap. Apply each filter
+        separately to GET /v1/procurement/order-purchase-orders in the same scope.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Both counts, including zeros. No partial results.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    minItems: 2
+                    maxItems: 2
+                    prefixItems:
+                      - type: object
+                        additionalProperties: false
+                        required: [key, count, filter]
+                        properties:
+                          key: { const: overdue_purchase_orders }
+                          count: { type: integer, minimum: 0 }
+                          filter: { const: { overdue: true } }
+                      - type: object
+                        additionalProperties: false
+                        required: [key, count, filter]
+                        properties:
+                          key: { const: unconfirmed_purchase_orders }
+                          count: { type: integer, minimum: 0 }
+                          filter: { const: { unconfirmed: true } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  responses:
+    Problem:
+      description: RFC 9457 problem details.
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, title, status]
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
