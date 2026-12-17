@@ -434,6 +434,30 @@ fn scoped(scope: Scope) -> Document {
     }
 }
 
+fn open_orders(scope: Scope) -> Document {
+    let mut filter = scoped(scope);
+    filter.insert("state", doc! {"$in": ["issued", "partly_received"]});
+    filter
+}
+
+fn overdue(today: Date) -> Document {
+    let today = today.to_string();
+    doc! {"$or": [
+        {"confirmedDate": {"$exists": false}, "expectedDate": {"$lt": &today}},
+        {"confirmedDate": {"$lt": &today}},
+    ]}
+}
+
+fn unconfirmed() -> Document {
+    doc! {"confirmed": {"$exists": false}}
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Attention {
+    overdue: u64,
+    unconfirmed: u64,
+}
+
 /// What a draft creation compares, inside its transaction, with what the proposal subtracted.
 pub(crate) enum Basis {
     /// The open purchase quantities of this Sales order, per part.
@@ -500,6 +524,7 @@ pub(crate) struct Selection {
     pub supplier_id: Option<Uuid>,
     pub state: Option<State>,
     pub overdue: bool,
+    pub unconfirmed: bool,
     pub purchase_order_number: Option<String>,
     pub after: Option<Uuid>,
     pub limit: usize,
@@ -907,11 +932,9 @@ impl Store {
     /// The article lines of open purchase orders that still wait for goods, at most
     /// [`MAX_OPEN_ORDERS`] orders with the earliest expected dates.
     pub(crate) async fn open_lines(&self, scope: Scope) -> Result<Vec<OpenLine>, Failure> {
-        let mut filter = scoped(scope);
-        filter.insert("state", doc! {"$in": ["issued", "partly_received"]});
         let records: Vec<Record> = self
             .orders
-            .find(filter)
+            .find(open_orders(scope))
             .sort(doc! {"expectedDate": 1, "_id": 1})
             .limit(MAX_OPEN_ORDERS)
             .max_time(DB_TIMEOUT)
@@ -951,6 +974,31 @@ impl Store {
         Ok(open)
     }
 
+    /// Count orders, not lines. Both facets see the same open orders, without a page or
+    /// assistant row limit. MongoDB's $count emits an empty array for a facet with no matches.
+    pub(crate) async fn attention(&self, scope: Scope, today: Date) -> Result<Attention, Failure> {
+        self.orders
+            .aggregate([
+                doc! {"$match": open_orders(scope)},
+                doc! {"$facet": {
+                    "overdue": [{"$match": overdue(today)}, {"$count": "n"}],
+                    "unconfirmed": [{"$match": unconfirmed()}, {"$count": "n"}],
+                }},
+                doc! {"$project": {
+                    "overdue": {"$ifNull": [{"$first": "$overdue.n"}, 0]},
+                    "unconfirmed": {"$ifNull": [{"$first": "$unconfirmed.n"}, 0]},
+                }},
+            ])
+            .with_type::<Attention>()
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_next()
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .ok_or(Failure::Unavailable)
+    }
+
     /// One page, ordered by purchase order ID, plus one more row if there is a next page.
     pub(crate) async fn list(
         &self,
@@ -958,7 +1006,14 @@ impl Store {
         selection: &Selection,
         today: Date,
     ) -> Result<Vec<PurchaseOrder>, Failure> {
-        let mut filter = scoped(scope);
+        let mut filter = if selection.overdue || selection.unconfirmed {
+            if selection.state.is_some_and(|state| !state.open()) {
+                return Ok(Vec::new());
+            }
+            open_orders(scope)
+        } else {
+            scoped(scope)
+        };
         if let Some(id) = selection.sales_order_id {
             filter.insert("salesOrderId", id.to_string());
         }
@@ -969,22 +1024,12 @@ impl Store {
             filter.insert("issued.number", number);
         }
         if selection.overdue {
-            let states = match selection.state {
-                None => vec!["issued", "partly_received"],
-                Some(State::Issued) => vec!["issued"],
-                Some(State::PartlyReceived) => vec!["partly_received"],
-                Some(_) => return Ok(Vec::new()),
-            };
-            let today = today.to_string();
-            filter.insert("state", doc! {"$in": states});
-            filter.insert(
-                "$or",
-                vec![
-                    doc! {"confirmedDate": {"$exists": false}, "expectedDate": {"$lt": &today}},
-                    doc! {"confirmedDate": {"$lt": &today}},
-                ],
-            );
-        } else if let Some(state) = selection.state {
+            filter.extend(overdue(today));
+        }
+        if selection.unconfirmed {
+            filter.extend(unconfirmed());
+        }
+        if let Some(state) = selection.state {
             filter.insert(
                 "state",
                 bson::to_bson(&state).map_err(|_| Failure::Unavailable)?,

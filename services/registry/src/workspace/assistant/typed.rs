@@ -2,7 +2,10 @@
 //! caller may run (`GET /v1/assistant/tools`), offers them to the model and to the exact
 //! questions, runs them with the caller's own credentials, and keeps each conversation's last
 //! result so a follow-up ("the cheapest", "only those in stock") can narrow it.
-use super::super::owner::{Owner, Owners};
+use super::super::{
+    attention,
+    owner::{Owner, Owners},
+};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_assistant_tools::{CATALOG_PATH, Catalog, Spec, Table, tool_path};
 use erp4us_identity::Scope;
@@ -68,6 +71,7 @@ pub(in crate::workspace) async fn discover(
         };
         for spec in catalog.tools {
             if spec.valid()
+                && spec.name != attention::TOOL
                 && offered.len() < MAX_TOOLS
                 && !offered.iter().any(|known| known.spec.name == spec.name)
             {
@@ -112,7 +116,11 @@ pub(super) async fn run(
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             serde_json::from_value::<Table>(data).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         }
-        Source::Registry(local) => local.run(&tool.spec, arguments, scope).await?,
+        Source::Registry(local) => {
+            local
+                .run(&tool.spec, arguments, scope, owners, bearer)
+                .await?
+        }
     };
     if table.kind != tool.spec.kind
         || table.columns != tool.spec.columns
@@ -201,6 +209,11 @@ impl Memory {
         let Ok(mut kept) = self.0.lock() else {
             return;
         };
+        // Today's counts must be read afresh, even if a conversation continues in another scope.
+        if table.query.tool == attention::TOOL {
+            kept.remove(&(actor, session));
+            return;
+        }
         let now = Instant::now();
         kept.retain(|_, (at, _)| now.duration_since(*at) < REMEMBER);
         if kept.len() >= MAX_CONVERSATIONS
@@ -259,5 +272,8 @@ mod tests {
         assert!(memory.recall(bob, session).is_none());
         memory.remember(alice, Uuid::nil(), table("article_prices"));
         assert!(memory.recall(alice, Uuid::nil()).is_none());
+        // A follow-up after Today must use neither stale counts nor the earlier article set.
+        memory.remember(alice, session, table(attention::TOOL));
+        assert!(memory.recall(alice, session).is_none());
     }
 }

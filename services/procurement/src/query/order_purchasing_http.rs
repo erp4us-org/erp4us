@@ -11,8 +11,8 @@ use crate::{
     order_purchasing::{
         Availability, Proposal, UnresolvedPart, availability, document, owners, propose,
         store::{
-            Basis, Change, Failure, LineDate, MAX_PAGE, OtherVersionLine, Printed, PurchaseOrder,
-            Selection, State as OrderState, SupplierConfirmation,
+            Attention, Basis, Change, Failure, LineDate, MAX_PAGE, OtherVersionLine, Printed,
+            PurchaseOrder, Selection, State as OrderState, SupplierConfirmation,
         },
     },
     partners,
@@ -60,6 +60,10 @@ pub(super) fn routes() -> Router<Api> {
                 .layer(DefaultBodyLimit::max(
                     super::stock_purchasing_http::STATED_BODY_LIMIT,
                 )),
+        )
+        .route(
+            "/v1/procurement/order-purchase-orders/attention-today",
+            get(attention_today),
         )
         .route(
             "/v1/procurement/order-purchase-orders/{id}",
@@ -302,6 +306,7 @@ struct ListQuery {
     supplier_id: Option<String>,
     state: Option<OrderState>,
     overdue: Option<bool>,
+    unconfirmed: Option<bool>,
     purchase_order_number: Option<String>,
     after: Option<String>,
     limit: Option<usize>,
@@ -318,6 +323,23 @@ fn purchase_order_number(number: &str) -> bool {
 struct Page {
     items: Vec<PurchaseOrder>,
     next_cursor: Option<Uuid>,
+}
+
+async fn attention_today(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Result<Json<Attention>, StatusCode> {
+    let scope = purchase_identity(&api.auth, &headers, false)?.into();
+    if uri.query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    bounded(
+        &api.operations.clone(),
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move { Ok(Json(api.order_purchases.attention(scope, today()).await?)) },
+    )
+    .await
 }
 
 async fn list(
@@ -342,6 +364,7 @@ async fn list(
         supplier_id: query.supplier_id.as_deref().map(id).transpose()?,
         state: query.state,
         overdue: query.overdue.unwrap_or(false),
+        unconfirmed: query.unconfirmed.unwrap_or(false),
         after: query.after.as_deref().map(id).transpose()?,
         limit,
     };
@@ -685,6 +708,8 @@ mod tests {
         };
         assert!(parse("overdue=true&state=issued&limit=5"));
         assert!(parse("state=partly_received&overdue=true"));
+        assert!(parse("state=partly_received&unconfirmed=true&overdue=true"));
+        assert!(!parse("unconfirmed=yes"));
         assert!(parse("state=received"));
         assert!(!parse("state=delivered"));
         assert!(!parse("tenant_id=x"));
