@@ -245,13 +245,13 @@ struct CurrentVersion {
 
 /// `v1.1`: a short label Procurement can print.
 pub(super) fn valid_label(label: &str) -> bool {
-    let Some((line, order)) = label.strip_prefix('v').and_then(|v| v.split_once('.')) else {
-        return false;
-    };
-    let (Ok(line), Ok(order)) = (line.parse::<u32>(), order.parse::<u32>()) else {
-        return false;
-    };
-    label.len() <= 16 && line > 0 && label == format!("v{line}.{order}")
+    numbers(label).is_some()
+}
+
+pub(super) fn numbers(label: &str) -> Option<(u32, u32)> {
+    let (line, order) = label.strip_prefix('v')?.split_once('.')?;
+    let (line, order) = (line.parse::<u32>().ok()?, order.parse::<u32>().ok()?);
+    (label.len() <= 16 && line > 0 && label == format!("v{line}.{order}")).then_some((line, order))
 }
 
 #[derive(Deserialize)]

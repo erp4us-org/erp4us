@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.19.0
+  version: 1.20.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -2764,6 +2764,7 @@ components:
       type: object
       required: [sku, product_revision]
       properties:
+        offered_version: { $ref: '#/components/schemas/OrderedArticleVersion', description: Minimum release agreed on the sales order. Open quantities are counted separately for each requirement. }
         sku: { $ref: '#/components/schemas/Sku' }
         product_revision: { $ref: '#/components/schemas/OptionalRevision' }
     SalesOrderAvailability:
@@ -2926,7 +2927,7 @@ components:
             name: { oneOf: [{ type: string }, { type: 'null' }] }
             missing: { $ref: '#/components/schemas/CountQuantity' }
             reason:
-              enum: [unknown_article, no_preferred_supplier, supplier_unavailable, no_purchase_price, price_unit_mismatch]
+              enum: [unknown_article, incompatible_version, no_preferred_supplier, supplier_unavailable, no_purchase_price, price_unit_mismatch]
       unevaluatedProperties: false
     SalesOrderPurchaseProposal:
       type: object

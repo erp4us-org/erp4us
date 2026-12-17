@@ -256,6 +256,7 @@ mod tests {
     #[test]
     fn a_line_prints_the_ordered_version_next_to_the_sku() {
         let part = |revision: Option<&str>| Part {
+            offered_version: None,
             sku: "NM-PLATE-12".into(),
             product_revision: revision.map(Into::into),
         };

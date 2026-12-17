@@ -124,6 +124,7 @@ async fn propose_for_lines(
         .map(|line| Wanted {
             line_id: None,
             part: Part {
+                offered_version: None,
                 sku: line.sku,
                 product_revision: line.product_revision,
             },
@@ -162,6 +163,7 @@ async fn propose_for_order(
             .map(|line| Wanted {
                 line_id: Some(line.line_id),
                 part: Part {
+                    offered_version: line.offered_version.clone(),
                     sku: line.sku.clone(),
                     product_revision: line.product_revision.clone(),
                 },

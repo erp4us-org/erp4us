@@ -69,6 +69,7 @@ async fn current_reorder(
     let parts: Vec<Part> = skus
         .iter()
         .map(|sku| Part {
+            offered_version: None,
             sku: sku.clone(),
             product_revision: None,
         })
@@ -90,6 +91,7 @@ async fn current_reorder(
         };
         let stock = stocks
             .get(&Part {
+                offered_version: None,
                 sku: sku.clone(),
                 product_revision: None,
             })
@@ -108,6 +110,7 @@ async fn current_reorder(
         }
         levels.push(StockLevel {
             part: Part {
+                offered_version: None,
                 sku: sku.clone(),
                 product_revision: stock.and_then(|stock| stock.product_revision.clone()),
             },
@@ -293,6 +296,7 @@ impl StatedLine {
             {
                 Some(Wanted::Article {
                     part: Part {
+                        offered_version: None,
                         sku,
                         product_revision: self.product_revision,
                     },
