@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.23.0
+  version: 1.24.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1551,7 +1551,12 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (open_po_lines). An authenticated caller without any of their permissions gets an empty list.
+        scope (open_po_lines with procurement.purchase-order.read; open_supplier_invoices and
+        supplier_invoices_to_check with procurement.supplier-invoice.read). An authenticated caller
+        without any of their permissions gets an empty list. open_supplier_invoices lists up to 50
+        approved, unpaid supplier invoices, earliest due first; supplier_invoices_to_check up to 50
+        matched or exception invoices, oldest received first; both take no arguments and give the
+        full count.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }

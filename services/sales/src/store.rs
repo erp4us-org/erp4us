@@ -424,6 +424,38 @@ impl SavedOrder {
     }
 }
 
+/// A confirmed order past its delivery date with goods still to ship.
+pub(crate) struct OverdueOrder {
+    pub id: Uuid,
+    pub number: String,
+    pub customer: String,
+    pub delivery_date: String,
+    /// `not_shipped` or `partly_shipped`.
+    pub status: crate::domain::ShipmentStatus,
+}
+
+impl OverdueOrder {
+    fn of(saved: &SavedOrder) -> Option<Self> {
+        let order = saved.current();
+        let fulfillment = crate::domain::fulfillment(&order, &saved.shipments, &[])?;
+        if fulfillment.status == crate::domain::ShipmentStatus::Shipped
+            || fulfillment
+                .lines
+                .iter()
+                .all(|line| line.open.value.is_zero())
+        {
+            return None;
+        }
+        Some(Self {
+            id: order.id,
+            number: saved.document_number()?,
+            customer: order.offer().customer().name().to_owned(),
+            delivery_date: order.delivery_date()?.to_owned(),
+            status: fulfillment.status,
+        })
+    }
+}
+
 /// What marking a service line done did.
 pub(crate) enum MarkedDone {
     /// The order with the line done, now or before.
@@ -717,6 +749,38 @@ impl Store {
             orders.push(cursor.deserialize_current()?.draft);
         }
         Ok(orders)
+    }
+
+    /// Confirmed orders past their delivery date (before `today`, `YYYY-MM-DD`) with goods
+    /// still to ship, most overdue first: at most 50, and how many there are. Considers at most
+    /// 5000 orders.
+    pub(crate) async fn overdue_orders(
+        &self,
+        scope: Scope,
+        today: &str,
+    ) -> Result<(Vec<OverdueOrder>, u64), Error> {
+        let mut filter = scoped(scope);
+        filter.insert("draft.status", "confirmed");
+        filter.insert("draft.delivery_date", doc! {"$lt": today});
+        let mut cursor = self
+            .orders
+            .find(filter)
+            .sort(doc! {"draft.delivery_date": 1, "draft.id": 1})
+            .limit(5000)
+            .max_time(std::time::Duration::from_secs(4))
+            .await?;
+        let (mut items, mut total) = (Vec::new(), 0);
+        while cursor.advance().await? {
+            let saved: SavedOrder = cursor.deserialize_current()?;
+            let Some(overdue) = OverdueOrder::of(&saved) else {
+                continue;
+            };
+            total += 1;
+            if items.len() < 50 {
+                items.push(overdue);
+            }
+        }
+        Ok((items, total))
     }
 
     async fn page_orders(

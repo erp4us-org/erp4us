@@ -35,6 +35,9 @@ const BUDGET: CallBudget = CallBudget {
     max_output_tokens: 256,
 };
 const ASSISTANT_INPUT_TOKEN_CEILING: u32 = 131_072;
+/// The largest input a fast or embedding profile may declare. A fast call still sends at
+/// most `BUDGET.max_input_bytes`; the declared tokens only bound what the endpoint accepts.
+const FAST_INPUT_TOKEN_CEILING: u32 = 32_768;
 const DEADLINE: Duration = Duration::from_secs(2);
 const WINDOW: Duration = Duration::from_secs(60);
 
@@ -260,9 +263,9 @@ impl Config {
                     .openai
                     .as_ref()
                     .ok_or(ConfigError::InvalidProvider)?;
-                let provider = openai.provider(id, self.egress, BUDGET.max_input_tokens)?;
+                let provider = openai.provider(id, self.egress, FAST_INPUT_TOKEN_CEILING)?;
                 self.meter(Role::Fast, profile, provider, &ledger)
-                    .map(|(provider, _)| provider)
+                    .map(|(provider, _)| (provider, openai.max_input_tokens.get()))
             })
             .transpose()
         });
@@ -278,7 +281,15 @@ impl Config {
             } else {
                 self.build_assistant(&ledger)
             },
-            fast: provider.map(|provider| Router::new(self.scope, provider, self.calls_per_minute)),
+            fast: provider.map(|provider| {
+                let tokens = provider.as_ref().map(|(_, tokens)| *tokens);
+                Router::new(
+                    self.scope,
+                    provider.map(|(provider, _)| provider),
+                    self.calls_per_minute,
+                )
+                .with_input_tokens(tokens)
+            }),
             embedding: CapabilityStatus::new(
                 self.routes.contains_key(&Role::Embedding),
                 Some(match embedding {
@@ -456,7 +467,7 @@ impl Config {
         }
         // The chat-only adapter constructor checks the shared operator
         // boundary offline. Do not retain it or expose an embedding call path.
-        provider.provider(id, self.egress, BUDGET.max_input_tokens)?;
+        provider.provider(id, self.egress, FAST_INPUT_TOKEN_CEILING)?;
         Ok(())
     }
 }
@@ -658,6 +669,8 @@ pub(super) struct Router<P> {
     adapter: ModelAdapter<P>,
     slots: Semaphore,
     limit: u8,
+    /// The input tokens the fast profile declares, at least `BUDGET.max_input_tokens`.
+    input_tokens: u32,
     usage: Mutex<Option<Window>>,
     last_observation: Mutex<Option<Observation>>,
 }
@@ -674,9 +687,19 @@ impl<P: ModelProvider> Router<P> {
             adapter: provider.map_or(ModelAdapter::Disabled, ModelAdapter::Enabled),
             slots: Semaphore::new(1),
             limit,
+            input_tokens: BUDGET.max_input_tokens,
             usage: Mutex::new(None),
             last_observation: Mutex::new(None),
         }
+    }
+
+    /// Calls may declare the profile's input tokens: the adapter refuses a budget below
+    /// what the endpoint accepts.
+    fn with_input_tokens(mut self, tokens: Option<u32>) -> Self {
+        self.input_tokens = tokens.map_or(BUDGET.max_input_tokens, |tokens| {
+            tokens.max(BUDGET.max_input_tokens)
+        });
+        self
     }
 
     pub(super) fn health(&self) -> Health {
@@ -717,7 +740,10 @@ impl<P: ModelProvider> Router<P> {
             .adapter
             .execute(
                 ModelRequest::Generate { prompt: &prompt },
-                BUDGET,
+                CallBudget {
+                    max_input_tokens: self.input_tokens,
+                    ..BUDGET
+                },
                 Instant::now() + DEADLINE,
                 pending(),
             )

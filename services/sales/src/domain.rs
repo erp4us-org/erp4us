@@ -29,8 +29,8 @@ pub(crate) fn letterhead_fixture() -> Letterhead {
 }
 pub(crate) use offer::{LegacyOfferInput, LineInput, MAX_LINES, Offer, OfferInput};
 pub(crate) use shipment::{
-    DeliveryNote, Fulfillment, Serial, ServiceDone, Shipment, ShippedLine, delivery_note,
-    fulfillment,
+    DeliveryNote, Fulfillment, Serial, ServiceDone, Shipment, ShipmentStatus, ShippedLine,
+    delivery_note, fulfillment,
 };
 
 /// Goods are sold in whole pieces.

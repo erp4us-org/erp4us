@@ -89,6 +89,7 @@ fn kind(tool: &str) -> &'static str {
         }
         "sales_order_by_number"
         | "open_quotations"
+        | "overdue_orders"
         | "order_availability"
         | "order_shipments"
         | "quotation_by_number" => "read_orders",
@@ -96,7 +97,9 @@ fn kind(tool: &str) -> &'static str {
         | "late_purchase_orders"
         | "purchase_order_by_number"
         | "purchase_order_receipts"
-        | "open_po_lines" => "read_purchases",
+        | "open_po_lines"
+        | "open_supplier_invoices"
+        | "supplier_invoices_to_check" => "read_purchases",
         _ => "working",
     }
 }

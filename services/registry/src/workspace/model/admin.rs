@@ -1,7 +1,7 @@
 //! Allowlisted operator views; provider credentials and file locations stay in bootstrap.
 use super::{
-    ASSISTANT_INPUT_TOKEN_CEILING, AllowedScope, BUDGET, BudgetConfig, Capability,
-    CapabilityStatus, Config, ConfigError, Configuration, Cost, DEADLINE, Egress, Ledger,
+    ASSISTANT_INPUT_TOKEN_CEILING, AllowedScope, BudgetConfig, Capability, CapabilityStatus,
+    Config, ConfigError, Configuration, Cost, DEADLINE, Egress, FAST_INPUT_TOKEN_CEILING, Ledger,
     Observation, PUBLIC_DEMO_CEILING_MICRO_EUR, Profile, Role, policy::Snapshot,
 };
 use crate::workspace::usage::{BalanceUnknown, MonthlyBalance};
@@ -186,7 +186,7 @@ impl Probe {
             return None;
         }
         let ceiling = match role {
-            Role::Fast => BUDGET.max_input_tokens,
+            Role::Fast => FAST_INPUT_TOKEN_CEILING,
             _ => ASSISTANT_INPUT_TOKEN_CEILING,
         };
         // The adapter enforces literal loopback and never follows redirects.

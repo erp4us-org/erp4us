@@ -1130,7 +1130,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
     assert reservation == {
         "order_id": draft["id"], "line_id": draft["line"]["id"], "warehouse_id": AUTOMATION_WAREHOUSE,
         "sku": SKU, "product_revision": REVISION, "unit": "EA", "requested": "3", "reserved": "0",
-        "outstanding": "3", "source_event_id": event_id,
+        "outstanding": "3", "ordered": "3", "shipped": "0", "source_event_id": event_id,
     }
     plan = call(INVENTORY, plan_path, **buyer, body=b"", expected=201)
     assert tuple(plan[field] for field in ("order_id", "line_id", "warehouse_id", "source_event_id")) == (

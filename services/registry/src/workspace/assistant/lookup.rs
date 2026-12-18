@@ -1,7 +1,8 @@
 //! Exact questions answered with the owners' typed tools, without a model: where an article is
 //! used, what an assembly consists of, what an article costs at which supplier, what arrives
 //! tomorrow and when an article comes, the top customers, how many users there are and what
-//! the AI has cost; and two follow-ups on the conversation's last result: the cheapest, and
+//! the AI has cost, which orders are overdue, which supplier invoices are open or to be checked;
+//! and two follow-ups on the conversation's last result: the cheapest, and
 //! only those in stock.
 use super::{
     Answer, Grounding, Step, Usage,
@@ -29,6 +30,10 @@ pub(in crate::workspace) enum Question {
     Arrival(String),
     TopCustomers,
     OpenQuotations,
+    OverdueOrders,
+    SupplierInvoices {
+        to_check: bool,
+    },
     Invoices {
         overdue: bool,
     },
@@ -560,6 +565,46 @@ const EXAMPLES: &[Example] = &[
         topics: &["angebot", "quot", "offer"],
     },
     Example {
+        tool: "overdue_orders",
+        german: "Welche Aufträge sind überfällig?",
+        english: "Which orders are overdue?",
+        topics: &[
+            "auftr",
+            "order",
+            "überfällig",
+            "overdue",
+            "verspät",
+            "late",
+            "liefert",
+        ],
+    },
+    Example {
+        tool: "open_supplier_invoices",
+        german: "Welche Lieferantenrechnungen sind offen?",
+        english: "Which supplier invoices are open?",
+        topics: &[
+            "lieferantenrechn",
+            "eingangsrechn",
+            "supplier",
+            "vendor",
+            "zahl",
+            "pay",
+        ],
+    },
+    Example {
+        tool: "supplier_invoices_to_check",
+        german: "Welche Lieferantenrechnungen sind zu prüfen?",
+        english: "Which supplier invoices are to check?",
+        topics: &[
+            "lieferantenrechn",
+            "eingangsrechn",
+            "prüf",
+            "freigab",
+            "check",
+            "approv",
+        ],
+    },
+    Example {
         tool: "open_invoices",
         german: "Welche Rechnungen sind offen?",
         english: "Which invoices are open?",
@@ -690,25 +735,141 @@ fn words(text: &str) -> Option<String> {
     .then(|| text.to_owned())
 }
 
-/// A simple list/count request with no other criteria. Leave names, dates, supplier
-/// offers, commands and compound questions to the regular routing.
-fn open_offers(text: &str) -> Option<Language> {
+/// A simple list/count request with no other criteria: one of the `nouns`, one of the
+/// `states`, and otherwise only filler words. Leave names, dates, commands and compound
+/// questions to the regular routing.
+fn listing(text: &str, nouns: &[(&str, Language)], states: &[&str]) -> Option<Language> {
     let mut noun = None;
-    let mut open = false;
+    let mut state = false;
     for word in text.split_whitespace() {
-        match word {
-            "angebote" | "verkaufsangebote" | "kundenangebote" => noun = Some(Language::German),
-            "quotations" | "quotes" => noun = Some(Language::English),
-            "offen" | "offene" | "offenen" | "open" | "outstanding" => open = true,
-            "bitte" | "welche" | "wie" | "viele" | "sind" | "noch" | "zeige" | "zeig" | "mir"
-            | "alle" | "unsere" | "die" | "liste" | "auf" | "wir" | "haben" | "aktuell"
-            | "gibt" | "es" | "derzeit" | "momentan" | "gerade" | "which" | "how" | "many"
-            | "are" | "still" | "list" | "show" | "me" | "our" | "all" | "the" | "sales"
-            | "customer" | "please" | "any" | "there" | "do" | "we" | "have" => {}
-            _ => return None,
+        if let Some((_, language)) = nouns.iter().find(|(known, _)| *known == word) {
+            noun = Some(*language);
+        } else if states.contains(&word) {
+            state = true;
+        } else if !matches!(
+            word,
+            "bitte"
+                | "welche"
+                | "wie"
+                | "viele"
+                | "sind"
+                | "noch"
+                | "zeige"
+                | "zeig"
+                | "mir"
+                | "alle"
+                | "unsere"
+                | "die"
+                | "liste"
+                | "auf"
+                | "wir"
+                | "haben"
+                | "aktuell"
+                | "gibt"
+                | "es"
+                | "derzeit"
+                | "momentan"
+                | "gerade"
+                | "which"
+                | "how"
+                | "many"
+                | "are"
+                | "still"
+                | "list"
+                | "show"
+                | "me"
+                | "our"
+                | "all"
+                | "the"
+                | "sales"
+                | "customer"
+                | "please"
+                | "any"
+                | "there"
+                | "do"
+                | "we"
+                | "have"
+        ) {
+            return None;
         }
     }
-    noun.filter(|_| open)
+    noun.filter(|_| state)
+}
+
+const OPEN: &[&str] = &["offen", "offene", "offenen", "open", "outstanding"];
+
+/// Open customer quotations.
+fn open_offers(text: &str) -> Option<Language> {
+    listing(
+        text,
+        &[
+            ("angebote", Language::German),
+            ("verkaufsangebote", Language::German),
+            ("kundenangebote", Language::German),
+            ("quotations", Language::English),
+            ("quotes", Language::English),
+        ],
+        OPEN,
+    )
+}
+
+/// Customer orders past their delivery date and not fully shipped.
+fn overdue_orders(text: &str) -> Option<Language> {
+    listing(
+        text,
+        &[
+            ("aufträge", Language::German),
+            ("kundenaufträge", Language::German),
+            ("verkaufsaufträge", Language::German),
+            ("orders", Language::English),
+        ],
+        &[
+            "überfällig",
+            "überfällige",
+            "überfälligen",
+            "verspätet",
+            "verspätete",
+            "verspäteten",
+            "overdue",
+            "late",
+        ],
+    )
+}
+
+/// Supplier invoices open for payment (`false`) or waiting to be checked (`true`).
+fn supplier_invoices(text: &str) -> Option<(bool, Language)> {
+    let text = text
+        .replace("supplier invoices", "supplier-invoices")
+        .replace("vendor invoices", "supplier-invoices")
+        .replace("zu prüfen", "zu-prüfen")
+        .replace("to be checked", "to-check")
+        .replace("to check", "to-check")
+        .replace("to review", "to-check");
+    let nouns = [
+        ("lieferantenrechnungen", Language::German),
+        ("eingangsrechnungen", Language::German),
+        ("supplier-invoices", Language::English),
+    ];
+    if let Some(language) = listing(
+        &text,
+        &nouns,
+        &[OPEN, &["unbezahlt", "unbezahlte", "unpaid"]].concat(),
+    ) {
+        return Some((false, language));
+    }
+    listing(
+        &text,
+        &nouns,
+        &[
+            "zu-prüfen",
+            "zu-prüfende",
+            "ungeprüft",
+            "ungeprüfte",
+            "to-check",
+            "unchecked",
+        ],
+    )
+    .map(|language| (true, language))
 }
 
 pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
@@ -722,6 +883,12 @@ pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
     let found = |question, language| Some(Lookup { question, language });
     if let Some(language) = open_offers(text) {
         return found(Question::OpenQuotations, language);
+    }
+    if let Some(language) = overdue_orders(text) {
+        return found(Question::OverdueOrders, language);
+    }
+    if let Some((to_check, language)) = supplier_invoices(text) {
+        return found(Question::SupplierInvoices { to_check }, language);
     }
     if exact(CHEAPEST_DE) {
         return found(Question::Cheapest, Language::German);
@@ -782,6 +949,23 @@ pub(in crate::workspace) async fn answer(
                 return Ok(Err(Clarification::Unsupported));
             };
             (open_quotations(&table, english), table)
+        }
+        Question::OverdueOrders => {
+            let Some(table) = run.call("overdue_orders", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            (overdue_orders_text(&table, english), table)
+        }
+        Question::SupplierInvoices { to_check } => {
+            let tool = if to_check {
+                "supplier_invoices_to_check"
+            } else {
+                "open_supplier_invoices"
+            };
+            let Some(table) = run.call(tool, json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            (supplier_invoices_text(&table, to_check, english), table)
         }
         Question::WhereUsed(sku) => {
             let Some(table) = run.call("bom_where_used", json!({"sku": sku})).await? else {
@@ -1235,6 +1419,140 @@ fn open_quotations(table: &Table, english: bool) -> String {
     text
 }
 
+/// The count, the first `SHOWN` rows as `item` describes them, and "and N more".
+fn bounded_summary(
+    table: &Table,
+    english: bool,
+    (none_en, none_de): (&str, &str),
+    (head_en, head_de): (&str, &str),
+    (first_en, first_de): (&str, &str),
+    item: impl Fn(&Map<String, Value>) -> String,
+) -> String {
+    const SHOWN: usize = 5;
+    let total = table.total;
+    if total == 0 {
+        return pick(english, none_en.to_owned(), none_de.to_owned());
+    }
+    let mut text = pick(
+        english,
+        format!("{head_en}: {total}."),
+        format!("{head_de}: {total}."),
+    );
+    let shown: Vec<String> = table.rows.iter().take(SHOWN).map(item).collect();
+    if !shown.is_empty() {
+        text.push_str(&pick(
+            english,
+            format!(" {first_en}: "),
+            format!(" {first_de}: "),
+        ));
+        text.push_str(&shown.join("; "));
+        let more = usize::try_from(total)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(shown.len());
+        if more > 0 {
+            text.push_str(&pick(
+                english,
+                format!("; and {more} more"),
+                format!("; und {more} weitere"),
+            ));
+        }
+        text.push('.');
+    }
+    text
+}
+
+fn text_of(row: &Map<String, Value>, key: &str) -> String {
+    match row.get(key) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => "?".to_owned(),
+    }
+}
+
+/// The count and the most overdue orders.
+fn overdue_orders_text(table: &Table, english: bool) -> String {
+    bounded_summary(
+        table,
+        english,
+        ("No sales order is overdue.", "Kein Auftrag ist überfällig."),
+        ("Overdue sales orders", "Überfällige Aufträge"),
+        ("Most overdue", "Am längsten überfällig"),
+        |row| {
+            let shipping = match (row.get("shipping").and_then(Value::as_str), english) {
+                (Some("partly_shipped"), true) => "partly shipped",
+                (Some("partly_shipped"), false) => "teilweise geliefert",
+                (_, true) => "not shipped",
+                (_, false) => "nicht geliefert",
+            };
+            let (date, days) = (text_of(row, "delivery_date"), text_of(row, "days_overdue"));
+            let details = pick(
+                english,
+                format!("due {date}, {days} days late, {shipping}"),
+                format!("Liefertermin {date}, {days} Tage überfällig, {shipping}"),
+            );
+            format!(
+                "{} ({}, {details})",
+                text_of(row, "order_number"),
+                text_of(row, "customer")
+            )
+        },
+    )
+}
+
+/// The count and the first open or to-be-checked supplier invoices.
+fn supplier_invoices_text(table: &Table, to_check: bool, english: bool) -> String {
+    let (none, head, first) = if to_check {
+        (
+            (
+                "No supplier invoice is waiting to be checked.",
+                "Keine Lieferantenrechnung wartet auf Prüfung.",
+            ),
+            (
+                "Supplier invoices to check",
+                "Zu prüfende Lieferantenrechnungen",
+            ),
+            ("Waiting longest", "Am längsten wartend"),
+        )
+    } else {
+        (
+            (
+                "There are no open supplier invoices.",
+                "Es gibt keine offenen Lieferantenrechnungen.",
+            ),
+            ("Open supplier invoices", "Offene Lieferantenrechnungen"),
+            ("Due first", "Zuerst fällig"),
+        )
+    };
+    bounded_summary(table, english, none, head, first, |row| {
+        let mut details = vec![text_of(row, "supplier")];
+        if let Some(amount) = row.get("open_amount").or_else(|| row.get("total")) {
+            details.push(money(amount));
+        }
+        let state = row.get("status").and_then(Value::as_str);
+        details.push(match (state, english) {
+            (Some("overdue"), true) => format!("overdue since {}", text_of(row, "due_date")),
+            (Some("overdue"), false) => format!("überfällig seit {}", text_of(row, "due_date")),
+            (Some("open"), true) if row.contains_key("due_date") => {
+                format!("due {}", text_of(row, "due_date"))
+            }
+            (Some("open"), false) if row.contains_key("due_date") => {
+                format!("fällig am {}", text_of(row, "due_date"))
+            }
+            (Some("open"), true) => "no due date".to_owned(),
+            (Some("open"), false) => "ohne Fälligkeit".to_owned(),
+            (Some("exception"), true) => "with deviations".to_owned(),
+            (Some("exception"), false) => "mit Abweichungen".to_owned(),
+            (_, true) => "ready for approval".to_owned(),
+            (_, false) => "freigabebereit".to_owned(),
+        });
+        format!(
+            "{} ({})",
+            text_of(row, "invoice_number"),
+            details.join(", ")
+        )
+    })
+}
+
 struct Run<'a> {
     offered: &'a [Offered],
     owners: &'a Owners,
@@ -1586,6 +1904,28 @@ mod tests {
             asked("Was ist heute zu tun?"),
             Some((Question::AttentionToday, German))
         );
+        assert_eq!(
+            asked("welche aufträge sind überfällig?"),
+            Some((Question::OverdueOrders, German))
+        );
+        assert_eq!(
+            asked("Which orders are overdue?"),
+            Some((Question::OverdueOrders, English))
+        );
+        assert_eq!(asked("überfällige bestellungen"), None);
+        assert_eq!(
+            asked("welche lieferantenrechnungen sind offen?"),
+            Some((Question::SupplierInvoices { to_check: false }, German))
+        );
+        assert_eq!(
+            asked("Which supplier invoices are unpaid?"),
+            Some((Question::SupplierInvoices { to_check: false }, English))
+        );
+        assert_eq!(
+            asked("Welche Lieferantenrechnungen sind zu prüfen?"),
+            Some((Question::SupplierInvoices { to_check: true }, German))
+        );
+        assert_eq!(asked("welche rechnungen sind zu prüfen"), None);
         // A sentence is not the words of an article.
         assert_eq!(
             asked("When does the order for customer 42 of last week arrive?"),

@@ -120,7 +120,7 @@ pub enum ColumnType {
 #[serde(deny_unknown_fields)]
 pub struct Column {
     pub key: String,
-    /// An English label; clients may localize by `key`.
+    /// An English label; Registry gives it in German for a German request (see [`german`]).
     pub label: String,
     #[serde(rename = "type")]
     pub kind: ColumnType,
@@ -178,6 +178,17 @@ impl Table {
         }
     }
 
+    /// The column labels in German when `german`; a label without a translation stays English.
+    pub fn localize(&mut self, german: bool) {
+        if german {
+            for column in &mut self.columns {
+                if let Some(label) = self::german(&column.label) {
+                    column.label = label.into();
+                }
+            }
+        }
+    }
+
     /// The distinct texts of one column, in row order, for example the SKUs to ask about next.
     pub fn texts(&self, key: &str) -> Vec<String> {
         let mut texts: Vec<String> = Vec::new();
@@ -188,6 +199,87 @@ impl Table {
         }
         texts
     }
+}
+
+/// The German label of an English column label the tools use.
+pub fn german(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "Age basis" => "Altersbasis",
+        "Article" => "Artikel",
+        "Article ID" => "Artikel-ID",
+        "Available" => "Verfügbar",
+        "Awaiting supplier confirmation" => "Warten auf Lieferantenbestätigung",
+        "Balance" => "Offener Betrag",
+        "Bin" => "Lagerplatz",
+        "Capacity" => "Kapazität",
+        "Customer" => "Kunde",
+        "Customer code" => "Kundennummer",
+        "Customer ID" => "Kunden-ID",
+        "Date basis" => "Datumsbasis",
+        "Days in stock" => "Tage im Lager",
+        "Days overdue" => "Tage überfällig",
+        "Days without issue" => "Tage ohne Abgang",
+        "Delivery date" => "Liefertermin",
+        "Due" => "Fällig",
+        "Due date" => "Fälligkeit",
+        "In stock since" => "Im Lager seit",
+        "Inside" => "Verbaut in",
+        "Installed unit" => "Verbaute Einheit",
+        "Instance ID" => "Einheit-ID",
+        "Invoice" => "Rechnung",
+        "Invoice date" => "Rechnungsdatum",
+        "Invoice ID" => "Rechnungs-ID",
+        "Invoice total" => "Rechnungsbetrag",
+        "Kind" => "Art",
+        "Last issue" => "Letzter Abgang",
+        "Last sign-in" => "Letzte Anmeldung",
+        "Lead time (days)" => "Lieferzeit (Tage)",
+        "Month" => "Monat",
+        "Monthly limit" => "Monatslimit",
+        "Name" => "Name",
+        "Net revenue" => "Nettoumsatz",
+        "Net total" => "Nettosumme",
+        "On hand" => "Bestand",
+        "Open amount" => "Offener Betrag",
+        "Order" => "Auftrag",
+        "Order ID" => "Auftrags-ID",
+        "Order value" => "Auftragswert",
+        "Orders" => "Aufträge",
+        "Overdue purchase orders" => "Überfällige Bestellungen",
+        "Purchase order" => "Bestellung",
+        "Purchase order ID" => "Bestell-ID",
+        "Purchase price" => "Einkaufspreis",
+        "Purchase price at quantity" => "Einkaufspreis bei Menge",
+        "Purchase quantity breaks" => "Einkaufsstaffeln",
+        "Quantity" => "Menge",
+        "Quantity per piece" => "Menge pro Stück",
+        "Quotation" => "Angebot",
+        "Quotation ID" => "Angebots-ID",
+        "Relation" => "Beziehung",
+        "Reserved" => "Reserviert",
+        "Revision" => "Revision",
+        "Roles" => "Rollen",
+        "Sales price" => "Verkaufspreis",
+        "Sales price at quantity" => "Verkaufspreis bei Menge",
+        "Sales quantity breaks" => "Verkaufsstaffeln",
+        "Serial number" => "Seriennummer",
+        "Shipment ID" => "Lieferungs-ID",
+        "Shipped at" => "Geliefert am",
+        "Shipping status" => "Lieferstatus",
+        "SKU" => "Artikelnummer",
+        "Spent" => "Ausgegeben",
+        "Status" => "Status",
+        "Still to come" => "Noch offen",
+        "Supplier" => "Lieferant",
+        "Supplier article number" => "Lieferantenartikelnummer",
+        "Used" => "Belegt",
+        "User name" => "Benutzername",
+        "Valid until" => "Gültig bis",
+        "Version" => "Version",
+        "Version ID" => "Versions-ID",
+        "Warehouse" => "Lager",
+        _ => return None,
+    })
 }
 
 /// A canonical, non-nil, lowercase hyphenated UUID.
