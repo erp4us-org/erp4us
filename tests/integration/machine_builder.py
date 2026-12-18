@@ -304,11 +304,14 @@ def main():
     assert ordered[SCREWS]["missing"] == each(0), ordered
 
     # 5. Goods receipt: one machine first, then all spare parts and screws; all go to this order.
-    def receive(draft, quantities):
+    def receive(draft, quantities, actual=None):
         eventually(lambda: in_inventory(draft["purchase_order_id"]), "issued purchase order in Inventory")
         assert {line["sku"] for line in draft["lines"]} == set(quantities), draft
         received = [{"line_id": line["line_id"], "quantity": each(quantities[line["sku"]])}
                     for line in draft["lines"]]
+        if actual:
+            [unit] = received
+            unit["version_id"] = actual
         status, _, receipt = inventory(f"/v1/inventory/purchase-orders/{draft['purchase_order_id']}/receipts",
                                        command(lines=received))
         assert status == 201, (status, receipt)
@@ -362,8 +365,18 @@ def main():
     assert b"(Partial delivery: the open quantities follow in a later delivery.)" in pdf
     assert f"(S/N: {first_serial})".encode() in pdf
 
-    # The last machine arrives and ships; the order is complete.
-    receive(machine_po, {MACHINE: 1})
+    # The supplier delivers a newer compatible release on the second trip.
+    ordered_version = machine_po["lines"][0]["article_version"]
+    versions = f"/v1/articles/{ordered_version['article_id']}/versions"
+    steward = "synthetic-article-steward"
+    status, _, draft = master(versions, {"reason": "Stronger mounting plate"}, subject=steward)
+    assert status == 201, draft
+    status, _, actual = master(f"{versions}/{draft['id']}/release",
+                               {"expected_revision": draft["revision"], "replaces_previous": True},
+                               subject=steward)
+    assert status == 200 and actual["id"] != ordered_version["version_id"], actual
+    receipt = receive(machine_po, {MACHINE: 1}, actual["id"])
+    assert receipt["lines"][0]["article_version"]["version_id"] == actual["id"], receipt
     machines = warehouse(MACHINE, order["id"])
     second_id = str(uuid4())
     status, _, problem = ship(order["id"], [(machine_line, 1)], serials={machine_line: [first_serial]})
@@ -371,6 +384,10 @@ def main():
     status, _, second = ship(order["id"], [(machine_line, 1)], shipment_id=second_id,
                              serials={machine_line: [second_serial]})
     assert status == 201, (status, second)
+    status, _, table = inventory(instances, {"customer_id": customer["id"]}, subject=SHIPPER)
+    assert status == 200, table
+    delivered = {row["serial_number"]: row["version_id"] for row in table["rows"]}
+    assert delivered[first_serial] == ordered_version["version_id"] and delivered[second_serial] == actual["id"]
     booked_out(MACHINE, machines, 1)
 
     # 7. Final states: order shipped, purchase orders received, nothing left to ship or buy.
