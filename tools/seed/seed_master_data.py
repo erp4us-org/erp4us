@@ -16,7 +16,7 @@ With --inventory-url the seed also books opening stock for some parts in the com
 warehouse, creating one if the company has none
 (inventory.stock-correction.write, inventory.warehouse.{read,write}); with --sales-url it creates and issues open
 quotations (sales.quotation.{read,draft.write,issue}). With --procurement-url as well, the
-machine-builder profile gets a few months of business on top (tools/seed/demo_history.py, listed in
+machine-builder profiles (English, and machine-builder-de in German) get a few months of business on top (tools/seed/demo_history.py, listed in
 tools/seed/README.md): it needs the grants of the people who sell, buy, receive, ship, invoice and
 service, and with --documents-url it also files a few PDFs. --into-empty-company refuses a company that
 already has a company profile of its own, partners, articles or sales documents (exit status 3), and
@@ -39,6 +39,7 @@ from uuid import NAMESPACE_URL, uuid5
 from datetime import datetime, timedelta, timezone
 
 WORDS = Path(__file__).with_name("master_data_words.json")
+GERMAN_WORDS = Path(__file__).with_name("master_data_words_de.json")
 CODE = re.compile(r"^[A-Z0-9-]{1,32}$")
 UNIT = "EA"
 CURRENCY = "EUR"
@@ -46,13 +47,23 @@ CURRENCY = "EUR"
 # The services past Sales and Inventory this seed can fill; the platform runner passes their URLs
 # only to a seed that names them here.
 HISTORY_SERVICES = ("procurement", "documents")
-HISTORY_PROFILES = ("machine-builder",)
+HISTORY_PROFILES = ("machine-builder", "machine-builder-de")
+# The demo installation: the German company first (the installation's own company, the one a person
+# sees after signing in), the English one second. The platform's runner loads each into its company.
+DEMO_COMPANIES = ("machine-builder-de", "machine-builder")
 
 # Codes and SKUs are numbered from a start; small-shop starts inside machine-builder's ranges on
 # purpose, so the same codes exist in both tenants with different records.
 PROFILES = {
     "machine-builder": {
         "seed": 633_001,
+        "partners": {"customer": (10001, 56), "supplier": (20001, 26), "both": (30001, 4)},
+        "articles": {"machine": (1001, 40), "spare_part": (2001, 160), "bought_in_part": (3001, 400)},
+    },
+    # The German demo company: its own German article names, mostly German-speaking partners.
+    "machine-builder-de": {
+        "seed": 633_003,
+        "language": "de",
         "partners": {"customer": (10001, 56), "supplier": (20001, 26), "both": (30001, 4)},
         "articles": {"machine": (1001, 40), "spare_part": (2001, 160), "bought_in_part": (3001, 400)},
     },
@@ -65,7 +76,7 @@ PROFILES = {
 # The letterhead of each company: invented names, addresses, register entries and bank accounts.
 COMPANIES = {
     "machine-builder": {
-        "legal_name": "Beispiel Maschinenbau GmbH",
+        "legal_name": "Example Machine Works GmbH",
         "address": {"street": "Musterstraße 12", "postal_code": "70565", "city": "Stuttgart", "country": "DE"},
         "contact_lines": ["Phone +49 711 000000-0", "info@machine-builder.example.com",
                           "www.machine-builder.example.com"],
@@ -74,6 +85,16 @@ COMPANIES = {
         "bank": {"bank_name": "Beispielbank Stuttgart", "iban": "DE22600501010001234567", "bic": "SOLADEST600"},
         "footer_text": "Managing directors: Erika Beispiel, Max Muster",
         "accent_color": "#1F4E79",
+    },
+    "machine-builder-de": {
+        "legal_name": "Musterwerk Maschinenbau GmbH",
+        "address": {"street": "Beispielweg 7", "postal_code": "71634", "city": "Ludwigsburg", "country": "DE"},
+        "contact_lines": ["Telefon +49 7141 000000-0", "info@musterwerk.example.com", "www.musterwerk.example.com"],
+        "vat_id": "DE000000003",
+        "register_entry": "Amtsgericht Stuttgart HRB 000003",
+        "bank": {"bank_name": "Beispielbank Ludwigsburg", "iban": "DE22600501010001234567", "bic": "SOLADEST600"},
+        "footer_text": "Geschäftsführung: Petra Beispiel, Jonas Muster",
+        "accent_color": "#2E6B3F",
     },
     "small-shop": {
         "legal_name": "Kleinwerk Muster KG",
@@ -90,6 +111,7 @@ ROLES = {"customer": ["customer"], "supplier": ["supplier"], "both": ["customer"
 SKU_PREFIX = {"machine": "MCH", "spare_part": "SPR", "bought_in_part": "PRT", "service": "SRV"}
 # Work the company does itself, sold per hour: (name, internal cost, sales price) per H.
 SERVICES = [("Installation on site", 58, 95), ("Commissioning", 65, 110), ("Operator training", 50, 85)]
+SERVICES_DE = [("Montage vor Ort", 58, 95), ("Inbetriebnahme", 65, 110), ("Bedienerschulung", 50, 85)]
 MARGIN = {"machine": (1.18, 1.42), "spare_part": (1.5, 2.2), "bought_in_part": (1.25, 1.6)}
 
 
@@ -136,10 +158,22 @@ def unique(rng, make, used):
     raise ValueError("word lists are too small for this profile")
 
 
+def load_words(german=False):
+    """The word lists; the German company's article names and country weights replace the English ones."""
+    words = json.loads(WORDS.read_text(encoding="utf-8"))
+    if german:
+        extra = json.loads(GERMAN_WORDS.read_text(encoding="utf-8"))
+        for country, weight in extra.pop("countries_weight").items():
+            words["countries"][country] = {**words["countries"][country], "weight": weight}
+        words.update({key: value for key, value in extra.items() if key != "comment"})
+    return words
+
+
 def generate(profile_name, words=None):
     """Return the deterministic partners and Articles of a profile."""
     profile = PROFILES[profile_name]
-    words = words or json.loads(WORDS.read_text(encoding="utf-8"))
+    german = profile.get("language") == "de"
+    words = words or load_words(german)
     rng = random.Random(profile["seed"])
     countries = words["countries"]
     categories = list(words["supplier_categories"])
@@ -229,7 +263,7 @@ def generate(profile_name, words=None):
     start, count = profile["articles"]["spare_part"]
     # Spare parts fit one of this company's machines; bought-in parts are catalog items.
     parts("spare_part", words["spare_parts"], count, start,
-          lambda family, a, b: f"{family['name']} {family['a'][a]} for {machine_series[b]}")
+          lambda family, a, b: f"{family['name']} {family['a'][a]} {'für' if german else 'for'} {machine_series[b]}")
     start, count = profile["articles"]["bought_in_part"]
     parts("bought_in_part", words["bought_in_parts"], count, start,
           lambda family, a, b: f"{family['name']} {family['a'][a]} {family['b'][b]}")
@@ -241,7 +275,7 @@ def generate(profile_name, words=None):
         item["sales_price_breaks"] = breaks(item["sales_price"], SALES_BREAKS)
         item["purchase_price_breaks"] = breaks(item["purchase_price"], PURCHASE_BREAKS)
     # Services come last and draw nothing at random, so the goods above stay the same.
-    for number, (name, cost, sales) in enumerate(SERVICES, start=5001):
+    for number, (name, cost, sales) in enumerate(SERVICES_DE if german else SERVICES, start=5001):
         articles.append({"sku": f"{SKU_PREFIX['service']}-{number}", "name": name, "kind": "service",
                          "sales_price": price(sales, unit="H"), "purchase_price": price(cost, unit="H")})
     data = {"partners": partners, "articles": articles, "company": COMPANIES[profile_name]}
@@ -448,13 +482,14 @@ def company_state(clients, data, plan, history=None):
     return "other" if used else "empty"
 
 
-def book_stock(client, stock):
+def book_stock(client, stock, german=False):
     """Opening stock through a stock import: checked, then applied; unchanged rows book nothing.
     A company without a warehouse gets one, so that the stock has a place."""
     if not client.call("GET", "/v1/inventory/warehouses?limit=1")[1]["rows"]:
-        client.call("POST", "/v1/inventory/warehouses", {"code": "MAIN", "name": "Main warehouse"},
-                    expect=(201,))
-    rows = ["sku,quantity,reason"] + [f"{sku},{quantity},Opening stock" for sku, quantity in sorted(stock.items())]
+        client.call("POST", "/v1/inventory/warehouses",
+                    {"code": "MAIN", "name": "Hauptlager" if german else "Main warehouse"}, expect=(201,))
+    reason = "Anfangsbestand" if german else "Opening stock"
+    rows = ["sku,quantity,reason"] + [f"{sku},{quantity},{reason}" for sku, quantity in sorted(stock.items())]
     _, checked = client.call("POST", "/v1/inventory/stock-imports", "\n".join(rows).encode() + b"\n",
                              expect=(201,), content_type="text/csv")
     errors = checked["check"]["counts"].get("error", 0)
@@ -530,7 +565,8 @@ def main(argv=None):
                 ("procurement", args.procurement_url), ("documents", args.documents_url)) if url}
             history = None
             if history_roles is not None:
-                history = demo_history.History(clients, data, {})
+                history = demo_history.History(clients, data, {}, profile=args.profile,
+                                               language=PROFILES[args.profile].get("language", "en"))
             state = company_state(clients, data, plan, history) if args.into_empty_company else None
             if state == "other":
                 print("seed refused: the company already has data of its own; "
@@ -543,7 +579,8 @@ def main(argv=None):
                 ids = stats.pop("partner_ids")
                 summary.update(stats)
                 if "inventory" in clients:
-                    summary["stock_booked"] = book_stock(clients["inventory"], plan["stock"])
+                    summary["stock_booked"] = book_stock(clients["inventory"], plan["stock"],
+                                                         PROFILES[args.profile].get("language") == "de")
                 if "sales" in clients:
                     summary["quotations_issued"] = open_quotations(clients["sales"], plan, ids)
                 if history is not None:

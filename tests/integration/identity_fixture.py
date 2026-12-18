@@ -75,7 +75,8 @@ DEMO_SEED_PERMISSIONS = SEED_PERMISSIONS + [
         "quotation.convert", "order.read", "order.draft.create", "order.confirm", "order.service-done",
         "invoice.issue", "invoice.read", "payment.record")),
     *(f"procurement.purchase-order.{grant}" for grant in ("read", "draft.write", "issue", "confirmation.write")),
-    *(f"procurement.supplier-invoice.{grant}" for grant in ("read", "receive")),
+    *(f"procurement.supplier-invoice.{grant}" for grant in ("read", "receive", "approve", "export")),
+    "sales.invoice.export",
 ]
 # The machine builder's people (tests/integration/machine_builder.py), again in the second tenant.
 MACHINE_BUILDER_SUBJECTS = ("synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer",
@@ -559,7 +560,8 @@ def initialize():
             {"tenant_id": tenant, "organization_id": organization, "permissions": SEED_PERMISSIONS}]}
            for subject, (actor, tenant, organization) in SEED_PRINCIPALS.items()},
         DEMO_SEED_SUBJECT: {"actor_id": "5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b704", "grants": [
-            {"tenant_id": DEMO_TENANT, "organization_id": ORGANIZATION, "permissions": DEMO_SEED_PERMISSIONS}]},
+            {"tenant_id": DEMO_TENANT, "organization_id": ORGANIZATION, "permissions": DEMO_SEED_PERMISSIONS},
+            {"tenant_id": DEMO_TENANT, "organization_id": OTHER_ORGANIZATION, "permissions": DEMO_SEED_PERMISSIONS}]},
         "synthetic-platform": {"actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
                                "grants": [], "platform_permissions": ["platform.health.read"]},
         "synthetic-nats-operator": {"actor_id": "384d104a-f2cd-4ac7-a2d5-0d8e162da57c",
