@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.14.0
+  version: 4.15.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
@@ -89,6 +89,142 @@ paths:
         '400': {description: Invalid scope or query}
         '401': {description: Missing or invalid bearer token}
         '403': {description: Missing permission in this scope}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoices/open-items:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listSalesOpenItems
+      description: >-
+        Requires sales.invoice.read. Receivables: customer invoices with a balance, earliest due date
+        first, at most 500 (truncated says there are more). Procurement answers payables in the same
+        item shape at /v1/procurement/supplier-invoices/open-items, so a view can merge both. No ledger
+        is kept; the balance comes from the payments recorded on the invoice.
+      parameters:
+        - {name: overdue, in: query, description: Only overdue items., schema: {type: boolean, default: false}}
+        - {name: due_until, in: query, description: Only items due on or before this date (overdue ones included)., schema: {type: string, format: date}}
+      responses:
+        '200':
+          description: Open receivables
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OpenItems'}
+        '400': {description: Invalid scope or query}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoice-exports:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listSalesInvoiceExports
+      description: Requires sales.invoice.export and sales.invoice.read. The export log, newest first.
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 20}}
+      responses:
+        '200':
+          description: Export runs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/InvoiceExport'}}
+        '400': {description: Invalid scope or query}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '503': {description: Storage unavailable}
+    post:
+      operationId: startSalesInvoiceExport
+      description: >-
+        Requires sales.invoice.export and sales.invoice.read. Logs an export of the customer
+        invoices issued in a period (UTC invoice dates) for the tax advisor; no posting is stored.
+        The booking batch and the archive are then generated on demand from the run. If an earlier
+        export overlaps the period, the request is a 409 problem naming it unless overlap is
+        skip_exported (only invoices no earlier export holds) or repeat. An identical retry by the
+        same person returns the run (200).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/StartInvoiceExport'}
+      responses:
+        '201': &salesExportRun
+          description: The logged export
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InvoiceExport'}
+        '200': *salesExportRun
+        '400': {description: Invalid scope or request}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '409': {description: 'Problem: an earlier export overlaps the period, or the command ID was used for another request'}
+        '413': {description: Command body over 4 KiB}
+        '415': {description: Unsupported command media type}
+        '422': {description: 'Problem: invalid period or settings, no invoices to export, or more than 1000'}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoice-exports/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: getSalesInvoiceExport
+      description: Requires sales.invoice.export and sales.invoice.read.
+      responses:
+        '200': *salesExportRun
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such export}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoice-exports/{id}/booking-batch:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: downloadSalesBookingBatch
+      description: >-
+        Requires sales.invoice.export and sales.invoice.read. The run's booking-batch CSV (format
+        700, category 21, version 13; semicolons, Windows-1252, CRLF): the header line, the column
+        names, then one row per invoice and VAT rate with the gross amount, S (debit), EUR, the
+        configured customer account and revenue account, the tax key, the invoice date (DDMM), the
+        invoice number (document field 1), the due date (DDMMYY, document field 2) and the
+        customer's name.
+      responses:
+        '200':
+          description: Booking batch
+          content:
+            text/csv: {schema: {type: string, format: binary}}
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such export}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoice-exports/{id}/archive:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: downloadSalesInvoiceArchive
+      description: >-
+        Requires sales.invoice.export and sales.invoice.read. A ZIP with the booking batch and, per
+        invoice, documents/<invoice number>.pdf and, when the invoice has a letterhead,
+        documents/<invoice number>.xml (EN 16931).
+      responses:
+        '200':
+          description: Archive
+          content:
+            application/zip: {schema: {type: string, format: binary}}
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such export}
         '503': {description: Storage unavailable}
   /v1/sales/invoices/{id}/payments:
     parameters:
@@ -1041,6 +1177,95 @@ components:
         total: { $ref: '#/components/schemas/Money' }
         remaining: { $ref: '#/components/schemas/Money' }
         status: { type: string, enum: [open, partly_paid, paid, overdue] }
+    OpenItems:
+      type: object
+      required: [as_of, items, totals, truncated]
+      properties:
+        as_of: {type: string, format: date}
+        items:
+          type: array
+          items:
+            type: object
+            required: [invoice_id, direction, document_number, partner_name, invoice_date, due_date, overdue_days, total, open_amount, status, order_id, order_number]
+            properties:
+              invoice_id: {$ref: '#/components/schemas/DirectoryUuid'}
+              direction: {const: receivable}
+              document_number: {type: string}
+              partner_name: {type: string}
+              invoice_date: {type: string, format: date}
+              due_date: {type: string, format: date}
+              overdue_days: {type: integer, minimum: 0, description: Days past the due date; 0 when not overdue.}
+              total: {$ref: '#/components/schemas/Money'}
+              open_amount: {$ref: '#/components/schemas/Money'}
+              status: {type: string, enum: [open, partly_paid, overdue]}
+              order_id: {$ref: '#/components/schemas/DirectoryUuid'}
+              order_number: {type: string}
+        totals:
+          type: array
+          description: Per currency, over the listed items.
+          items:
+            type: object
+            required: [currency, count, open, overdue_count, overdue]
+            properties:
+              currency: {type: string}
+              count: {type: integer, minimum: 0}
+              open: {$ref: '#/components/schemas/Money'}
+              overdue_count: {type: integer, minimum: 0}
+              overdue: {$ref: '#/components/schemas/Money'}
+        truncated: {type: boolean}
+    BookingBatchSettings:
+      type: object
+      additionalProperties: false
+      description: >-
+        The company's minimal account mapping for the booking batch; anything missing stays empty
+        for the tax advisor to complete.
+      properties:
+        advisor_number: {type: string, pattern: '^[0-9]{4,7}$', description: 1001–9999999.}
+        client_number: {type: string, pattern: '^[0-9]{1,5}$', description: 1–99999.}
+        account_length: {type: integer, minimum: 4, maximum: 8, default: 4}
+        partner_account: {type: string, pattern: '^[0-9]{1,9}$', description: Customer (or supplier) account on every row.}
+        accounts:
+          type: object
+          description: 'Revenue (or expense) account per VAT rate, e.g. {"19": "8400", "7": "8300"}.'
+          maxProperties: 10
+          additionalProperties: {type: string, pattern: '^[0-9]{1,9}$'}
+        tax_keys:
+          type: object
+          description: 'Tax key per VAT rate. Replaces the defaults (19 → 3, 7 → 2 for customer invoices; 19 → 9, 7 → 8 for supplier invoices); {} sends none.'
+          maxProperties: 10
+          additionalProperties: {type: string, pattern: '^[0-9]{1,4}$'}
+    StartInvoiceExport:
+      type: object
+      additionalProperties: false
+      required: [command_id, from, to]
+      properties:
+        command_id: {$ref: '#/components/schemas/DirectoryUuid'}
+        from: {type: string, format: date}
+        to: {type: string, format: date, description: 'In the calendar year of from, and not after today (UTC).'}
+        settings: {$ref: '#/components/schemas/BookingBatchSettings'}
+        overlap: {type: string, enum: [skip_exported, repeat]}
+    InvoiceExport:
+      type: object
+      required: [id, from, to, created_at, created_by, settings, earlier_exports, documents, invoice_count]
+      properties:
+        id: {$ref: '#/components/schemas/DirectoryUuid'}
+        from: {type: string, format: date}
+        to: {type: string, format: date}
+        created_at: {type: string, format: date-time}
+        created_by: {$ref: '#/components/schemas/DirectoryUuid'}
+        created_by_name: {type: string}
+        settings: {$ref: '#/components/schemas/BookingBatchSettings'}
+        overlap: {type: string, enum: [skip_exported, repeat]}
+        earlier_exports: {type: array, items: {type: string, format: uuid}, description: Earlier exports whose period overlaps this one.}
+        documents:
+          type: array
+          items:
+            type: object
+            required: [invoice_id, document_number]
+            properties:
+              invoice_id: {$ref: '#/components/schemas/DirectoryUuid'}
+              document_number: {type: string}
+        invoice_count: {type: integer, minimum: 1}
     RecordPayment:
       type: object
       additionalProperties: false

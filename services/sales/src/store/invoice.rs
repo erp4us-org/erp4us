@@ -515,3 +515,88 @@ impl Store {
         Ok(ResultOfIssue::Created(Box::new(saved.invoice)))
     }
 }
+
+impl Store {
+    /// Invoices with a balance, by due date; `limit` + 1 to tell whether there are more.
+    pub(crate) async fn open_invoices(
+        &self,
+        scope: Scope,
+        today: Date,
+        overdue: bool,
+        due_until: Option<Date>,
+        limit: usize,
+    ) -> Result<Vec<SavedInvoice>, Error> {
+        let wanted = Balances {
+            unpaid: true,
+            overdue,
+            paid: false,
+        };
+        let mut query = balances(scope, today, wanted);
+        if let Some(until) = due_until {
+            let mut due = query
+                .get_document("invoice.due_date")
+                .cloned()
+                .unwrap_or_default();
+            due.insert("$lte", until.to_string());
+            query.insert("invoice.due_date", due);
+        }
+        self.saved_invoices(query, doc! {"invoice.due_date":1,"invoice.id":1}, limit + 1)
+            .await
+    }
+
+    /// Invoices issued from `from` to `to` (UTC dates), oldest first; `limit` + 1 at most.
+    pub(crate) async fn issued_between(
+        &self,
+        scope: Scope,
+        (from, to): (Date, Date),
+        limit: usize,
+    ) -> Result<Vec<SavedInvoice>, Error> {
+        let mut query = scoped(scope);
+        query.insert(
+            "invoice.issued_at",
+            doc! {"$gte":from.to_string(),"$lt":format!("{to}~")},
+        );
+        self.saved_invoices(
+            query,
+            doc! {"invoice.issued_at":1,"invoice.id":1},
+            limit + 1,
+        )
+        .await
+    }
+
+    /// The invoices with these IDs, oldest first.
+    pub(crate) async fn invoices_by_id(
+        &self,
+        scope: Scope,
+        ids: &[Uuid],
+    ) -> Result<Vec<SavedInvoice>, Error> {
+        let mut query = scoped(scope);
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        query.insert("invoice.id", doc! {"$in": ids.clone()});
+        self.saved_invoices(
+            query,
+            doc! {"invoice.issued_at":1,"invoice.id":1},
+            ids.len(),
+        )
+        .await
+    }
+
+    async fn saved_invoices(
+        &self,
+        query: Document,
+        sort: Document,
+        limit: usize,
+    ) -> Result<Vec<SavedInvoice>, Error> {
+        let mut cursor = self
+            .invoices()
+            .find(query)
+            .sort(sort)
+            .limit(i64::try_from(limit).map_err(Error::custom)?)
+            .await?;
+        let mut found = Vec::new();
+        while cursor.advance().await? {
+            found.push(cursor.deserialize_current()?);
+        }
+        Ok(found)
+    }
+}

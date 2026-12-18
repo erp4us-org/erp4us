@@ -48,6 +48,7 @@ mod purchase_directory_http;
 mod receipt_timing;
 mod stock_purchasing_http;
 mod supplier_confirmation_http;
+mod supplier_invoice_export_http;
 mod supplier_invoice_http;
 mod supplier_quote_http;
 
@@ -701,6 +702,8 @@ pub(super) async fn serve() -> io::Result<()> {
     let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
     let order_purchases = crate::order_purchasing::store::Store::open(store.database()).await?;
     let supplier_invoices = crate::supplier_invoices::store::Store::open(store.database()).await?;
+    let invoice_exports =
+        crate::supplier_invoices::exports::Exports::open(store.database()).await?;
     let inventory = crate::order_purchasing::owners::Inventory::from_env()?;
     crate::master_data::configure()?;
     let letterheads = crate::letterhead::Letterheads::open(store.database()).await?;
@@ -740,6 +743,10 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_preview_http::routes())
             .merge(supplier_quote_http::routes())
             .merge(configured_quote_http::routes())
+            .merge(supplier_invoice_export_http::routes(
+                supplier_invoices.clone(),
+                invoice_exports,
+            ))
             .merge(supplier_invoice_http::routes(
                 supplier_invoices,
                 confirmation_documents.clone(),

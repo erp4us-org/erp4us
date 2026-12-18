@@ -52,6 +52,9 @@ def main():
     assert read(PROCUREMENT, "/v1/procurement/reorder-proposal")["purchase_orders"], "reorder proposal empty"
     statuses = sorted(item["status"] for item in read(SALES, "/v1/sales/invoices?limit=50")["items"])
     assert statuses == ["open", "paid", "partly_paid"], statuses
+    receivable = read(SALES, "/v1/sales/invoices/open-items")
+    assert sorted(item["status"] for item in receivable["items"]) == ["open", "partly_paid"], receivable
+    assert read(PROCUREMENT, "/v1/procurement/supplier-invoices/open-items")["items"] == [], "nothing approved"
     orders = history["orders"]
     states = {key: (read(SALES, f"/v1/sales/orders/{order}").get("fulfillment") or {}).get("status")
               for key, order in orders.items()}

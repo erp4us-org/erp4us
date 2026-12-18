@@ -20,6 +20,7 @@ pub(crate) mod directory;
 #[cfg(any(test, feature = "preview-execution-proof"))]
 pub(crate) mod dispatch;
 pub(crate) mod invoice;
+pub(crate) mod invoice_export;
 mod letterhead;
 pub(crate) mod partial;
 mod quotation;
@@ -642,6 +643,7 @@ impl Store {
             .await?;
         directory::create_indexes(&orders).await?;
         invoice::indexes(&db).await?;
+        invoice_export::indexes(&db).await?;
         partial::index(&db).await?;
         let sequences = db.collection_with_options(
             "order_sequences",
@@ -1159,7 +1161,7 @@ impl Store {
     }
 }
 
-fn after_timestamp(at: OffsetDateTime) -> Result<String, Error> {
+pub(crate) fn after_timestamp(at: OffsetDateTime) -> Result<String, Error> {
     at.format(&time::format_description::well_known::Rfc3339)
         .map_err(Error::custom)
 }

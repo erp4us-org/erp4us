@@ -11,11 +11,13 @@ marked done on the order."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import zipfile
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -79,6 +81,14 @@ def document(path, subject=SELLER):
         status, pdf = response.status, response.read()
     assert status == 200 and pdf.startswith(b"%PDF-"), (path, status)
     return pdf
+
+
+def download(path, subject=SELLER):
+    req = Request(SALES + path, headers={
+        "Authorization": f"Bearer {token(subject=subject)}", "X-Erp4us-Tenant": TENANT,
+        "X-Erp4us-Organization": ORGANIZATION})
+    with urlopen(req, timeout=15) as response:
+        return response.read()
 
 
 def inventory(path, body=None, subject=RECEIVER):
@@ -517,6 +527,9 @@ def main():
     assert status == 201 and invoice["final_invoice"], (status, invoice)
     goods = sum(Decimal(net) for net in nets[:3])
     assert invoice["net"] == eur(cents(goods)) and invoice["total"] == eur(cents(goods * Decimal("1.19")))
+    status, _, receivable = sales("/v1/sales/invoices/open-items")
+    assert status == 200 and [(i["status"], i["open_amount"]) for i in receivable["items"]
+                              if i["invoice_id"] == invoice["id"]] == [("open", invoice["total"])], receivable
     payments = f"/v1/sales/invoices/{invoice['id']}/payments"
     payment = command(amount=invoice["total"], payment_date=datetime.now(timezone.utc).date().isoformat(),
                       reference="Synthetic transfer 01")
@@ -533,6 +546,19 @@ def main():
     status, _, counted = sales("/v1/sales/invoices?paid=true&count_only=true")
     assert status == 200 and counted["items"] == [] and counted["count"] >= 1, counted
     assert sales("/v1/sales/invoices?paid=true&unpaid=true")[0] == 400
+    # 9. Export the period for the tax advisor: a logged run, its booking batch and the documents.
+    today = datetime.now(timezone.utc).date().isoformat()
+    period = {"from": today, "to": today}
+    export = command(**period, overlap="repeat", settings={"partner_account": "10000", "accounts": {"19": "8400"}})
+    status, _, run = sales("/v1/sales/invoice-exports", export)
+    assert status == 201 and invoice["invoice_number"] in [d["document_number"] for d in run["documents"]], run
+    assert sales("/v1/sales/invoice-exports", command(**period))[0] == 409
+    with zipfile.ZipFile(io.BytesIO(download(f"/v1/sales/invoice-exports/{run['id']}/archive"))) as archive:
+        names = archive.namelist()
+        batch = archive.read(names[0]).decode("cp1252")
+    assert f"documents/{invoice['invoice_number']}.pdf" in names, names
+    assert batch.startswith('"EXTF";700;21;"Buchungsstapel";13;'), batch[:80]
+    assert ';"S";"EUR";;;"";10000;8400;"3";' in batch and f'"{invoice["invoice_number"]}"' in batch, batch
     spare_version = next(line["article_version"] for line in spare_po["lines"] if line["sku"] == SPARE)
     service_history(record, component, {"article_id": spare_version["article_id"],
                                         "version_id": spare_version["version_id"], "quantity": each(1)})
