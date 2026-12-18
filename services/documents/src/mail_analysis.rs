@@ -650,7 +650,10 @@ written in the mail}; otherwise [].";
 
 impl Analyzer {
     pub(crate) fn from_env() -> io::Result<Option<Self>> {
-        let Some(path) = std::env::var_os("DOCUMENTS_MAIL_ANALYSIS_CONFIG") else {
+        // Unset, empty or `off`: rules only (Compose passes an empty value to switch it off).
+        let Some(path) = std::env::var_os("DOCUMENTS_MAIL_ANALYSIS_CONFIG")
+            .filter(|path| !path.is_empty() && path != "off")
+        else {
             return Ok(None);
         };
         let bytes = read_file(Path::new(&path), 16 * 1024)?;
