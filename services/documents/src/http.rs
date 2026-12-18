@@ -242,6 +242,10 @@ pub(crate) fn router(app: App) -> Router {
             get(crate::mail_api::get).route_layer(guard("documents.mail.read")),
         )
         .route(
+            "/v1/documents/mail/{id}/attachments/{index}",
+            get(crate::mail_api::attachment_file).route_layer(guard("documents.mail.read")),
+        )
+        .route(
             "/v1/documents/search",
             post(crate::search::search).route_layer(guard("documents.document.read")),
         )
