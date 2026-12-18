@@ -65,6 +65,51 @@ pub(super) async fn get_from(
     }
 }
 
+/// A file an owner serves as a download: one of `media_types`, never cached.
+pub(super) async fn get_file_from(
+    peer: &Peer,
+    bearer: &HeaderValue,
+    scope: Scope,
+    path: String,
+    media_types: &[&str],
+    max_bytes: usize,
+) -> Result<Option<(String, Vec<u8>)>, Failure> {
+    let scope = OwnerScope {
+        tenant_id: scope.tenant_id,
+        organization_id: scope.organization_id,
+    };
+    let request = Request {
+        method: Method::Get,
+        path,
+        query: None,
+        body: None,
+    };
+    let reply = peer
+        .send(bearer, scope, request, max_bytes, &[200])
+        .await
+        .map_err(|_| Failure::Unavailable)?;
+    match reply.response.status {
+        200 => {
+            reply
+                .metadata
+                .require_no_store()
+                .map_err(|_| Failure::Unavailable)?;
+            let media_type = match reply.metadata.content_type.as_slice() {
+                [value] => media_types
+                    .iter()
+                    .find(|media_type| value.as_slice() == media_type.as_bytes())
+                    .ok_or(Failure::Unavailable)?,
+                _ => return Err(Failure::Unavailable),
+            };
+            Ok(Some(((*media_type).to_owned(), reply.response.body)))
+        }
+        404 => Ok(None),
+        401 => Err(Failure::Unauthenticated),
+        403 => Err(Failure::Forbidden),
+        _ => Err(Failure::Unavailable),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

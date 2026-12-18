@@ -48,6 +48,7 @@ mod purchase_directory_http;
 mod receipt_timing;
 mod stock_purchasing_http;
 mod supplier_confirmation_http;
+mod supplier_invoice_http;
 mod supplier_quote_http;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -699,6 +700,7 @@ pub(super) async fn serve() -> io::Result<()> {
         crate::supplier_quotes::review::ReviewKey::load()?.map(Arc::new);
     let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
     let order_purchases = crate::order_purchasing::store::Store::open(store.database()).await?;
+    let supplier_invoices = crate::supplier_invoices::store::Store::open(store.database()).await?;
     let inventory = crate::order_purchasing::owners::Inventory::from_env()?;
     crate::master_data::configure()?;
     let letterheads = crate::letterhead::Letterheads::open(store.database()).await?;
@@ -738,6 +740,10 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(manual_preview_http::routes())
             .merge(supplier_quote_http::routes())
             .merge(configured_quote_http::routes())
+            .merge(supplier_invoice_http::routes(
+                supplier_invoices,
+                confirmation_documents.clone(),
+            ))
             .merge(supplier_confirmation_http::routes(confirmation_documents))
             .merge(supplier_confirmation_http::observed_delivery_routes(
                 receipt_timing_enabled,

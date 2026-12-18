@@ -25,6 +25,8 @@ With Procurement as well (`demo_history.py`):
   units. The first has a retrofit entry; the other two contain a numbered drive cabinet with a numbered
   drive inside, and the second has an inspection and a drive replacement.
 - **Invoices:** final and partial; paid, partly paid and open, with payments.
+- **Supplier invoices:** two synthetic e-invoices (CII and UBL) for received purchase orders, one matching
+  the order and one with a higher price, which the check lists as a deviation.
 - **Documents** (with `--documents-url`): three machine drawings and a supplier quotation as PDFs.
 
 The services stamp their own times, so all records carry the day of the run; nothing is back-dated and

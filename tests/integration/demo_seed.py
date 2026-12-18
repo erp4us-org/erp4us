@@ -45,6 +45,10 @@ def main():
         assert history.get(key, 0) >= least, (key, history)
     attention = read(PROCUREMENT, "/v1/procurement/order-purchase-orders/attention-today")
     assert attention["overdue"] >= 2 and attention["unconfirmed"] >= 2, attention
+    checked = read(PROCUREMENT, "/v1/procurement/supplier-invoices?limit=10")["items"]
+    assert sorted(item["status"] for item in checked) == ["exception", "matched"], (history, checked)
+    deviation = next(item for item in checked if item["status"] == "exception")["check"]["deviations"]
+    assert [d["code"] for d in deviation] == ["price"], deviation
     assert read(PROCUREMENT, "/v1/procurement/reorder-proposal")["purchase_orders"], "reorder proposal empty"
     statuses = sorted(item["status"] for item in read(SALES, "/v1/sales/invoices?limit=50")["items"])
     assert statuses == ["open", "paid", "partly_paid"], statuses

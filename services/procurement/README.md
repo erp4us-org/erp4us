@@ -1,6 +1,7 @@
 # Procurement
 
-Owns proposals, supplier quotes, approvals, purchase orders and supplier confirmations.
+Owns proposals, supplier quotes, approvals, purchase orders, supplier confirmations and the check of
+supplier invoices against order and receipt (invoice verification only; no ledger or postings).
 An order proposal groups shortages by supplier. Creating drafts and issuing orders are separate commands.
 
 From the repository root:
