@@ -17,6 +17,7 @@ erp4us-letter.workspace = true
 erp4us-messaging.workspace = true
 erp4us-owner-http = { workspace = true, features = ["hyper-transport", "response-headers", "problem"] }
 erp4us-partner-catalog.workspace = true
+erp4us-record-file.workspace = true
 erp4us-service-runtime.workspace = true
 erp4us-values.workspace = true
 futures-util = "=0.3.32"

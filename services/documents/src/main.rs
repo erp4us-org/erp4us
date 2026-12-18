@@ -19,6 +19,7 @@ mod purchase_order_evidence;
 mod search;
 mod storage;
 mod store;
+mod timeline;
 mod uploads;
 
 use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};

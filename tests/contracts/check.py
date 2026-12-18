@@ -2707,5 +2707,15 @@ def check_company_profiles():
     assert not put.is_valid({"expected_revision": 0, **company, "accent_color": "blue"})
 
 
+# The generic record timeline: the order file example, and a reader's view of it.
+timeline = validator("record-timeline-v1.json")
+order_file = load(ROOT / "examples/sales/order-file-v1.json")
+timeline.validate(order_file)
+assert [entry["at"] for entry in order_file["entries"]] == sorted(
+    (entry["at"] for entry in order_file["entries"]), reverse=True)
+assert not timeline.is_valid({**order_file, "entries": [{**order_file["entries"][0], "severity": "bad"}]})
+for path in ("sales-v1.yaml", "procurement-v1.yaml", "documents-v1.yaml"):
+    validate_url((ROOT / "openapi" / path).as_uri())
+
 check_company_profiles()
 print("OpenAPI, JSON Schemas and protocol examples validated")

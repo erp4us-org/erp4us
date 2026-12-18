@@ -25,6 +25,7 @@ mod letterhead;
 pub(crate) mod partial;
 mod quotation;
 pub(crate) use quotation::NumberFilter;
+pub(crate) mod timeline;
 
 /// Sales dispatch intents (execution preview). An order with one cannot change any more.
 const DISPATCHES: &str = "dispatches";

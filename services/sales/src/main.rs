@@ -12,6 +12,7 @@ mod preview;
 mod quotation;
 mod shipment;
 mod store;
+mod timeline;
 
 use axum::{
     Json, Router,
@@ -376,6 +377,7 @@ async fn serve() -> io::Result<()> {
         .merge(invoice_export::router())
         .merge(assistant_tools::router())
         .merge(shipment::router())
+        .merge(timeline::router())
         .route("/v1/sales/order-directory", get(directory::list))
         .route(
             "/v1/sales/order-directory/combined",

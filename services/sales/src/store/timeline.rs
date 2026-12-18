@@ -1,0 +1,376 @@
+//! The timelines of Sales records, read from what each record already keeps: its creation, the
+//! confirmation, changes and cancellations, shipments, service lines done, invoices and
+//! payments. Nothing is written twice; a fact the record never kept is not in its timeline.
+use super::{CommandKind, SavedOrder, invoice::SavedInvoice};
+use erp4us_record_file::{Attachment, Entry, Link, RecordRef, Severity, Source, Timeline};
+use uuid::Uuid;
+
+pub(crate) const ORDER: &str = "sales-order";
+pub(crate) const QUOTATION: &str = "sales-quotation";
+pub(crate) const INVOICE: &str = "sales-invoice";
+const PDF: &str = "application/pdf";
+
+/// Where a Sales record's own timeline is served.
+pub(crate) fn path(kind: &str, id: Uuid) -> String {
+    format!("/v1/sales/timeline/{kind}/{id}")
+}
+
+fn pdf(name: &str, href: String) -> Attachment {
+    Attachment {
+        name: format!("{name}.pdf"),
+        media_type: PDF.to_owned(),
+        href: Some(href),
+        document_id: None,
+    }
+}
+
+impl SavedOrder {
+    pub(crate) fn record(&self) -> RecordRef {
+        RecordRef {
+            kind: ORDER.to_owned(),
+            id: self.draft.id,
+            number: self.document_number(),
+        }
+    }
+
+    /// The order's own timeline, without its invoices.
+    pub(crate) fn timeline(&self) -> Timeline {
+        let order = self.record();
+        let id = self.draft.id;
+        let first = self.created.as_ref().unwrap_or(&self.draft);
+        let mut entries = Vec::new();
+        let created = match first.source_quotation() {
+            Some(source) => Entry::new(
+                &order,
+                "created",
+                first.created_at(),
+                Source::User,
+                "sales-order.converted",
+                format!("Order created from quotation {}", source.quotation_number),
+            )
+            .param("quotation", &source.quotation_number)
+            .refer(RecordRef::new(
+                QUOTATION,
+                source.id,
+                Some(&source.quotation_number),
+            )),
+            None => Entry::new(
+                &order,
+                "created",
+                first.created_at(),
+                Source::User,
+                "sales-order.created",
+                "Order drafted",
+            ),
+        };
+        entries.push(created.by(Some(&self.created_by), None));
+        if let Some(confirmation) = &self.confirmation {
+            let number = self.document_number().unwrap_or_default();
+            entries.push(
+                Entry::new(
+                    &order,
+                    "confirmed",
+                    &confirmation.confirmed_at,
+                    Source::User,
+                    "sales-order.confirmed",
+                    format!("Order {number} confirmed"),
+                )
+                .by(Some(&confirmation.confirmed_by), None)
+                .param("number", &number)
+                .attach(pdf(&number, format!("/v1/sales/orders/{id}/pdf"))),
+            );
+        }
+        for command in self
+            .commands
+            .iter()
+            .filter(|command| command.kind == CommandKind::Change)
+        {
+            entries.push(
+                Entry::new(
+                    &order,
+                    &format!("changed:{}", command.revision),
+                    &command.recorded_at,
+                    Source::User,
+                    "sales-order.changed",
+                    format!("Order changed (revision {})", command.revision),
+                )
+                .by(Some(&command.actor), None)
+                .param("revision", command.revision.to_string()),
+            );
+        }
+        let current = &self.draft;
+        for reduction in current.reductions() {
+            entries.push(
+                Entry::new(
+                    &order,
+                    &format!("remainder-cancelled:{}", reduction.revision),
+                    &reduction.reduced_at,
+                    Source::User,
+                    "sales-order.remainder-cancelled",
+                    format!("Open rest cancelled: {}", reduction.reason),
+                )
+                .by(
+                    Some(&reduction.reduced_by),
+                    reduction.reduced_by_name.as_deref(),
+                )
+                .param("reason", &reduction.reason)
+                .severity(Severity::Warning),
+            );
+        }
+        if let Some(cancellation) = current.cancellation() {
+            entries.push(
+                Entry::new(
+                    &order,
+                    "cancelled",
+                    &cancellation.cancelled_at,
+                    Source::User,
+                    "sales-order.cancelled",
+                    format!("Order cancelled: {}", cancellation.reason),
+                )
+                .by(
+                    Some(&cancellation.cancelled_by),
+                    cancellation.cancelled_by_name.as_deref(),
+                )
+                .param("reason", &cancellation.reason)
+                .severity(Severity::Problem),
+            );
+        }
+        for shipment in &self.shipments {
+            let note = &shipment.delivery_note_number;
+            let serials: Vec<&str> = shipment
+                .lines
+                .iter()
+                .flat_map(|line| &line.serials)
+                .map(|serial| serial.serial_number.as_str())
+                .collect();
+            let mut entry = Entry::new(
+                &order,
+                &format!("shipped:{}", shipment.shipment_id),
+                &shipment.shipped_at,
+                Source::System,
+                "sales-order.shipped",
+                format!("Shipped with delivery note {note}"),
+            )
+            .param("delivery_note", note)
+            .attach(pdf(
+                note,
+                format!(
+                    "/v1/sales/orders/{id}/shipments/{}/delivery-note",
+                    shipment.shipment_id
+                ),
+            ));
+            if !serials.is_empty() {
+                entry = entry.param("serials", serials.join(", "));
+            }
+            entries.push(entry);
+        }
+        let lines = current.offer().lines();
+        for done in &self.services_done {
+            let name = lines
+                .iter()
+                .find(|line| line.id == done.line_id)
+                .map(|line| line.name().to_owned())
+                .unwrap_or_default();
+            entries.push(
+                Entry::new(
+                    &order,
+                    &format!("service-done:{}", done.line_id),
+                    &done.done_at,
+                    Source::User,
+                    "sales-order.service-done",
+                    format!("Service done: {name}"),
+                )
+                .by(
+                    Some(&done.done_by.to_string()),
+                    done.done_by_name.as_deref(),
+                )
+                .param("line", name),
+            );
+        }
+        let mut timeline = Timeline::new(order);
+        timeline.entries = entries;
+        if let Some(source) = first.source_quotation() {
+            timeline.links.push(Link {
+                record: RecordRef::new(QUOTATION, source.id, Some(&source.quotation_number)),
+                state: Some("accepted".to_owned()),
+                timeline: path(QUOTATION, source.id),
+            });
+        }
+        timeline
+    }
+}
+
+impl SavedInvoice {
+    pub(crate) fn record(&self) -> RecordRef {
+        RecordRef::new(INVOICE, self.invoice.id, Some(&self.invoice.invoice_number))
+    }
+
+    /// The invoice's own timeline: issued, each payment, and its order.
+    pub(crate) fn timeline(&self) -> Timeline {
+        let invoice = &self.invoice;
+        let record = self.record();
+        let order = RecordRef::new(ORDER, invoice.order_id, Some(&invoice.order_number));
+        let number = &invoice.invoice_number;
+        let mut timeline = Timeline::new(record.clone());
+        timeline.entries.push(
+            Entry::new(
+                &record,
+                "issued",
+                &invoice.issued_at,
+                Source::User,
+                "sales-invoice.issued",
+                format!("Invoice {number} issued over {}", invoice.total),
+            )
+            .by(
+                Some(&invoice.issued_by.to_string()),
+                invoice.issued_by_name.as_deref(),
+            )
+            .param("number", number)
+            .param("total", invoice.total.to_string())
+            .param("due_date", &invoice.due_date)
+            .refer(order.clone())
+            .attach(pdf(
+                number,
+                format!("/v1/sales/invoices/{}/pdf", invoice.id),
+            )),
+        );
+        for (index, saved) in self.payments.iter().enumerate() {
+            let payment = &saved.entry;
+            timeline.entries.push(
+                Entry::new(
+                    &record,
+                    &format!("payment:{index}"),
+                    &payment.recorded_at,
+                    Source::User,
+                    "sales-invoice.payment-recorded",
+                    format!(
+                        "Payment of {} recorded for {number}",
+                        payment.payment.amount
+                    ),
+                )
+                .by(
+                    Some(&payment.recorded_by.to_string()),
+                    payment.recorded_by_name.as_deref(),
+                )
+                .param("amount", payment.payment.amount.to_string())
+                .param("payment_date", &payment.payment.payment_date)
+                .param("remaining", payment.remaining.to_string()),
+            );
+        }
+        timeline.links.push(Link {
+            record: order,
+            state: None,
+            timeline: path(ORDER, invoice.order_id),
+        });
+        timeline
+    }
+
+    /// The invoice as a link from its order, with its payment state.
+    pub(crate) fn link(&self, today: time::Date) -> Link {
+        let state = serde_json::to_value(self.item(today).status)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "open".to_owned());
+        Link {
+            record: self.record(),
+            state: Some(state),
+            timeline: path(INVOICE, self.invoice.id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Confirmation;
+    use super::*;
+    use crate::domain::{CreateDraft, Draft, Product, shipment_fixture};
+    use erp4us_identity::Scope;
+    use serde_json::json;
+
+    fn order() -> SavedOrder {
+        let scope = Scope {
+            tenant: Uuid::from_u128(1),
+            organization: Uuid::from_u128(2),
+            actor: Uuid::from_u128(3),
+        };
+        let input = CreateDraft {
+            id: Uuid::from_u128(5),
+            customer_id: Uuid::from_u128(6),
+            sku: "NM-1000".into(),
+            product_revision: "A".into(),
+            quantity: erp4us_values::Quantity::parse("2", "EA").unwrap(),
+            shipment_terms: None,
+        };
+        let address = json!({
+            "street": "Example 1", "postal_code": "12345", "city": "Example", "country": "DE"
+        });
+        let customer = serde_json::from_value(json!({
+            "id": Uuid::from_u128(6), "revision": 1, "code": "CUS-1", "name": "Synthetic",
+            "profile": {
+                "contact": "Buyer", "address": address, "delivery_address": address,
+                "payment_days": 30, "currency": "EUR", "language": "en"
+            }
+        }))
+        .unwrap();
+        let product =
+            Product::revision_of("NM-1000".into(), "A".into(), "Module".into(), "100.00").unwrap();
+        let draft = Draft::new(&input, customer, product, "2026-12-01T09:00:00Z".into()).unwrap();
+        SavedOrder::new(scope, input, draft)
+    }
+
+    #[test]
+    fn an_order_timeline_reads_the_facts_the_order_keeps_newest_first() {
+        let mut order = order();
+        order.confirmation = Some(Confirmation {
+            command_id: Uuid::from_u128(7),
+            expected_revision: 1,
+            confirmed_by: Uuid::from_u128(3).to_string(),
+            confirmed_at: "2026-12-02T10:00:00Z".into(),
+            message_id: Uuid::from_u128(8),
+            envelope_json: String::new(),
+            pending: false,
+            order_number: Some("SO-00000012".into()),
+            shipment_terms: None,
+            letterhead_revision: None,
+        });
+        let line = order.draft.offer().lines()[0].id;
+        order
+            .shipments
+            .push(shipment_fixture(9, "DN-00000004", &[(line, "2", "2")]));
+        let timeline = order.timeline().finish();
+        let keys: Vec<&str> = timeline
+            .entries
+            .iter()
+            .map(|entry| entry.title.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "sales-order.shipped",
+                "sales-order.confirmed",
+                "sales-order.created"
+            ]
+        );
+        assert_eq!(timeline.record.number.as_deref(), Some("SO-00000012"));
+        let shipped = &timeline.entries[0];
+        assert_eq!(shipped.source, Source::System);
+        assert_eq!(shipped.title.params["delivery_note"], "DN-00000004");
+        assert_eq!(
+            shipped.attachments[0].href.as_deref(),
+            Some(
+                "/v1/sales/orders/00000000-0000-0000-0000-000000000005/shipments/\
+                 00000000-0000-0000-0000-000000000009/delivery-note"
+            )
+        );
+        let confirmed = &timeline.entries[1];
+        assert_eq!(confirmed.source, Source::User);
+        assert_eq!(
+            confirmed
+                .actor
+                .as_ref()
+                .and_then(|actor| actor.id.as_deref()),
+            Some("00000000-0000-0000-0000-000000000003")
+        );
+        assert!(timeline.links.is_empty(), "no quotation, no links");
+    }
+}

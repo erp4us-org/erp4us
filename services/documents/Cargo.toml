@@ -17,6 +17,7 @@ erp4us-model-adapter = { version = "=0.1.0", path = "../../crates/erp4us-model-a
 erp4us-owner-http = { workspace = true, features = ["response-headers", "problem"] }
 erp4us-s3.workspace = true
 futures-util = "=0.3.32"
+erp4us-record-file.workspace = true
 erp4us-service-runtime.workspace = true
 http-body-util = "=0.1.5"
 lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }

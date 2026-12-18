@@ -833,6 +833,59 @@ paths:
         '404': { description: No matching order in this organization }
         '409': { description: 'The order is a draft or has no order number' }
         '503': { description: Storage unavailable }
+  /v1/sales/orders/{id}/file:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+    get:
+      operationId: getSalesOrderFile
+      description: >
+        Requires sales.order.read. The order file: the order's timeline merged with the
+        timelines of the records that belong to it, newest first. Sales adds its quotation
+        (with sales.quotation.read) and invoices with payments (with sales.invoice.read);
+        Procurement's part (the purchase orders raised for the order) and Documents' part (the
+        mail at the order and at each linked record) are read from their timeline APIs with the
+        caller's own token, so they need procurement.purchase-order.read and
+        documents.mail.read. A part that cannot be read is named in incomplete and its entries
+        are left out. links lists the linked records with their state and the path of their own
+        timeline. Reads never write.
+      responses:
+        '200':
+          description: The order file
+          content:
+            application/json:
+              schema: { $ref: '../schemas/record-timeline-v1.json' }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
+        '404': { description: No matching order in this organization }
+        '503': { description: Storage unavailable }
+  /v1/sales/timeline/{kind}/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: kind, required: true, schema: { type: string, enum: [sales-order, sales-quotation, sales-invoice] } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+    get:
+      operationId: getSalesRecordTimeline
+      description: >
+        The own timeline of a Sales record, read from the facts the record keeps (created,
+        confirmed, changed, cancelled, shipped, service done, issued, decided, converted,
+        payments). Requires the record's read permission: sales.order.read,
+        sales.quotation.read or sales.invoice.read. An order's links show its quotation and,
+        with sales.invoice.read, its invoices.
+      responses:
+        '200':
+          description: The record's timeline
+          content:
+            application/json:
+              schema: { $ref: '../schemas/record-timeline-v1.json' }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
+        '404': { description: Unknown kind or no matching record in this organization }
+        '503': { description: Storage unavailable }
   /v1/sales/orders/{id}/shipments/{shipment_id}/delivery-note:
     parameters:
       - $ref: '#/components/parameters/Tenant'

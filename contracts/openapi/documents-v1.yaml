@@ -696,6 +696,29 @@ paths:
         '409': { description: 'The mail was deleted, or changed meanwhile; load it again' }
         '422': { description: 'Not a received mail, or invalid input' }
         default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/timeline/{kind}/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: kind, required: true, schema: { $ref: '#/components/schemas/EntityKind' } }
+      - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getMailTimeline
+      description: >
+        Requires documents.mail.read. The mail at one record as timeline entries, newest first,
+        at most 100: mail received or sent that is tied to the record (and, with number, mail
+        naming the record's number before it was tied). Each entry's record is the mail
+        (kind mail), source mail, refs the record; its kept attachments link to the attachment
+        download. A failed send is a problem. Deleted mail is left out.
+      parameters:
+        - { name: number, in: query, description: 'The record''s number, e.g. SO-00000012; a value that is not one of our numbers for this kind is ignored', schema: { type: string } }
+      responses:
+        '200':
+          description: The mail timeline
+          content:
+            application/json:
+              schema: { $ref: '../schemas/record-timeline-v1.json' }
+        default: { $ref: '#/components/responses/Failure' }
   /v1/documents/mail/{id}/attachments/{index}:
     parameters:
       - $ref: '#/components/parameters/Tenant'

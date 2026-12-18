@@ -287,6 +287,10 @@ pub(crate) fn router(app: App) -> Router {
                 ),
         )
         .route(
+            "/v1/documents/timeline/{kind}/{id}",
+            get(crate::timeline::timeline).route_layer(guard("documents.mail.read")),
+        )
+        .route(
             "/v1/documents/mail/{id}/attachments/{index}",
             get(crate::mail_api::attachment_file).route_layer(guard("documents.mail.read")),
         )

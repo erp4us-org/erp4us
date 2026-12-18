@@ -1335,6 +1335,7 @@ dependencies = [
  "erp4us-messaging",
  "erp4us-model-adapter",
  "erp4us-owner-http",
+ "erp4us-record-file",
  "erp4us-s3",
  "erp4us-service-runtime",
  "futures-util",
@@ -1578,6 +1579,16 @@ name = "erp4us-procurement"
 version = "0.2.0"
 dependencies = [
  "erp4us-owner-http",
+ "serde",
+ "serde_json",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "erp4us-record-file"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "time",
@@ -3172,6 +3183,7 @@ dependencies = [
  "erp4us-messaging",
  "erp4us-owner-http",
  "erp4us-partner-catalog",
+ "erp4us-record-file",
  "erp4us-service-runtime",
  "erp4us-values",
  "futures-util",
@@ -3506,6 +3518,7 @@ dependencies = [
  "erp4us-messaging",
  "erp4us-owner-http",
  "erp4us-partner-catalog",
+ "erp4us-record-file",
  "erp4us-service-runtime",
  "erp4us-values",
  "futures-util",

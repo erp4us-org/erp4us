@@ -1456,6 +1456,31 @@ paths:
         '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/timeline/{kind}/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - { in: path, name: kind, required: true, schema: { type: string, enum: [order-purchase-order, sales-order] } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getProcurementTimeline
+      description: >
+        Requires procurement.purchase-order.read. For order-purchase-order: the purchase
+        order's timeline (drafted, issued with its PDF, the supplier's confirmation as source
+        supplier_confirmation, a warning when its date is later than expected or it changed
+        lines, cancelled) with a link to its Sales order. For sales-order: Procurement's part of
+        the order file, the entries of every purchase order raised for that order (an empty
+        timeline when there is none), with each purchase order as a link. Reads never write.
+      responses:
+        '200':
+          description: The timeline
+          content:
+            application/json:
+              schema: { $ref: '../schemas/record-timeline-v1.json' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders/{id}/issue:
     parameters: *orderPurchaseParameters
     post:
