@@ -2,7 +2,7 @@ use crate::{
     PageQuery, Sales, catalog, command_rejection,
     domain::{Offer, OfferInput, OrderView, parse_date},
     named_scope, scope, storage,
-    store::NumberFilter,
+    store::{NumberFilter, Pending},
 };
 use axum::{
     Json, Router,
@@ -288,6 +288,8 @@ struct ListQuery {
     number: Option<String>,
     /// Issued quotations whose number starts with this part of `SQ-00000000`.
     number_prefix: Option<String>,
+    /// Quotations waiting for a step: `issue` (drafts) or `convert` (accepted, no order yet).
+    pending: Option<Pending>,
 }
 
 /// A beginning of a quotation number, `S` up to a whole `SQ-` number, case ignored; in
@@ -322,8 +324,15 @@ async fn list(
         limit: query.limit,
     }
     .bounds()?;
+    if query.pending.is_some()
+        && (query.quotation_number.is_some()
+            || query.number.is_some()
+            || query.number_prefix.is_some())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let filter = match (query.quotation_number, query.number, query.number_prefix) {
-        (None, None, None) => None,
+        (None, None, None) => query.pending.map(NumberFilter::Pending),
         (Some(number), None, None) | (None, Some(number), None) => {
             if !quotation_number(&number) {
                 return Err(StatusCode::BAD_REQUEST);

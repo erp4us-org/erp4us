@@ -53,6 +53,12 @@ the owner places each record in a stage of the company's process (`GET /v1/{serv
 due date, progress and, once work items exist, who took the step over. Columns come from the owner,
 so adding an area means a stage list and a derivation, no new UI components.
 
+Work for people uses the third, [`work-item-v1`](../contracts/schemas/work-item-v1.json): Registry
+derives open steps (new mail, quotations to issue, orders to confirm or blocked, purchase orders
+to confirm or receive, invoices to check) from the owners' lists with the caller's token
+(`GET /v1/workspace/tasks`). The area (a role) owns an item; a person may take it over and absent
+people's items are open again. Items are never stored: doing the step closes them.
+
 ## Rules
 
 - Each service owns its invariants, database, indexes and migrations; others use only its published

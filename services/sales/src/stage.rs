@@ -26,7 +26,7 @@ use erp4us_owner_http::{
     hyper_transport::{Peer, check_no_store_json_response},
 };
 use erp4us_record_file::{
-    RecordRef, Title,
+    Actor, RecordRef, Title,
     stage::{Board, Health, Progress, Reason, RecordStage, Stage},
 };
 use futures_util::{StreamExt, stream};
@@ -40,6 +40,9 @@ use crate::domain::{ShipmentStatus, Status, fulfillment, parse_date};
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const PROCUREMENT: (&str, &str) = ("procurement:8094", "procurement");
+/// Registry knows who took over an open step (#826); it is optional, so without it cards have
+/// no assignee.
+const REGISTRY: (&str, &str) = ("registry-peer:8096", "registry-peer:8096");
 /// Orders a board considers, newest first.
 const MAX_ORDERS: usize = 300;
 const PARALLEL_LOOKUPS: usize = 8;
@@ -308,7 +311,16 @@ async fn fetch<T: serde::de::DeserializeOwned>(
     bearer: &HeaderValue,
     scope: OwnerScope,
 ) -> Option<T> {
-    let (address, host) = PROCUREMENT;
+    fetch_from(PROCUREMENT, path, query, bearer, scope).await
+}
+
+async fn fetch_from<T: serde::de::DeserializeOwned>(
+    (address, host): (&str, &str),
+    path: String,
+    query: Option<serde_json::Value>,
+    bearer: &HeaderValue,
+    scope: OwnerScope,
+) -> Option<T> {
     let peer = Peer::new(address, host, OWNER_TIMEOUT).ok()?;
     let request = Request {
         method: Method::Get,
@@ -378,6 +390,63 @@ async fn supply(order: Uuid, bearer: &HeaderValue, scope: OwnerScope) -> Option<
         missing,
         purchases,
     })
+}
+
+// --- Registry: who took a step over --------------------------------------------------------
+
+#[derive(Deserialize)]
+struct TakenBy {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Taken {
+    kind: String,
+    record_id: Uuid,
+    taken_over_by: TakenBy,
+}
+
+#[derive(Deserialize)]
+struct TakenPage {
+    items: Vec<Taken>,
+}
+
+/// Take-overs of order steps, read with the caller's token; none when Registry is not there.
+async fn takers(bearer: &HeaderValue, scope: OwnerScope) -> Vec<Taken> {
+    fetch_from::<TakenPage>(
+        REGISTRY,
+        "/v1/workspace/tasks/taken-over".to_owned(),
+        Some(serde_json::json!({"record_kind": ORDER})),
+        bearer,
+        scope,
+    )
+    .await
+    .map_or_else(Vec::new, |page| page.items)
+}
+
+/// Whether the work item kind is the card's current step; a take-over of a step that is done
+/// does not name the person any more.
+fn current_step(kind: &str, card: &RecordStage) -> bool {
+    match kind {
+        "sales-order-confirm" => card.stage == RECEIVED,
+        "sales-order-blocked" => card.stage != RECEIVED && card.severity == Health::Blocked,
+        "sales-order-at-risk" => card.stage != RECEIVED && card.severity == Health::AtRisk,
+        _ => false,
+    }
+}
+
+pub(crate) fn assign(cards: &mut [RecordStage], taken: &[Taken]) {
+    for card in cards {
+        card.assignee = taken
+            .iter()
+            .find(|taken| taken.record_id == card.record.id && current_step(&taken.kind, card))
+            .map(|taken| Actor {
+                id: Some(taken.taken_over_by.id.clone()),
+                name: taken.taken_over_by.name.clone(),
+            });
+    }
 }
 
 // --- HTTP ---------------------------------------------------------------------------------
@@ -478,6 +547,9 @@ async fn cards(
         if let Some(card) = derive(order, &mine, supply.as_ref(), today) {
             cards.push(card);
         }
+    }
+    if !cards.is_empty() {
+        assign(&mut cards, &takers(&reader.bearer, scope).await);
     }
     cards
 }
@@ -618,6 +690,27 @@ mod tests {
             due: due.into(),
             overdue,
         }
+    }
+
+    #[test]
+    fn the_person_who_took_over_the_current_step_is_the_assignee() {
+        let mut cards = vec![derive(&order(), &[], None, today()).unwrap()];
+        let id = cards[0].record.id;
+        let taken = |kind: &str| Taken {
+            kind: kind.into(),
+            record_id: id,
+            taken_over_by: TakenBy {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                name: Some("Synthetic Person".into()),
+            },
+        };
+        assign(&mut cards, &[taken("sales-order-blocked")]);
+        assert_eq!(cards[0].assignee, None);
+        assign(&mut cards, &[taken("sales-order-confirm")]);
+        assert_eq!(
+            cards[0].assignee.as_ref().and_then(|a| a.name.as_deref()),
+            Some("Synthetic Person")
+        );
     }
 
     #[test]

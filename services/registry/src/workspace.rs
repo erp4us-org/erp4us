@@ -10,6 +10,7 @@ mod owner;
 mod proposal;
 mod quote;
 mod retrieval;
+mod tasks;
 mod usage;
 
 use axum::{
@@ -55,6 +56,8 @@ struct Workspace {
     memory: assistant::Memory,
     local: assistant::Local,
     access: Option<Router>,
+    /// Take-overs, absences and the users of an area (#826).
+    tasks: tasks::Tasks,
 }
 
 impl Workspace {
@@ -970,8 +973,15 @@ fn router(
         })
         .transpose()?
         .map(Arc::new);
+    let tasks = tasks::Tasks {
+        store: runtime
+            .as_ref()
+            .map(|(_, database)| tasks::Store::new(database)),
+        access: access.clone(),
+    };
     let admin = admin::router(auth.clone(), model.clone(), runtime.map(|(file, _)| file));
     let state = Workspace {
+        tasks,
         access: access
             .as_ref()
             .map(|a| crate::access::routes(Some(a.clone()))),
@@ -991,6 +1001,21 @@ fn goal_routes(state: Workspace) -> Router {
     Router::new()
         .route("/v1/workspace/goals", post(evaluate))
         .route("/v1/workspace/attention-today", get(attention::today))
+        .route("/v1/workspace/tasks", get(tasks::list))
+        .route("/v1/workspace/tasks/taken-over", get(tasks::taken_over))
+        .route(
+            "/v1/workspace/tasks/{id}/take-over",
+            post(tasks::take_over).delete(tasks::release),
+        )
+        .route(
+            "/v1/workspace/absence",
+            get(tasks::my_absence).put(tasks::put_my_absence),
+        )
+        .route("/v1/workspace/absences", get(tasks::absences))
+        .route(
+            "/v1/admin/users/{userId}/absence",
+            axum::routing::put(tasks::put_user_absence),
+        )
         .route(
             "/v1/workspace/proposals/{id}",
             get(proposal::show).delete(proposal::cancel),

@@ -1,0 +1,362 @@
+use super::{
+    arrange::{Company, Open, arrange},
+    sources::{self, Now},
+    until,
+};
+use crate::access::{
+    MANAGE,
+    model::{Member, RoleView},
+};
+use erp4us_record_file::task::TakenOver;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+fn now() -> Now {
+    Now {
+        today: "2026-03-10".into(),
+        soon: "2026-03-12".into(),
+        at: "2026-03-10T08:00:00Z".into(),
+    }
+}
+
+fn role(id: &str, predefined: bool, permissions: &[&str]) -> RoleView {
+    RoleView {
+        id: id.into(),
+        name: id.into(),
+        predefined,
+        modified: false,
+        permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+        new_permissions: BTreeSet::new(),
+    }
+}
+
+fn member(n: u128, roles: &[&str]) -> Member {
+    Member {
+        subject: Uuid::from_u128(n),
+        roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+        enabled: true,
+    }
+}
+
+const CONFIRM: &str = "procurement.purchase-order.confirmation.write";
+
+fn company(members: Vec<Member>) -> Company {
+    Company {
+        roles: vec![
+            role(
+                "administrator",
+                true,
+                &[MANAGE, CONFIRM, "sales.order.confirm"],
+            ),
+            role("purchasing", true, &[CONFIRM]),
+            role("sales", true, &["sales.order.confirm"]),
+        ],
+        members,
+    }
+}
+
+fn unconfirmed(n: u128) -> Vec<Open> {
+    sources::purchase_orders(
+        &[json!({
+            "purchase_order_id": Uuid::from_u128(n).to_string(),
+            "purchase_order_number": format!("PO-{n:08}"),
+            "state": "issued",
+            "supplier": {"id": Uuid::from_u128(99).to_string(), "code": "S-1", "name": "Synthetic Parts"},
+            "expected_date": "2026-03-20",
+            "overdue": false,
+            "confirmation": null,
+            "issued_at": "2026-03-01T09:00:00Z"
+        })],
+        &now(),
+    )
+}
+
+#[test]
+fn one_person_in_an_area_simply_has_everything_as_their_own() {
+    let me = Uuid::from_u128(1);
+    let company = company(vec![member(1, &["purchasing"]), member(2, &["sales"])]);
+    let sections = arrange(
+        me,
+        Some(&company),
+        unconfirmed(10),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    );
+    assert_eq!(sections.mine.len(), 1);
+    assert!(!sections.mine[0].shared);
+    assert!(sections.unowned.is_empty() && sections.others.is_empty());
+}
+
+#[test]
+fn a_shared_area_splits_mine_open_and_taken_by_others() {
+    let me = Uuid::from_u128(1);
+    let company = company(vec![member(1, &["purchasing"]), member(2, &["purchasing"])]);
+    let mut open = unconfirmed(10);
+    open.extend(unconfirmed(11));
+    open.extend(unconfirmed(12));
+    let taker = |n: u128| TakenOver {
+        id: Uuid::from_u128(n).to_string(),
+        name: Some(format!("Person {n}")),
+        at: "2026-03-10T07:00:00Z".into(),
+    };
+    let taken = BTreeMap::from([
+        (open[0].item.id.clone(), taker(1)),
+        (open[1].item.id.clone(), taker(2)),
+    ]);
+    let sections = arrange(me, Some(&company), open, &taken, &BTreeSet::new());
+    assert_eq!(sections.mine.len(), 1);
+    assert_eq!(sections.others.len(), 1);
+    assert_eq!(sections.unowned.len(), 1);
+    assert!(sections.unowned[0].shared);
+    assert_eq!(
+        sections.others[0]
+            .item
+            .taken_over_by
+            .as_ref()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Person 2")
+    );
+}
+
+#[test]
+fn an_absent_colleagues_items_are_open_in_the_area_again() {
+    let me = Uuid::from_u128(1);
+    let company = company(vec![
+        member(1, &["purchasing"]),
+        member(2, &["purchasing"]),
+        member(3, &["purchasing"]),
+    ]);
+    let open = unconfirmed(10);
+    let taken = BTreeMap::from([(
+        open[0].item.id.clone(),
+        TakenOver {
+            id: Uuid::from_u128(2).to_string(),
+            name: None,
+            at: "2026-03-09T07:00:00Z".into(),
+        },
+    )]);
+    let absent = BTreeSet::from([Uuid::from_u128(2)]);
+    let sections = arrange(me, Some(&company), open, &taken, &absent);
+    assert_eq!(sections.unowned.len(), 1);
+    assert!(sections.unowned[0].item.taken_over_by.is_none());
+    // With only one colleague left present, the area is no longer shared.
+    let absent = BTreeSet::from([Uuid::from_u128(2), Uuid::from_u128(3)]);
+    let sections = arrange(me, Some(&company), unconfirmed(10), &taken, &absent);
+    assert_eq!(sections.mine.len(), 1);
+    assert!(!sections.mine[0].shared);
+}
+
+#[test]
+fn administrators_stand_in_only_where_nobody_else_works_the_area() {
+    let admin = Uuid::from_u128(9);
+    let staffed = company(vec![
+        member(9, &["administrator"]),
+        member(1, &["purchasing"]),
+    ]);
+    let sections = arrange(
+        admin,
+        Some(&staffed),
+        unconfirmed(10),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    );
+    assert!(sections.mine.is_empty() && sections.unowned.is_empty());
+    let alone = company(vec![member(9, &["administrator"]), member(2, &["sales"])]);
+    let sections = arrange(
+        admin,
+        Some(&alone),
+        unconfirmed(10),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    );
+    assert_eq!(sections.mine.len(), 1);
+}
+
+#[test]
+fn an_own_role_with_the_permission_works_the_area() {
+    let mut company = company(vec![member(1, &["purchasing"]), member(2, &["buyers"])]);
+    company.roles.push(role("buyers", false, &[CONFIRM]));
+    let sections = arrange(
+        Uuid::from_u128(2),
+        Some(&company),
+        unconfirmed(10),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    );
+    assert_eq!(sections.unowned.len(), 1);
+}
+
+#[test]
+fn without_managed_users_every_item_is_mine() {
+    let sections = arrange(
+        Uuid::from_u128(5),
+        None,
+        unconfirmed(10),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    );
+    assert_eq!(sections.mine.len(), 1);
+}
+
+#[test]
+fn purchase_orders_yield_confirmation_overdue_and_goods_receipt_items() {
+    let order = |n: u128, due: &str, overdue: bool, confirmed: bool| {
+        json!({
+            "purchase_order_id": Uuid::from_u128(n).to_string(),
+            "purchase_order_number": format!("PO-{n:08}"),
+            "state": "issued",
+            "supplier": {"name": "Synthetic Parts"},
+            "expected_date": due,
+            "overdue": overdue,
+            "confirmation": if confirmed { json!({"delivery_date": due}) } else { json!(null) }
+        })
+    };
+    let open = sources::purchase_orders(
+        &[
+            order(1, "2026-03-20", false, false),
+            order(2, "2026-03-01", true, true),
+            order(3, "2026-03-11", false, true),
+            json!({"purchase_order_id": Uuid::from_u128(4).to_string(), "state": "received"}),
+        ],
+        &now(),
+    );
+    let kinds: Vec<(&str, String)> = open
+        .iter()
+        .map(|o| (o.item.kind.as_str(), o.item.record.number.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("purchase-order-unconfirmed", "PO-00000001".to_owned()),
+            ("purchase-order-overdue", "PO-00000002".to_owned()),
+            ("goods-receipt-expected", "PO-00000002".to_owned()),
+            ("goods-receipt-expected", "PO-00000003".to_owned()),
+        ]
+    );
+    assert_eq!(open[0].item.area, "purchasing");
+    assert_eq!(open[2].item.area, "warehouse");
+    assert_eq!(open[0].act, CONFIRM);
+    assert_eq!(
+        open[0].item.title.text,
+        "Purchase order PO-00000001 is not confirmed by Synthetic Parts"
+    );
+    assert_eq!(open[0].item.title.key, "task.purchase-order-unconfirmed");
+}
+
+#[test]
+fn mail_goes_to_the_role_of_its_purpose_and_a_cut_list_is_incomplete() {
+    let page = json!({
+        "items": [{
+            "id": Uuid::from_u128(5).to_string(),
+            "subject": "Request for 10 synthetic parts",
+            "from": "buyer@example.test",
+            "created_at": "2026-03-10T06:00:00Z",
+            "work": {"state": "new", "priority": "high", "purpose": "sales", "role": "sales"}
+        }],
+        "counts": [{"purpose": "sales", "role": "sales", "new": 2, "high": 1}]
+    });
+    let found = sources::mail(&page, &now()).unwrap();
+    assert!(!found.complete);
+    let item = &found.open[0].item;
+    assert_eq!(
+        (item.kind.as_str(), item.area.as_str()),
+        ("mail-new", "sales")
+    );
+    assert_eq!(item.severity, erp4us_record_file::Severity::Warning);
+}
+
+#[test]
+fn board_cards_become_confirm_blocked_and_at_risk_items() {
+    let card = |n: u128, stage: &str, severity: &str| {
+        json!({
+            "record": {"kind": "sales-order", "id": Uuid::from_u128(n).to_string(), "number": format!("SO-{n:08}")},
+            "title": "Synthetic Customer",
+            "stage": stage,
+            "severity": severity,
+            "reasons": if severity == "ok" { json!([]) } else {
+                json!([{"severity": severity, "key": "sales-order.reason.missing-parts", "params": {"parts": "2"}, "text": "2 parts are neither in stock nor ordered"}])
+            },
+            "due": "2026-03-30",
+            "file": ""
+        })
+    };
+    let board = json!({
+        "items": [card(1, "received", "ok"), card(2, "procurement", "blocked"), card(3, "shipment", "at_risk"), card(4, "shipment", "ok")],
+        "truncated": false,
+        "incomplete": []
+    });
+    let (open, complete) = sources::orders(&board, &now()).unwrap();
+    assert!(complete);
+    let kinds: Vec<&str> = open.iter().map(|o| o.item.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "sales-order-confirm",
+            "sales-order-blocked",
+            "sales-order-at-risk"
+        ]
+    );
+    assert_eq!(open[1].item.area, "purchasing");
+    assert_eq!(
+        open[1].item.detail.as_ref().unwrap().key,
+        "sales-order.reason.missing-parts"
+    );
+}
+
+#[test]
+fn quotations_invoices_and_proposals() {
+    let quotation = json!({
+        "id": Uuid::from_u128(7).to_string(), "status": "accepted", "quotation_number": "SQ-00000007",
+        "offer": {"customer": {"name": "Synthetic Customer"}},
+        "decision": {"decided_at": "2026-03-09T10:00:00Z"}
+    });
+    let open = sources::quotations(std::slice::from_ref(&quotation), true, &now());
+    assert_eq!(open[0].item.kind, "quotation-convert");
+    let mut converted = quotation;
+    converted["conversion"] = json!({"order_id": Uuid::from_u128(8).to_string()});
+    assert!(sources::quotations(&[converted], true, &now()).is_empty());
+    let invoices = sources::supplier_invoices(
+        &[
+            json!({"id": Uuid::from_u128(1).to_string(), "status": "exception", "overdue": false, "invoice": {"number": "R-1", "seller": {"name": "Synthetic Parts"}, "due_date": "2026-03-30"}}),
+            json!({"id": Uuid::from_u128(2).to_string(), "status": "approved", "overdue": false, "invoice": {"number": "R-2"}}),
+        ],
+        &now(),
+    );
+    assert_eq!(invoices.len(), 1);
+    assert_eq!(invoices[0].item.due.as_deref(), Some("2026-03-30"));
+    let overdue = sources::sales_invoices(
+        &[
+            json!({"invoice_id": Uuid::from_u128(3).to_string(), "invoice_number": "INV-3", "customer": "Synthetic Customer", "due_date": "2026-03-01", "status": "overdue"}),
+        ],
+        &now(),
+    );
+    assert_eq!(
+        overdue[0].item.id,
+        format!("sales-invoice-overdue:{}", Uuid::from_u128(3))
+    );
+    let proposal = sources::proposal(Uuid::from_u128(4), "Create quotation", &now());
+    let sections = arrange(
+        Uuid::from_u128(1),
+        Some(&company(vec![member(1, &["sales"]), member(2, &["sales"])])),
+        vec![proposal],
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    );
+    assert_eq!(sections.mine.len(), 1);
+    assert!(!sections.mine[0].shared);
+}
+
+#[test]
+fn absence_ends_on_a_real_day_not_in_the_past() {
+    assert_eq!(until(None, "2026-03-10"), Ok(None));
+    assert_eq!(
+        until(Some("2026-03-10".into()), "2026-03-10"),
+        Ok(Some("2026-03-10".into()))
+    );
+    assert!(until(Some("2026-03-09".into()), "2026-03-10").is_err());
+    assert!(until(Some("2026-02-30".into()), "2026-01-01").is_err());
+    assert!(until(Some("2026-3-1".into()), "2026-01-01").is_err());
+}

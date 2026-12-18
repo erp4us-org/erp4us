@@ -130,6 +130,21 @@ impl Proposals {
         entries.insert(id, entry);
         Ok(view)
     }
+
+    /// The caller's proposals still waiting for confirmation: id and summary.
+    pub(super) fn pending(&self, scope: Scope) -> Vec<(Uuid, String)> {
+        let now = Instant::now();
+        let Ok(entries) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut pending: Vec<(Uuid, String)> = entries
+            .iter()
+            .filter(|(_, entry)| same(entry.scope, scope) && entry.status(now) == "pending")
+            .map(|(id, entry)| (*id, entry.prepared.summary.clone()))
+            .collect();
+        pending.sort();
+        pending
+    }
 }
 
 fn same(left: Scope, right: Scope) -> bool {

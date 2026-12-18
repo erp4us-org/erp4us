@@ -337,7 +337,7 @@ paths:
         default: { $ref: '#/components/responses/QuotationFailure' }
     get:
       operationId: listSalesQuotations
-      description: Requires sales.quotation.read. The exclusive cursor sorts by quotation UUID within the verified scope. quotation_number (or number, the same filter named like the order filters) selects the one issued quotation with that number (an empty page if there is none). number_prefix selects the issued quotations whose number starts with it (S, SQ, SQ- or SQ- and up to 19 digits, case ignored), paged like the plain list. At most one of the three is accepted.
+      description: Requires sales.quotation.read. The exclusive cursor sorts by quotation UUID within the verified scope. quotation_number (or number, the same filter named like the order filters) selects the one issued quotation with that number (an empty page if there is none). number_prefix selects the issued quotations whose number starts with it (S, SQ, SQ- or SQ- and up to 19 digits, case ignored), paged like the plain list. At most one of the three is accepted. pending selects the quotations waiting for a step, paged like the plain list.
       parameters:
         - in: query
           name: after
@@ -351,6 +351,10 @@ paths:
         - in: query
           name: number_prefix
           schema: { type: string, pattern: '^([sS]|[sS][qQ]|[sS][qQ]-[0-9]{0,19})$' }
+        - in: query
+          name: pending
+          description: 'Quotations waiting for a step: issue (drafts) or convert (accepted, no order yet). Not together with a number filter.'
+          schema: { type: string, enum: [issue, convert] }
         - in: query
           name: limit
           schema: { type: integer, minimum: 1, maximum: 50, default: 25 }
@@ -879,8 +883,10 @@ paths:
         inventory.reservation.read): a part neither reserved nor ordered blocks the order; a
         purchase order due after the delivery date, an overdue purchase order, a passed
         delivery date or an overdue invoice put it at risk. Facts that cannot be read are
-        named in incomplete. Columns and summary count the orders matching customer_id and the
-        due range; stage and severity select the cards. Reads never write.
+        named in incomplete. assignee names who took the card's current step over (Registry's
+        work items, read with the caller's token; left out when Registry is not there). Columns
+        and summary count the orders matching customer_id and the due range; stage and severity
+        select the cards. Reads never write.
       parameters:
         - { in: query, name: stage, schema: { type: string, enum: [received, procurement, shipment, invoicing, payment, done] } }
         - { in: query, name: severity, schema: { type: string, enum: [ok, at_risk, blocked] } }

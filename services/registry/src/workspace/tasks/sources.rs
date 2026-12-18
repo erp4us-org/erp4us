@@ -1,0 +1,818 @@
+//! Open work derived from the owners' own lists, read with the caller's token: an owner only
+//! answers with records the caller may read. Each kind names the permission that does its step;
+//! once the step is done in the system the record leaves the list and the item is gone.
+use super::arrange::Open;
+use crate::workspace::owner::{Owner, Owners};
+use axum::http::{HeaderValue, StatusCode};
+use erp4us_identity::Scope;
+use erp4us_record_file::{RecordRef, Severity, Title, task::WorkItem};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// What has to be done, which role's area does it by default, and the permission that does it.
+pub(super) struct Kind {
+    pub(super) id: &'static str,
+    pub(super) area: &'static str,
+    pub(super) act: &'static str,
+    text: &'static str,
+}
+
+pub(super) const MAIL: Kind = Kind {
+    id: "mail-new",
+    area: "administrator",
+    act: "documents.mail.process",
+    text: "New mail: {subject}",
+};
+pub(super) const QUOTATION_ISSUE: Kind = Kind {
+    id: "quotation-issue",
+    area: "sales",
+    act: "sales.quotation.issue",
+    text: "Finish and send the quotation for {customer}",
+};
+pub(super) const QUOTATION_CONVERT: Kind = Kind {
+    id: "quotation-convert",
+    area: "sales",
+    act: "sales.quotation.convert",
+    text: "Quotation {quotation} was accepted: create the order",
+};
+pub(super) const ORDER_CONFIRM: Kind = Kind {
+    id: "sales-order-confirm",
+    area: "sales",
+    act: "sales.order.confirm",
+    text: "Confirm the order of {customer}",
+};
+pub(super) const ORDER_BLOCKED: Kind = Kind {
+    id: "sales-order-blocked",
+    area: "purchasing",
+    act: "procurement.purchase-order.issue",
+    text: "Order {order} is blocked",
+};
+pub(super) const ORDER_AT_RISK: Kind = Kind {
+    id: "sales-order-at-risk",
+    area: "sales",
+    act: "sales.order.change",
+    text: "Order {order} is at risk",
+};
+pub(super) const PURCHASE_UNCONFIRMED: Kind = Kind {
+    id: "purchase-order-unconfirmed",
+    area: "purchasing",
+    act: "procurement.purchase-order.confirmation.write",
+    text: "Purchase order {purchase_order} is not confirmed by {supplier}",
+};
+pub(super) const PURCHASE_OVERDUE: Kind = Kind {
+    id: "purchase-order-overdue",
+    area: "purchasing",
+    act: "procurement.purchase-order.confirmation.write",
+    text: "Purchase order {purchase_order} from {supplier} is overdue",
+};
+pub(super) const RECEIPT: Kind = Kind {
+    id: "goods-receipt-expected",
+    area: "warehouse",
+    act: "inventory.purchase-receipt.post",
+    text: "Goods expected for purchase order {purchase_order} from {supplier}",
+};
+pub(super) const SUPPLIER_INVOICE_CHECK: Kind = Kind {
+    id: "supplier-invoice-check",
+    area: "purchasing",
+    act: "procurement.supplier-invoice.approve",
+    text: "Check invoice {invoice} from {supplier}",
+};
+pub(super) const SUPPLIER_INVOICE_OVERDUE: Kind = Kind {
+    id: "supplier-invoice-overdue",
+    area: "purchasing",
+    act: "procurement.supplier-invoice.approve",
+    text: "Invoice {invoice} from {supplier} is due for payment",
+};
+pub(super) const SALES_INVOICE_OVERDUE: Kind = Kind {
+    id: "sales-invoice-overdue",
+    area: "sales",
+    act: "sales.payment.record",
+    text: "Invoice {invoice} to {customer} is overdue",
+};
+pub(super) const PROPOSAL: Kind = Kind {
+    id: "assistant-proposal",
+    area: super::arrange::PERSONAL,
+    act: "",
+    text: "{summary}",
+};
+
+pub(super) const KINDS: &[&Kind] = &[
+    &MAIL,
+    &QUOTATION_ISSUE,
+    &QUOTATION_CONVERT,
+    &ORDER_CONFIRM,
+    &ORDER_BLOCKED,
+    &ORDER_AT_RISK,
+    &PURCHASE_UNCONFIRMED,
+    &PURCHASE_OVERDUE,
+    &RECEIPT,
+    &SUPPLIER_INVOICE_CHECK,
+    &SUPPLIER_INVOICE_OVERDUE,
+    &SALES_INVOICE_OVERDUE,
+    &PROPOSAL,
+];
+
+pub(super) fn kind(id: &str) -> Option<&'static Kind> {
+    KINDS.iter().copied().find(|kind| kind.id == id)
+}
+
+/// One owner list family: who owns it, the read permission it needs and the kinds it yields.
+pub(super) struct Source {
+    pub(super) name: &'static str,
+    pub(super) owner: Owner,
+    pub(super) read: &'static str,
+    pub(super) kinds: &'static [&'static Kind],
+}
+
+pub(super) const SOURCES: &[Source] = &[
+    Source {
+        name: "mail",
+        owner: Owner::Documents,
+        read: "documents.mail.process",
+        kinds: &[&MAIL],
+    },
+    Source {
+        name: "quotations",
+        owner: Owner::Sales,
+        read: "sales.quotation.read",
+        kinds: &[&QUOTATION_ISSUE, &QUOTATION_CONVERT],
+    },
+    Source {
+        name: "orders",
+        owner: Owner::Sales,
+        read: "sales.order.read",
+        kinds: &[&ORDER_CONFIRM, &ORDER_BLOCKED, &ORDER_AT_RISK],
+    },
+    Source {
+        name: "purchase-orders",
+        owner: Owner::Procurement,
+        read: "procurement.purchase-order.read",
+        kinds: &[&PURCHASE_UNCONFIRMED, &PURCHASE_OVERDUE, &RECEIPT],
+    },
+    Source {
+        name: "supplier-invoices",
+        owner: Owner::Procurement,
+        read: "procurement.supplier-invoice.read",
+        kinds: &[&SUPPLIER_INVOICE_CHECK, &SUPPLIER_INVOICE_OVERDUE],
+    },
+    Source {
+        name: "sales-invoices",
+        owner: Owner::Sales,
+        read: "sales.invoice.read",
+        kinds: &[&SALES_INVOICE_OVERDUE],
+    },
+];
+
+/// The open items of one source. `complete`: the list covers every record of its kinds in the
+/// company, so a take-over of an item not in it belongs to a step that is done.
+pub(super) struct Found {
+    pub(super) open: Vec<Open>,
+    pub(super) complete: bool,
+}
+
+/// Why a source gave nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Failed {
+    /// The caller may not read it; it is not part of their work.
+    Denied,
+    Unauthorized,
+    Unavailable,
+}
+
+/// The day the items are derived for and when.
+#[derive(Clone)]
+pub(super) struct Now {
+    /// `YYYY-MM-DD`, UTC.
+    pub(super) today: String,
+    /// Two days ahead: goods due by then are expected.
+    pub(super) soon: String,
+    pub(super) at: String,
+}
+
+fn text(value: &Value, pointer: &str) -> Option<String> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn id(value: &Value, pointer: &str) -> Option<Uuid> {
+    value.pointer(pointer)?.as_str()?.parse().ok()
+}
+
+/// `YYYY-MM-DD` or the date part of an RFC 3339 timestamp.
+fn date(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let day = value.get(..10)?;
+    let bytes = day.as_bytes();
+    (bytes.iter().enumerate().all(|(i, b)| match i {
+        4 | 7 => *b == b'-',
+        _ => b.is_ascii_digit(),
+    }))
+    .then(|| day.to_owned())
+}
+
+struct Draft<'a> {
+    kind: &'a Kind,
+    record: RecordRef,
+    area: Option<String>,
+    params: Vec<(&'static str, String)>,
+    detail: Option<Title>,
+    due: Option<String>,
+    severity: Severity,
+    since: Option<String>,
+}
+
+impl Draft<'_> {
+    fn open(self, now: &Now) -> Open {
+        let params: BTreeMap<String, String> = self
+            .params
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        let mut text = self.kind.text.to_owned();
+        for (name, value) in &params {
+            text = text.replace(&format!("{{{name}}}"), value);
+        }
+        Open {
+            item: WorkItem {
+                id: WorkItem::id_of(self.kind.id, &self.record),
+                kind: self.kind.id.to_owned(),
+                record: self.record,
+                area: self.area.unwrap_or_else(|| self.kind.area.to_owned()),
+                title: Title {
+                    key: format!("task.{}", self.kind.id),
+                    params,
+                    text,
+                },
+                detail: self.detail,
+                due: self.due,
+                severity: self.severity,
+                taken_over_by: None,
+                since: self.since,
+                derived_at: now.at.clone(),
+            },
+            act: self.kind.act,
+        }
+    }
+}
+
+// --- Deriving from owner answers (pure) -------------------------------------------------------
+
+/// New received mail, per the role Documents gives its purpose.
+pub(super) fn mail(page: &Value, now: &Now) -> Option<Found> {
+    let items = page.get("items")?.as_array()?;
+    let mut open = Vec::new();
+    for mail in items {
+        let Some(mail_id) = id(mail, "/id") else {
+            continue;
+        };
+        let subject = text(mail, "/subject").unwrap_or_default();
+        let mut params = vec![
+            ("subject", subject),
+            ("from", text(mail, "/from").unwrap_or_default()),
+        ];
+        if let Some(purpose) = text(mail, "/work/purpose") {
+            params.push(("purpose", purpose));
+        }
+        let high = mail.pointer("/work/priority").and_then(Value::as_str) == Some("high");
+        open.push(
+            Draft {
+                kind: &MAIL,
+                record: RecordRef::new("mail", mail_id, None),
+                area: text(mail, "/work/role"),
+                params,
+                detail: text(mail, "/analysis/summary").map(|summary| Title {
+                    key: "task.mail-summary".to_owned(),
+                    params: BTreeMap::new(),
+                    text: summary,
+                }),
+                due: None,
+                severity: if high {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
+                since: text(mail, "/created_at"),
+            }
+            .open(now),
+        );
+    }
+    // Counts cover the whole company: fewer items than new mails means a cut list.
+    let new: u64 = page
+        .get("counts")?
+        .as_array()?
+        .iter()
+        .filter_map(|count| count.get("new")?.as_u64())
+        .sum();
+    Some(Found {
+        complete: new <= open.len() as u64,
+        open,
+    })
+}
+
+/// Quotation drafts to issue (`issue`) or accepted quotations to convert (`convert`).
+pub(super) fn quotations(items: &[Value], convert: bool, now: &Now) -> Vec<Open> {
+    items
+        .iter()
+        .filter_map(|quotation| {
+            let quotation_id = id(quotation, "/id")?;
+            let customer = text(quotation, "/offer/customer/name").unwrap_or_default();
+            let number = text(quotation, "/quotation_number");
+            let status = quotation.get("status")?.as_str()?;
+            let draft = if convert {
+                if status != "accepted" || quotation.get("conversion").is_some() {
+                    return None;
+                }
+                Draft {
+                    kind: &QUOTATION_CONVERT,
+                    record: RecordRef::new("sales-quotation", quotation_id, number.as_deref()),
+                    area: None,
+                    params: vec![
+                        ("quotation", number.clone().unwrap_or_default()),
+                        ("customer", customer),
+                    ],
+                    detail: None,
+                    due: None,
+                    severity: Severity::Warning,
+                    since: text(quotation, "/decision/decided_at"),
+                }
+            } else {
+                if status != "draft" {
+                    return None;
+                }
+                Draft {
+                    kind: &QUOTATION_ISSUE,
+                    record: RecordRef::new("sales-quotation", quotation_id, None),
+                    area: None,
+                    params: vec![("customer", customer)],
+                    detail: None,
+                    due: None,
+                    severity: Severity::Info,
+                    since: text(quotation, "/created_at"),
+                }
+            };
+            Some(draft.open(now))
+        })
+        .collect()
+}
+
+/// Order cards of the board (record-stage-v1): drafts to confirm, blocked and at-risk orders.
+/// Returns the items and whether the board covered every order and fact.
+pub(super) fn orders(board: &Value, now: &Now) -> Option<(Vec<Open>, bool)> {
+    let cards = board.get("items")?.as_array()?;
+    let complete = board.get("truncated").and_then(Value::as_bool) == Some(false)
+        && board
+            .get("incomplete")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+    let mut open = Vec::new();
+    for card in cards {
+        let Some(record) = card
+            .get("record")
+            .and_then(|record| serde_json::from_value::<RecordRef>(record.clone()).ok())
+        else {
+            continue;
+        };
+        let stage = card
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let severity = card
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let kind = match (stage, severity) {
+            ("received", _) => &ORDER_CONFIRM,
+            (_, "blocked") => &ORDER_BLOCKED,
+            (_, "at_risk") => &ORDER_AT_RISK,
+            _ => continue,
+        };
+        let detail = card
+            .pointer("/reasons/0")
+            .and_then(|reason| serde_json::from_value::<Title>(reason.clone()).ok());
+        let number = record.number.clone().unwrap_or_default();
+        open.push(
+            Draft {
+                kind,
+                params: vec![
+                    ("order", number),
+                    ("customer", text(card, "/title").unwrap_or_default()),
+                ],
+                record,
+                area: None,
+                detail,
+                due: date(text(card, "/due")),
+                severity: match severity {
+                    "blocked" => Severity::Problem,
+                    "at_risk" => Severity::Warning,
+                    _ => Severity::Info,
+                },
+                since: None,
+            }
+            .open(now),
+        );
+    }
+    Some((open, complete))
+}
+
+/// Open purchase orders (issued or partly received): unconfirmed or overdue for purchasing,
+/// goods expected by `now.soon` for the warehouse.
+pub(super) fn purchase_orders(items: &[Value], now: &Now) -> Vec<Open> {
+    let mut open = Vec::new();
+    for order in items {
+        let state = order
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !matches!(state, "issued" | "partly_received") {
+            continue;
+        }
+        let Some(order_id) = id(order, "/purchase_order_id") else {
+            continue;
+        };
+        let number = text(order, "/purchase_order_number");
+        let record = RecordRef::new("order-purchase-order", order_id, number.as_deref());
+        let confirmed = order.get("confirmation").is_some_and(|c| !c.is_null());
+        let due = date(
+            text(order, "/confirmation/delivery_date").or_else(|| text(order, "/expected_date")),
+        );
+        let overdue = order.get("overdue").and_then(Value::as_bool) == Some(true);
+        let params = vec![
+            ("purchase_order", number.clone().unwrap_or_default()),
+            (
+                "supplier",
+                text(order, "/supplier/name").unwrap_or_default(),
+            ),
+        ];
+        let since = text(order, "/issued_at");
+        let draft = |kind, severity| Draft {
+            kind,
+            record: record.clone(),
+            area: None,
+            params: params.clone(),
+            detail: None,
+            due: due.clone(),
+            severity,
+            since: since.clone(),
+        };
+        if overdue {
+            open.push(draft(&PURCHASE_OVERDUE, Severity::Problem).open(now));
+        } else if !confirmed {
+            open.push(draft(&PURCHASE_UNCONFIRMED, Severity::Warning).open(now));
+        }
+        if due.as_deref().is_some_and(|due| due <= now.soon.as_str()) {
+            let severity = if overdue {
+                Severity::Warning
+            } else {
+                Severity::Info
+            };
+            open.push(draft(&RECEIPT, severity).open(now));
+        }
+    }
+    open
+}
+
+/// Supplier invoices waiting for a decision (matched, exception) or approved and overdue.
+pub(super) fn supplier_invoices(items: &[Value], now: &Now) -> Vec<Open> {
+    items
+        .iter()
+        .filter_map(|invoice| {
+            let invoice_id = id(invoice, "/id")?;
+            let status = invoice.get("status")?.as_str()?;
+            let overdue = invoice.get("overdue").and_then(Value::as_bool) == Some(true);
+            let (kind, severity) = match status {
+                "matched" => (&SUPPLIER_INVOICE_CHECK, Severity::Info),
+                "exception" => (&SUPPLIER_INVOICE_CHECK, Severity::Warning),
+                "approved" if overdue => (&SUPPLIER_INVOICE_OVERDUE, Severity::Problem),
+                _ => return None,
+            };
+            let number = text(invoice, "/invoice/number");
+            Some(
+                Draft {
+                    kind,
+                    record: RecordRef::new("supplier-invoice", invoice_id, number.as_deref()),
+                    area: None,
+                    params: vec![
+                        ("invoice", number.clone().unwrap_or_default()),
+                        (
+                            "supplier",
+                            text(invoice, "/invoice/seller/name").unwrap_or_default(),
+                        ),
+                    ],
+                    detail: None,
+                    due: date(text(invoice, "/invoice/due_date")),
+                    severity,
+                    since: None,
+                }
+                .open(now),
+            )
+        })
+        .collect()
+}
+
+/// Overdue customer invoices.
+pub(super) fn sales_invoices(items: &[Value], now: &Now) -> Vec<Open> {
+    items
+        .iter()
+        .filter(|invoice| invoice.get("status").and_then(Value::as_str) == Some("overdue"))
+        .filter_map(|invoice| {
+            let invoice_id = id(invoice, "/invoice_id")?;
+            let number = text(invoice, "/invoice_number");
+            Some(
+                Draft {
+                    kind: &SALES_INVOICE_OVERDUE,
+                    record: RecordRef::new("sales-invoice", invoice_id, number.as_deref()),
+                    area: None,
+                    params: vec![
+                        ("invoice", number.clone().unwrap_or_default()),
+                        ("customer", text(invoice, "/customer").unwrap_or_default()),
+                    ],
+                    detail: None,
+                    due: date(text(invoice, "/due_date")),
+                    severity: Severity::Problem,
+                    since: text(invoice, "/issued_at"),
+                }
+                .open(now),
+            )
+        })
+        .collect()
+}
+
+/// The caller's own assistant proposals waiting for confirmation.
+pub(super) fn proposal(id: Uuid, summary: &str, now: &Now) -> Open {
+    Draft {
+        kind: &PROPOSAL,
+        record: RecordRef::new("workspace-proposal", id, None),
+        area: None,
+        params: vec![("summary", summary.to_owned())],
+        detail: None,
+        due: None,
+        severity: Severity::Info,
+        since: None,
+    }
+    .open(now)
+}
+
+// --- Reading the owners -------------------------------------------------------------------
+
+/// Pages of one owner list: `path` with its filters, the cursor field of the answer and the
+/// parameter that continues it. `complete` is false when more pages remain.
+struct List<'a> {
+    owner: Owner,
+    path: &'a str,
+    next: &'static str,
+    limit: u8,
+    max_pages: u8,
+}
+
+async fn pages(
+    owners: &Owners,
+    list: List<'_>,
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Result<(Vec<Value>, bool), Failed> {
+    let List {
+        owner,
+        path,
+        next,
+        limit,
+        max_pages,
+    } = list;
+    let mut items = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..max_pages {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut target = format!("{path}{separator}limit={limit}");
+        if let Some(after) = &after {
+            target.push_str("&after=");
+            target.push_str(&form_urlencoded::byte_serialize(after.as_bytes()).collect::<String>());
+        }
+        let page = read(owners, owner, &target, scope, bearer).await?;
+        items.extend(
+            page.get("items")
+                .and_then(Value::as_array)
+                .ok_or(Failed::Unavailable)?
+                .iter()
+                .cloned(),
+        );
+        match page.get(next).and_then(Value::as_str) {
+            Some(cursor) => after = Some(cursor.to_owned()),
+            None => return Ok((items, true)),
+        }
+    }
+    Ok((items, false))
+}
+
+async fn read(
+    owners: &Owners,
+    owner: Owner,
+    path: &str,
+    scope: Scope,
+    bearer: &HeaderValue,
+) -> Result<Value, Failed> {
+    if !owners.serves(owner) {
+        return Err(Failed::Unavailable);
+    }
+    match owners.get(owner, path, scope, bearer).await {
+        Ok(Some(value)) => Ok(value),
+        Err(StatusCode::UNAUTHORIZED) => Err(Failed::Unauthorized),
+        Err(StatusCode::FORBIDDEN) => Err(Failed::Denied),
+        _ => Err(Failed::Unavailable),
+    }
+}
+
+/// Reads one source with the caller's token.
+pub(super) async fn read_source(
+    source: &Source,
+    owners: &Owners,
+    scope: Scope,
+    bearer: &HeaderValue,
+    now: &Now,
+) -> Result<Found, Failed> {
+    let (o, s, b) = (owners, scope, bearer);
+    match source.name {
+        "mail" => {
+            let page = read(
+                o,
+                source.owner,
+                "/v1/documents/mail/work?state=new&limit=40",
+                s,
+                b,
+            )
+            .await?;
+            mail(&page, now).ok_or(Failed::Unavailable)
+        }
+        "quotations" => {
+            let (issue, convert) = tokio::join!(
+                pages(
+                    o,
+                    List {
+                        owner: source.owner,
+                        path: "/v1/sales/quotations?pending=issue",
+                        next: "next_after",
+                        limit: 20,
+                        max_pages: 5
+                    },
+                    s,
+                    b
+                ),
+                pages(
+                    o,
+                    List {
+                        owner: source.owner,
+                        path: "/v1/sales/quotations?pending=convert",
+                        next: "next_after",
+                        limit: 20,
+                        max_pages: 5
+                    },
+                    s,
+                    b
+                ),
+            );
+            let ((issue, a), (convert, c)) = (issue?, convert?);
+            let mut open = quotations(&issue, false, now);
+            open.extend(quotations(&convert, true, now));
+            Ok(Found {
+                open,
+                complete: a && c,
+            })
+        }
+        "orders" => {
+            let (received, blocked, at_risk) = tokio::join!(
+                read(
+                    o,
+                    source.owner,
+                    "/v1/sales/board/sales-order?stage=received",
+                    s,
+                    b
+                ),
+                read(
+                    o,
+                    source.owner,
+                    "/v1/sales/board/sales-order?severity=blocked",
+                    s,
+                    b
+                ),
+                read(
+                    o,
+                    source.owner,
+                    "/v1/sales/board/sales-order?severity=at_risk",
+                    s,
+                    b
+                ),
+            );
+            let mut open = Vec::new();
+            let mut complete = true;
+            let mut seen = std::collections::BTreeSet::new();
+            for board in [received?, blocked?, at_risk?] {
+                let (items, whole) = orders(&board, now).ok_or(Failed::Unavailable)?;
+                complete &= whole;
+                open.extend(items.into_iter().filter(|o| seen.insert(o.item.id.clone())));
+            }
+            Ok(Found { open, complete })
+        }
+        "purchase-orders" => {
+            let (issued, partly) = tokio::join!(
+                pages(
+                    o,
+                    List {
+                        owner: source.owner,
+                        path: "/v1/procurement/order-purchase-orders?state=issued",
+                        next: "next_cursor",
+                        limit: 20,
+                        max_pages: 10
+                    },
+                    s,
+                    b
+                ),
+                pages(
+                    o,
+                    List {
+                        owner: source.owner,
+                        path: "/v1/procurement/order-purchase-orders?state=partly_received",
+                        next: "next_cursor",
+                        limit: 20,
+                        max_pages: 10
+                    },
+                    s,
+                    b
+                ),
+            );
+            let ((mut items, a), (partly, c)) = (issued?, partly?);
+            items.extend(partly);
+            Ok(Found {
+                open: purchase_orders(&items, now),
+                complete: a && c,
+            })
+        }
+        "supplier-invoices" => {
+            let (matched, exception, approved) = tokio::join!(
+                pages(
+                    o,
+                    List {
+                        owner: source.owner,
+                        path: "/v1/procurement/supplier-invoices?status=matched",
+                        next: "next_cursor",
+                        limit: 10,
+                        max_pages: 5
+                    },
+                    s,
+                    b
+                ),
+                pages(
+                    o,
+                    List {
+                        owner: source.owner,
+                        path: "/v1/procurement/supplier-invoices?status=exception",
+                        next: "next_cursor",
+                        limit: 10,
+                        max_pages: 5
+                    },
+                    s,
+                    b
+                ),
+                pages(
+                    o,
+                    List {
+                        owner: source.owner,
+                        path: "/v1/procurement/supplier-invoices?status=approved",
+                        next: "next_cursor",
+                        limit: 10,
+                        max_pages: 5
+                    },
+                    s,
+                    b
+                ),
+            );
+            let ((mut items, a), (exception, c), (approved, d)) = (matched?, exception?, approved?);
+            items.extend(exception);
+            items.extend(approved);
+            Ok(Found {
+                open: supplier_invoices(&items, now),
+                complete: a && c && d,
+            })
+        }
+        "sales-invoices" => {
+            let (items, complete) = pages(
+                o,
+                List {
+                    owner: source.owner,
+                    path: "/v1/sales/invoices?overdue=true",
+                    next: "next_after",
+                    limit: 50,
+                    max_pages: 4,
+                },
+                s,
+                b,
+            )
+            .await?;
+            Ok(Found {
+                open: sales_invoices(&items, now),
+                complete,
+            })
+        }
+        _ => Err(Failed::Unavailable),
+    }
+}

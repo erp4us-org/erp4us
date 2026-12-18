@@ -7,6 +7,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 pub mod stage;
+pub mod task;
 
 /// A record somewhere in erp4us, e.g. `sales-order` / id / `SO-00000012`. Kinds use the names
 /// Documents already uses for links (`sales-order`, `sales-quotation`, `sales-invoice`,

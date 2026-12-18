@@ -550,6 +550,11 @@ impl Access {
         }
     }
 
+    /// The company's members with their roles, without accounts (no Keycloak read).
+    pub(crate) async fn members(&self, scope: Scope) -> Result<Vec<Member>, Refusal> {
+        self.store.members(scope).await.map_err(|_| unavailable())
+    }
+
     pub(crate) async fn roles(&self, scope: Scope) -> Result<Vec<RoleView>, Refusal> {
         Ok(self.state(scope).await?.1)
     }

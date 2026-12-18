@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Work item",
+  "description": "An open step of a record that needs a person. Items are derived from the records on every read and disappear by themselves once the step is done in the system. The area (a role) owns an item; a person may only take it over, and it stays visible to the area. Readers must accept new kinds and properties (show title.text for an unknown key).",
+  "$ref": "#/$defs/WorkItem",
+  "$defs": {
+    "Severity": { "type": "string", "enum": ["info", "warning", "problem"] },
+    "TakenOver": {
+      "type": "object",
+      "required": ["id", "at"],
+      "properties": {
+        "id": { "description": "The user (actor) id.", "type": "string" },
+        "name": { "description": "The display name the token had when taking over.", "type": "string" },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "WorkItem": {
+      "type": "object",
+      "required": ["id", "kind", "record", "area", "title", "severity", "derived_at"],
+      "properties": {
+        "id": { "description": "<kind>:<record id>, stable while the step is open.", "type": "string" },
+        "kind": {
+          "description": "The step, e.g. mail-new, quotation-issue, quotation-convert, sales-order-confirm, sales-order-blocked, sales-order-at-risk, purchase-order-unconfirmed, purchase-order-overdue, goods-receipt-expected, supplier-invoice-check, supplier-invoice-overdue, sales-invoice-overdue, assistant-proposal.",
+          "type": "string"
+        },
+        "record": { "$ref": "record-timeline-v1.json#/$defs/RecordRef" },
+        "area": { "description": "The role whose area owns the item, e.g. purchasing; personal for the person's own (assistant proposals).", "type": "string" },
+        "title": { "description": "key is task.<kind>; params fill it; text is the English fallback.", "$ref": "#/$defs/Title" },
+        "detail": { "description": "A second line, e.g. the reason an order is blocked (record-stage-v1 reason key) or a mail summary.", "$ref": "#/$defs/Title" },
+        "due": { "type": "string", "format": "date" },
+        "severity": { "$ref": "#/$defs/Severity" },
+        "taken_over_by": { "$ref": "#/$defs/TakenOver" },
+        "since": { "description": "Since when the work is open, when the record says so.", "type": "string", "format": "date-time" },
+        "derived_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "Title": {
+      "type": "object",
+      "required": ["key", "params", "text"],
+      "properties": {
+        "key": { "type": "string" },
+        "params": { "type": "object", "additionalProperties": { "type": "string" } },
+        "text": { "type": "string" }
+      }
+    }
+  }
+}

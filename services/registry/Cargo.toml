@@ -14,6 +14,7 @@ erp4us-identity.workspace = true
 erp4us-messaging.workspace = true
 erp4us-model-adapter = { version = "=0.1.0", path = "../../crates/erp4us-model-adapter" }
 erp4us-notifications.workspace = true
+erp4us-record-file.workspace = true
 erp4us-owner-http = { workspace = true, features = ["problem"] }
 erp4us-service-runtime.workspace = true
 erp4us-values.workspace = true
