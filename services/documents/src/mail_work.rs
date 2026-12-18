@@ -899,6 +899,7 @@ pub(crate) async fn background(app: &App, mailbox: &Mailbox) {
     if let Some(intake) = &app.mail.intake {
         hand_over_invoices(app, mailbox, intake).await;
     }
+    crate::mail_analysis::run(app, mailbox).await;
 }
 
 async fn move_deleted(app: &App, mailbox: &Mailbox) -> Result<(), &'static str> {

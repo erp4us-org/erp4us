@@ -174,6 +174,9 @@ pub(crate) struct MailRecord {
     /// Unpublished and published events of this mail.
     #[serde(default)]
     pub(crate) events: Vec<crate::mail_events::OutboxEvent>,
+    /// Received mail: its type, step, suggested priority and summary.
+    #[serde(default)]
+    pub(crate) analysis: Option<crate::mail_analysis::Analysis>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -269,6 +272,8 @@ pub(crate) struct MailView {
     trash: Option<crate::mail_work::TrashView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     handoffs: Vec<crate::mail_work::HandoffView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis: Option<crate::mail_analysis::AnalysisView>,
 }
 
 impl From<&MailRecord> for MailView {
@@ -320,6 +325,9 @@ impl From<&MailRecord> for MailView {
                 .iter()
                 .map(crate::mail_work::HandoffView::from)
                 .collect(),
+            analysis: record.analysis.as_ref().map(|analysis| {
+                crate::mail_analysis::AnalysisView::new(analysis, &record.references)
+            }),
         }
     }
 }
@@ -336,6 +344,10 @@ pub(crate) struct Mail {
     senders: Collection<Document>,
     /// Procurement's supplier invoice intake for received e-invoices; `None` keeps them with the mail.
     pub(crate) intake: Option<Arc<crate::mail_work::Intake>>,
+    /// The model that analyses received mail; `None` sorts by rules only.
+    pub(crate) analyzer: Option<Arc<crate::mail_analysis::Analyzer>>,
+    /// Tokens the mail analysis used per month.
+    pub(crate) usage: Collection<Document>,
 }
 
 fn index(keys: Document, unique: bool, name: &str, partial: Option<Document>) -> IndexModel {
@@ -414,6 +426,18 @@ impl Mail {
                     Some(doc! { "work.state": { "$type": "string" } }),
                 ),
                 index(
+                    doc! { "analysis.model_state": 1, "created_at": 1 },
+                    false,
+                    "mail_analysis_v1",
+                    Some(doc! { "analysis.model_state": "pending" }),
+                ),
+                index(
+                    scope(doc! { "analysis.customer_order_number": 1, "created_at": -1 }),
+                    false,
+                    "mail_customer_order_v1",
+                    Some(doc! { "analysis.customer_order_number": { "$type": "string" } }),
+                ),
+                index(
                     doc! { "events.pending": 1, "created_at": 1 },
                     false,
                     "mail_outbox_v1",
@@ -431,6 +455,8 @@ impl Mail {
             status: database.collection("mailbox_status"),
             senders: database.collection("mail_senders"),
             intake: None,
+            analyzer: None,
+            usage: database.collection("mail_analysis_usage"),
         })
     }
 
@@ -1154,14 +1180,20 @@ pub(crate) fn reference_keys(
     keys
 }
 
-/// The purpose that has a received mail: from its records first, then an e-invoice, then its
-/// mailbox.
-fn work_purpose(references: &[MailReference], e_invoice: bool, mailbox: &[Purpose]) -> Purpose {
+/// The purpose that has a received mail: from its records first, then an e-invoice, then the
+/// type the model found, then its mailbox.
+pub(crate) fn work_purpose(
+    references: &[MailReference],
+    e_invoice: bool,
+    mailbox: &[Purpose],
+    analysed: Option<crate::mail_analysis::MailType>,
+) -> Purpose {
     references
         .iter()
         .filter(|reference| reference.kind != "partner")
         .find_map(|reference| mail_match::purpose_of_kind(&reference.kind))
         .or(e_invoice.then_some(Purpose::InvoicesIn))
+        .or_else(|| analysed.and_then(|kind| kind.purpose(references)))
         .unwrap_or_else(|| mail_match::purpose_of_mailbox(mailbox))
 }
 
@@ -1186,8 +1218,30 @@ async fn insert_inbound(app: &App, mailbox: &Mailbox, mail: Received) -> Result<
     let work = Work {
         state: WorkState::New,
         priority: mail_match::priority(&headers.subject, headers.bulk),
-        purpose: work_purpose(&matched.references, e_invoice, &mailbox.purposes),
+        purpose: work_purpose(&matched.references, e_invoice, &mailbox.purposes, None),
     };
+    let analysis = crate::mail_analysis::at_intake(
+        &crate::mail_analysis::Facts {
+            subject: &headers.subject,
+            text: &headers.text,
+            file_names: mail
+                .attachments
+                .iter()
+                .map(|attachment| attachment.file_name.as_str())
+                .collect(),
+            references: &matched.references,
+            e_invoice,
+            bulk: headers.bulk,
+            has_pdf: mail
+                .attachments
+                .iter()
+                .any(|attachment| attachment.kind.as_deref() == Some("pdf")),
+            purposes: &mailbox.purposes,
+        },
+        work.priority,
+        mail.state == SKIPPED,
+        app.mail.analyzer.is_some(),
+    );
     let mut history = vec![HistoryEntry::system(
         "received",
         Some(format!("mailbox {}", mailbox.id)),
@@ -1255,6 +1309,7 @@ async fn insert_inbound(app: &App, mailbox: &Mailbox, mail: Received) -> Result<
         trash: None,
         handoffs: crate::mail_work::handoffs_for(&mail.attachments, &mailbox.purposes),
         events: Vec::new(),
+        analysis: Some(analysis),
     };
     let mut record = record;
     record.events = crate::mail_work::intake_events(&record);
@@ -1365,6 +1420,8 @@ pub(crate) struct ListQuery {
     reference: Option<String>,
     /// Mail naming one of our record numbers, e.g. PO-00000007; with `reference`, either.
     number: Option<String>,
+    /// Received mail whose analysis found this customer order number.
+    customer_order: Option<String>,
     /// Also mail deleted in erp4us, for the administrator's full list.
     include_deleted: Option<bool>,
     before: Option<String>,
@@ -1427,6 +1484,17 @@ pub(crate) async fn list(
     }
     if !keys.is_empty() {
         filter.insert("reference_keys", doc! { "$in": keys });
+    }
+    if let Some(number) = query.customer_order.as_deref() {
+        let number = number.trim().to_ascii_uppercase();
+        if !(3..=40).contains(&number.len())
+            || !number
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-/._".contains(&byte))
+        {
+            return Err(invalid("customer_order must be an order number"));
+        }
+        filter.insert("analysis.customer_order_number", number);
     }
     if let Some(before) = query.before.as_deref() {
         let before = DateTime::parse_rfc3339_str(before)
@@ -1953,6 +2021,7 @@ pub(crate) async fn send(
         trash: None,
         handoffs: Vec::new(),
         events: Vec::new(),
+        analysis: None,
     };
     match app.mail.messages.insert_one(&record).await {
         Ok(_) => {}
