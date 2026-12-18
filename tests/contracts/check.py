@@ -2714,6 +2714,12 @@ timeline.validate(order_file)
 assert [entry["at"] for entry in order_file["entries"]] == sorted(
     (entry["at"] for entry in order_file["entries"]), reverse=True)
 assert not timeline.is_valid({**order_file, "entries": [{**order_file["entries"][0], "severity": "bad"}]})
+board = validator("record-stage-v1.json")
+order_board = load(ROOT / "examples/sales/order-board-v1.json")
+board.validate(order_board)
+stage_ids = [column["id"] for column in order_board["columns"]]
+assert all(item["stage"] in stage_ids for item in order_board["items"])
+assert not board.is_valid({**order_board, "items": [{**order_board["items"][0], "severity": "late"}]})
 for path in ("sales-v1.yaml", "procurement-v1.yaml", "documents-v1.yaml"):
     validate_url((ROOT / "openapi" / path).as_uri())
 

@@ -289,6 +289,27 @@ impl Store {
             .await
     }
 
+    /// The invoices of these orders with their payments, for the order board.
+    pub(crate) async fn invoices_of_orders(
+        &self,
+        scope: Scope,
+        orders: &[Uuid],
+    ) -> Result<Vec<SavedInvoice>, Error> {
+        if orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = scoped(scope);
+        let ids: Vec<String> = orders.iter().map(Uuid::to_string).collect();
+        query.insert("invoice.order_id", doc! {"$in": ids});
+        self.invoices()
+            .find(query)
+            .limit(5000)
+            .max_time(std::time::Duration::from_secs(4))
+            .await?
+            .try_collect()
+            .await
+    }
+
     pub(crate) async fn outstanding(
         &self,
         scope: Scope,

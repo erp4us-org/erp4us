@@ -1,10 +1,12 @@
-//! The generic shapes of a record file, starting with the timeline of a record (`Timeline`).
-//! Nothing here knows about orders; every service maps its own records into these shapes and
-//! serves them.
+//! The generic shapes of a record file: the timeline of a record (`Timeline`) and, for boards
+//! and the process bar, the stage it is in (`stage`). Nothing here knows about orders; every
+//! service maps its own records into these shapes and serves them.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
+
+pub mod stage;
 
 /// A record somewhere in erp4us, e.g. `sales-order` / id / `SO-00000012`. Kinds use the names
 /// Documents already uses for links (`sales-order`, `sales-quotation`, `sales-invoice`,

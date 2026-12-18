@@ -861,6 +861,66 @@ paths:
         '403': { description: Missing exact permission in this scope }
         '404': { description: No matching order in this organization }
         '503': { description: Storage unavailable }
+  /v1/sales/board/{kind}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: kind, required: true, schema: { type: string, enum: [sales-order] } }
+    get:
+      operationId: getSalesOrderBoard
+      description: >
+        Requires sales.order.read. The order board: every order that is not cancelled (newest
+        300) in its stage of the company's order process, with columns and counts in process
+        order, a severity summary and one card per order (customer, value, due date, progress,
+        severity with reasons, path of the order file). Stages: received (draft), procurement
+        (confirmed, not every part reserved), shipment (ready or partly shipped), invoicing,
+        payment, done. Before anything ships, Procurement's availability and purchase orders
+        for the order are read with the caller's token (procurement.purchase-order.read and
+        inventory.reservation.read): a part neither reserved nor ordered blocks the order; a
+        purchase order due after the delivery date, an overdue purchase order, a passed
+        delivery date or an overdue invoice put it at risk. Facts that cannot be read are
+        named in incomplete. Columns and summary count the orders matching customer_id and the
+        due range; stage and severity select the cards. Reads never write.
+      parameters:
+        - { in: query, name: stage, schema: { type: string, enum: [received, procurement, shipment, invoicing, payment, done] } }
+        - { in: query, name: severity, schema: { type: string, enum: [ok, at_risk, blocked] } }
+        - { in: query, name: customer_id, schema: { type: string, format: uuid } }
+        - { in: query, name: due_from, schema: { type: string, format: date } }
+        - { in: query, name: due_to, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: The board
+          content:
+            application/json:
+              schema: { $ref: '../schemas/record-stage-v1.json' }
+        '400': { description: Invalid scope or filter }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
+        '404': { description: Unknown kind }
+        '503': { description: Storage unavailable }
+  /v1/sales/stage/{kind}/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { in: path, name: kind, required: true, schema: { type: string, enum: [sales-order] } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
+    get:
+      operationId: getSalesOrderStage
+      description: >
+        Requires sales.order.read. One order's card as on the board, with the stages of the
+        process, for the process bar of the order file. A cancelled order is in no stage (409).
+      responses:
+        '200':
+          description: The order's stage
+          content:
+            application/json:
+              schema: { $ref: '../schemas/record-stage-v1.json#/$defs/OneStage' }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing exact permission in this scope }
+        '404': { description: Unknown kind or no matching order in this organization }
+        '409': { description: The order is cancelled }
+        '503': { description: Storage unavailable }
   /v1/sales/timeline/{kind}/{id}:
     parameters:
       - $ref: '#/components/parameters/Tenant'

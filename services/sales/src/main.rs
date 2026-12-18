@@ -11,6 +11,7 @@ mod order;
 mod preview;
 mod quotation;
 mod shipment;
+mod stage;
 mod store;
 mod timeline;
 
@@ -378,6 +379,7 @@ async fn serve() -> io::Result<()> {
         .merge(assistant_tools::router())
         .merge(shipment::router())
         .merge(timeline::router())
+        .merge(stage::router())
         .route("/v1/sales/order-directory", get(directory::list))
         .route(
             "/v1/sales/order-directory/combined",
