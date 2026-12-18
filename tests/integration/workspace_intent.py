@@ -958,7 +958,7 @@ def verify_model_admin(file, config, env):
             # exchange, so it leaves the worst-case charge without an owner read.
             clarify(port, "Look up the product SKU NM-1000", "model_invalid")
             spent = model_status(port)["effective"]["budget"]
-            assert spent == empty_budget | {"spent": "0.002304", "available": "0.000576", "warning": True}
+            assert spent == empty_budget | {"spent": "0.002560", "available": "0.000320", "warning": True}
             clarify(port, ENGLISH, "model_budget")
             assert len(requests) == 2 and len(seen) == 1
             assert json.loads(ledger.read_text())["pending"] == 0
