@@ -30,9 +30,9 @@ pub(super) type Live = Metered<OpenAiProvider>;
 
 const BUDGET: CallBudget = CallBudget {
     max_input_bytes: 4096,
-    max_output_bytes: 512,
+    max_output_bytes: 2048,
     max_input_tokens: 2048,
-    max_output_tokens: 128,
+    max_output_tokens: 256,
 };
 const ASSISTANT_INPUT_TOKEN_CEILING: u32 = 131_072;
 const DEADLINE: Duration = Duration::from_secs(2);

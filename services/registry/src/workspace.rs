@@ -22,6 +22,7 @@ use axum::{
 use erp4us_identity::{Auth, Denial, Scope};
 use intent::{
     Catalog, Clarification, Intent, MAX_ASSISTANT_QUESTION_BYTES, MAX_QUESTION_BYTES, Parse,
+    PartnerRole,
 };
 use owner::{ArticleRanking, Missing, Observation, Owners, PlannedPurchaseLine};
 use serde::{Deserialize, Serialize};
@@ -189,13 +190,32 @@ fn clarify(reason: Clarification) -> Json<ResultBody> {
     })
 }
 
-/// An assistant clarification that names what the person can ask instead.
-fn clarify_assistant(reason: Clarification, typed: &[assistant::Offered]) -> Json<ResultBody> {
+/// An assistant clarification that names what the person can ask instead: related exact
+/// questions in their language, or none.
+fn clarify_assistant(
+    reason: Clarification,
+    typed: &[assistant::Offered],
+    question: &str,
+    language: assistant::Language,
+) -> Json<ResultBody> {
     Json(ResultBody::Clarification {
         reason,
         message: None,
         capabilities: assistant::capabilities(typed),
-        examples: assistant::lookup_examples(typed),
+        examples: assistant::lookup_examples(typed, question, language),
+    })
+}
+
+/// An empty plain search in the assistant, as a sentence that says what was searched.
+fn nothing_found(
+    searched: assistant::Searched,
+    text: &str,
+    evidence: String,
+    language: assistant::Language,
+) -> Json<ResultBody> {
+    Json(ResultBody::AssistantAnswer {
+        source: Source::Deterministic,
+        answer: Box::new(assistant::nothing_found(searched, text, evidence, language)),
     })
 }
 
@@ -364,6 +384,7 @@ async fn evaluate_goal(
         .ok_or(StatusCode::UNAUTHORIZED)?
         .clone();
     bearer.set_sensitive(true);
+    let accept_language = request.headers().get(header::ACCEPT_LANGUAGE).cloned();
     let goal = Goal::extract(request).await?;
     if matches!(
         goal.mode,
@@ -406,6 +427,7 @@ async fn evaluate_goal(
     }
     let assistant_mode = matches!(goal.mode, Some(GoalMode::AssistantV1));
     let question = goal.text.trim();
+    let language = assistant::Language::preferred(accept_language.as_ref(), question);
     let longest = if assistant_mode {
         MAX_ASSISTANT_QUESTION_BYTES
     } else {
@@ -503,7 +525,12 @@ async fn evaluate_goal(
         };
         let previous = workspace.memory.recall(grants.scope, session);
         if lookup.follows_up() && previous.is_none() {
-            return Ok(clarify_assistant(Clarification::FollowUp, &typed));
+            return Ok(clarify_assistant(
+                Clarification::FollowUp,
+                &typed,
+                question,
+                language,
+            ));
         }
         let kept = lookup.kept();
         return match assistant::answer_lookup(
@@ -527,7 +554,7 @@ async fn evaluate_goal(
                     answer: Box::new(answer),
                 }))
             }
-            Err(reason) => Ok(clarify_assistant(reason, &typed)),
+            Err(reason) => Ok(clarify_assistant(reason, &typed, question, language)),
         };
     }
     // Clear process questions are answered from owner facts without a model.
@@ -596,7 +623,7 @@ async fn evaluate_goal(
                     Parse::Clarify(Clarification::Warehouse)
                 } else {
                     return assistant_goal(
-                        &workspace, &grants, &goal, question, warehouse, &bearer, &progress,
+                        &workspace, &grants, &goal, language, warehouse, &bearer, &progress,
                     )
                     .await;
                 }
@@ -646,6 +673,14 @@ async fn evaluate_goal(
             .owners
             .search_articles(text, ArticleRanking::ExactSkuFirst, grants.scope, &bearer)
             .await?;
+        if assistant_mode && result.2 {
+            return Ok(nothing_found(
+                assistant::Searched::Articles,
+                text,
+                result.0,
+                language,
+            ));
+        }
         return Ok(Json(ranked_result(result)));
     }
     if let Intent::Partner(role, text) = &intent {
@@ -656,6 +691,13 @@ async fn evaluate_goal(
             .owners
             .search_partners(*role, text, grants.scope, &bearer)
             .await?;
+        if assistant_mode && result.2 {
+            let searched = match role {
+                PartnerRole::Customer => assistant::Searched::Customers,
+                PartnerRole::Supplier => assistant::Searched::Suppliers,
+            };
+            return Ok(nothing_found(searched, text, result.0, language));
+        }
         return Ok(Json(ranked_result(result)));
     }
     if let Intent::SavedQuotes = intent {
@@ -728,11 +770,12 @@ async fn assistant_goal(
     workspace: &Workspace,
     grants: &Grants,
     goal: &Goal,
-    question: &str,
+    language: assistant::Language,
     warehouse: Option<Uuid>,
     bearer: &HeaderValue,
     progress: &events::Progress,
 ) -> Result<Json<ResultBody>, StatusCode> {
+    let question = goal.text.trim();
     let session = goal.session()?;
     let shortage = goal
         .shortage_context
@@ -747,7 +790,12 @@ async fn assistant_goal(
         .transpose()?;
     let typed = typed_tools(workspace, grants, bearer).await;
     if !goal.allow_model {
-        return Ok(clarify_assistant(Clarification::ModelDisabled, &typed));
+        return Ok(clarify_assistant(
+            Clarification::ModelDisabled,
+            &typed,
+            question,
+            language,
+        ));
     }
     let previous = workspace.memory.recall(grants.scope, session);
     let managed;
@@ -772,6 +820,7 @@ async fn assistant_goal(
     let request = assistant::Request {
         progress,
         question,
+        language,
         scope: grants.scope,
         session,
         effort: goal.effort.unwrap_or_default(),
@@ -800,9 +849,11 @@ async fn assistant_goal(
             reason: Clarification::ModelInvalid,
             message: Some(message),
             capabilities: assistant::capabilities(&typed),
-            examples: assistant::lookup_examples(&typed),
+            examples: assistant::lookup_examples(&typed, question, language),
         })),
-        Err(assistant::Stop::Clarify(reason)) => Ok(clarify_assistant(reason, &typed)),
+        Err(assistant::Stop::Clarify(reason)) => {
+            Ok(clarify_assistant(reason, &typed, question, language))
+        }
         Err(assistant::Stop::Status(status)) => Err(status),
     }
 }

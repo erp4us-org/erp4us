@@ -147,8 +147,9 @@ pub(super) async fn run(
     Ok(table)
 }
 
-/// The model's description of one tool: name, arguments and what it returns.
-pub(super) fn describe(tool: &Offered) -> String {
+/// The model's description of one tool: name, arguments and what it returns. A brief one
+/// leaves out argument descriptions and columns, for a model with a small context.
+pub(super) fn describe(tool: &Offered, brief: bool) -> String {
     let parameters: Vec<String> = tool
         .spec
         .parameters
@@ -169,8 +170,11 @@ pub(super) fn describe(tool: &Offered) -> String {
                 text.push_str(": ");
                 text.push_str(&param.choices.join("|"));
             }
-            text.push_str("): ");
-            text.push_str(&param.description);
+            text.push(')');
+            if !brief {
+                text.push_str(": ");
+                text.push_str(&param.description);
+            }
             text
         })
         .collect();
@@ -180,6 +184,18 @@ pub(super) fn describe(tool: &Offered) -> String {
         .iter()
         .map(|column| column.key.as_str())
         .collect();
+    if brief {
+        return format!(
+            "{}: {} Arguments: {}.",
+            tool.spec.name,
+            tool.spec.description,
+            if parameters.is_empty() {
+                "none".to_owned()
+            } else {
+                parameters.join("; ")
+            },
+        );
+    }
     format!(
         "{} ({}): {} Arguments: {}. Returns a table of {} rows with {}.",
         tool.spec.name,

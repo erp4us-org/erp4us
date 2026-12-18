@@ -1272,6 +1272,13 @@ pub(super) fn compact(value: &Value) -> (Value, bool) {
     (Value::Null, true)
 }
 
+/// A compacted result with at most `items` entries in each list, and whether anything was cut.
+pub(super) fn narrow(value: &Value, items: usize) -> (Value, bool) {
+    let mut cut = false;
+    let narrowed = shrink(value, items, 0, &mut cut);
+    (narrowed, cut)
+}
+
 fn shrink(value: &Value, items: usize, depth: usize, cut: &mut bool) -> Value {
     match value {
         Value::String(text) if text.chars().count() > MAX_TEXT_CHARS => {

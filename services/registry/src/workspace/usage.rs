@@ -545,6 +545,25 @@ impl Drop for PendingCharge {
     }
 }
 
+/// Chat template overhead of one call, in tokens.
+const TEMPLATE_TOKENS: u64 = 64;
+
+/// The most input tokens this request can use. Assistant chats are bounded by their own
+/// size, since their configured context can be large; the fast route's fixed small budget
+/// and embeddings keep reserving it whole.
+fn input_bound(request: &ModelRequest<'_>, budget: CallBudget) -> u32 {
+    let ModelRequest::Chat { system, user } = request else {
+        return budget.max_input_tokens;
+    };
+    let bytes = system.len() + user.len();
+    let bound = u64::try_from(bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(TEMPLATE_TOKENS);
+    u32::try_from(bound).map_or(budget.max_input_tokens, |bound| {
+        bound.min(budget.max_input_tokens)
+    })
+}
+
 impl<P: ModelProvider + Sync> ModelProvider for Metered<P> {
     fn descriptor(&self) -> ModelDescriptor<'_> {
         self.inner.descriptor()
@@ -563,9 +582,12 @@ impl<P: ModelProvider + Sync> ModelProvider for Metered<P> {
             ModelRequest::Embed { .. } => 0,
             _ => budget.max_output_tokens,
         };
+        // Reserve what this call can cost, not what the largest possible prompt could: a
+        // token is at least one byte, so the request's bytes plus the chat template bound
+        // its input tokens. The provider's reported usage settles the charge.
         let worst = self
             .cost
-            .charge(budget.max_input_tokens, output_tokens)
+            .charge(input_bound(&request, budget), output_tokens)
             .ok_or(ProviderError::BudgetExceeded)?;
         let pending = PendingCharge::reserve(self.ledger.clone(), worst)
             .await

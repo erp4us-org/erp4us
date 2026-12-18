@@ -283,7 +283,27 @@ const FIXED: &[(&str, Question, Language)] = &[
         Language::German,
     ),
     (
+        "was ist heute zu tun",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was gibt es heute zu tun",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was muss ich heute tun",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
         "what needs my attention today",
+        Question::AttentionToday,
+        Language::English,
+    ),
+    (
+        "what do i need to do today",
         Question::AttentionToday,
         Language::English,
     ),
@@ -443,68 +463,206 @@ const IN_STOCK_EN: &[&str] = &[
     "which of them are in stock",
 ];
 
-/// Example questions for the person, for each tool the caller may run.
-pub(in crate::workspace) fn examples(offered: &[Offered]) -> Vec<&'static str> {
-    let has = |name: &str| typed::find(offered, name).is_some();
-    let mut examples = Vec::new();
-    if has("bom_where_used") {
-        examples.extend([
-            "Welche Artikel enthalten NM-1000?",
-            "Which articles contain NM-1000?",
-        ]);
-    }
-    if has("article_search") {
-        examples.extend(["Welcher ist der billigste?", "Which is the cheapest?"]);
-    }
-    if has("article_stock") {
-        examples.extend(["Nur die mit Bestand", "Only those in stock"]);
-    }
-    if has("bin_usage") {
-        examples.extend([
-            "Haben wir noch Platz im Lager?",
-            "Do we still have room in the warehouse?",
-        ]);
-    }
-    if has("article_prices") {
-        examples.extend([
-            "Was kostet NM-1000 bei welchem Lieferanten?",
-            "What does NM-1000 cost at which supplier?",
-        ]);
-    }
-    if has("bom_components") {
-        examples.extend(["Woraus besteht NM-1000?", "What is NM-1000 made of?"]);
-    }
-    if has(attention::TOOL) {
-        examples.extend(["Was steht heute an?", "What needs my attention today?"]);
-    }
-    if has("open_po_lines") {
-        examples.extend(["Was kommt morgen?", "When do the motors arrive?"]);
-    }
-    if has("open_invoices") {
-        examples.extend(["Welche Rechnungen sind offen?", "Which invoices are open?"]);
-    }
-    if has("overdue_invoices") {
-        examples.extend(["Überfällige Rechnungen", "Overdue invoices"]);
-    }
-    if has("monthly_revenue") {
-        examples.extend(["Umsatz diesen Monat", "Revenue this month"]);
-    }
-    if has("top_customers") {
-        examples.extend([
-            "Wer sind unsere besten Kunden?",
-            "Who are our top customers?",
-        ]);
-    }
-    if has("active_users") {
-        examples.extend([
-            "Wie viele Benutzer haben wir?",
-            "How many users do we have?",
-        ]);
-    }
-    if has("ai_spend") {
-        examples.extend(["Was hat die KI gekostet?", "How much have we spent on AI?"]);
-    }
-    examples
+/// An exact question the person can ask, in both languages, with the word stems that make
+/// it relevant to what they asked.
+struct Example {
+    tool: &'static str,
+    german: &'static str,
+    english: &'static str,
+    topics: &'static [&'static str],
+}
+
+const EXAMPLES: &[Example] = &[
+    Example {
+        tool: "bom_where_used",
+        german: "Welche Artikel enthalten NM-1000?",
+        english: "Which articles contain NM-1000?",
+        topics: &[
+            "enthält", "enthalt", "contain", "verwend", "verbau", "used", "stückl", "baugrupp",
+            "assembl",
+        ],
+    },
+    Example {
+        tool: "bom_components",
+        german: "Woraus besteht NM-1000?",
+        english: "What is NM-1000 made of?",
+        topics: &[
+            "besteht",
+            "stückl",
+            "bestandt",
+            "komponent",
+            "component",
+            "made",
+            "consist",
+            "bill",
+        ],
+    },
+    Example {
+        tool: "article_prices",
+        german: "Was kostet NM-1000 bei welchem Lieferanten?",
+        english: "What does NM-1000 cost at which supplier?",
+        topics: &[
+            "kost", "preis", "price", "cost", "teuer", "billig", "günstig", "cheap",
+        ],
+    },
+    Example {
+        tool: "bin_usage",
+        german: "Haben wir noch Platz im Lager?",
+        english: "Do we still have room in the warehouse?",
+        topics: &[
+            "platz",
+            "lagerplatz",
+            "voll",
+            "room",
+            "space",
+            "full",
+            "bin",
+            "warehouse",
+        ],
+    },
+    Example {
+        tool: attention::TOOL,
+        german: "Was steht heute an?",
+        english: "What needs my attention today?",
+        topics: &[
+            "heute",
+            "today",
+            "aufgab",
+            "todo",
+            "wichtig",
+            "attention",
+            "überfällig",
+            "overdue",
+            "bestellung",
+            "purchase",
+        ],
+    },
+    Example {
+        tool: "open_po_lines",
+        german: "Was kommt morgen?",
+        english: "What arrives tomorrow?",
+        topics: &[
+            "morgen",
+            "tomorrow",
+            "liefer",
+            "arriv",
+            "kommt",
+            "kommen",
+            "wareneingang",
+            "bestellung",
+            "purchase",
+        ],
+    },
+    Example {
+        tool: "open_quotations",
+        german: "Welche Angebote sind offen?",
+        english: "Which quotations are open?",
+        topics: &["angebot", "quot", "offer"],
+    },
+    Example {
+        tool: "open_invoices",
+        german: "Welche Rechnungen sind offen?",
+        english: "Which invoices are open?",
+        topics: &["rechnung", "invoice", "zahlung", "payment", "forderung"],
+    },
+    Example {
+        tool: "overdue_invoices",
+        german: "Überfällige Rechnungen",
+        english: "Overdue invoices",
+        topics: &[
+            "rechnung",
+            "invoice",
+            "überfällig",
+            "overdue",
+            "mahn",
+            "zahlung",
+            "payment",
+        ],
+    },
+    Example {
+        tool: "monthly_revenue",
+        german: "Umsatz diesen Monat",
+        english: "Revenue this month",
+        topics: &[
+            "umsatz", "revenue", "monat", "month", "verkauf", "sales", "erlös",
+        ],
+    },
+    Example {
+        tool: "top_customers",
+        german: "Wer sind unsere besten Kunden?",
+        english: "Who are our top customers?",
+        topics: &[
+            "kunde", "kunden", "customer", "umsatz", "revenue", "beste", "best", "top",
+        ],
+    },
+    Example {
+        tool: "active_users",
+        german: "Wie viele Benutzer haben wir?",
+        english: "How many users do we have?",
+        topics: &[
+            "benutzer",
+            "nutzer",
+            "user",
+            "konto",
+            "account",
+            "mitarbeit",
+        ],
+    },
+    Example {
+        tool: "ai_spend",
+        german: "Was hat die KI gekostet?",
+        english: "How much have we spent on AI?",
+        topics: &[
+            "ki",
+            "ai",
+            "assistent",
+            "assistant",
+            "modell",
+            "model",
+            "budget",
+        ],
+    },
+];
+
+/// Exact questions the caller may ask instead, in the person's language, about the same
+/// topic as their question. None when nothing relates to it: a list of unrelated questions
+/// does not help.
+pub(in crate::workspace) fn examples(
+    offered: &[Offered],
+    question: &str,
+    language: Language,
+) -> Vec<&'static str> {
+    // A follow-up without an earlier list needs a question that makes one.
+    let question = if recognize(question).is_some_and(|lookup| lookup.follows_up()) {
+        "enthalten"
+    } else {
+        question
+    };
+    let words: Vec<String> = question
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let relevant = |topic: &&str| {
+        words.iter().any(|word| {
+            if topic.chars().count() <= 3 {
+                word == topic
+            } else {
+                word.starts_with(topic)
+            }
+        })
+    };
+    EXAMPLES
+        .iter()
+        .filter(|example| typed::find(offered, example.tool).is_some())
+        .filter(|example| example.topics.iter().any(relevant))
+        .map(|example| match language {
+            Language::German => example.german,
+            Language::English => example.english,
+        })
+        .take(3)
+        .collect()
 }
 
 fn sku(text: &str) -> Option<String> {
@@ -544,8 +702,9 @@ fn open_offers(text: &str) -> Option<Language> {
             "offen" | "offene" | "offenen" | "open" | "outstanding" => open = true,
             "bitte" | "welche" | "wie" | "viele" | "sind" | "noch" | "zeige" | "zeig" | "mir"
             | "alle" | "unsere" | "die" | "liste" | "auf" | "wir" | "haben" | "aktuell"
-            | "which" | "how" | "many" | "are" | "still" | "list" | "show" | "me" | "our"
-            | "all" | "the" | "sales" | "customer" | "please" => {}
+            | "gibt" | "es" | "derzeit" | "momentan" | "gerade" | "which" | "how" | "many"
+            | "are" | "still" | "list" | "show" | "me" | "our" | "all" | "the" | "sales"
+            | "customer" | "please" | "any" | "there" | "do" | "we" | "have" => {}
             _ => return None,
         }
     }
@@ -622,18 +781,7 @@ pub(in crate::workspace) async fn answer(
             let Some(table) = run.call("open_quotations", json!({})).await? else {
                 return Ok(Err(Clarification::Unsupported));
             };
-            let count = table.total;
-            let mut text = pick(
-                english,
-                format!("Open sales quotations: {count}."),
-                format!("Offene Verkaufsangebote: {count}."),
-            );
-            let numbers = table.texts("quotation_number");
-            if !numbers.is_empty() {
-                text.push(' ');
-                text.push_str(&numbers.join(", "));
-            }
-            (text, table)
+            (open_quotations(&table, english), table)
         }
         Question::WhereUsed(sku) => {
             let Some(table) = run.call("bom_where_used", json!({"sku": sku})).await? else {
@@ -1016,6 +1164,77 @@ pub(in crate::workspace) async fn answer(
     }))
 }
 
+/// The count and the newest few open quotations; the result table holds the rest.
+fn open_quotations(table: &Table, english: bool) -> String {
+    const SHOWN: usize = 5;
+    let total = table.total;
+    if total == 0 {
+        return pick(
+            english,
+            "There are no open sales quotations.".to_owned(),
+            "Es gibt keine offenen Verkaufsangebote.".to_owned(),
+        );
+    }
+    let mut text = pick(
+        english,
+        format!("Open sales quotations: {total}."),
+        format!("Offene Verkaufsangebote: {total}."),
+    );
+    let field = |row: &Map<String, Value>, key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned()
+    };
+    let shown: Vec<String> = table
+        .rows
+        .iter()
+        .take(SHOWN)
+        .map(|row| {
+            let mut item = field(row, "quotation_number");
+            let mut details = Vec::new();
+            if row.contains_key("customer") {
+                details.push(field(row, "customer"));
+            }
+            if let Some(total) = row.get("total") {
+                details.push(money(total));
+            }
+            if row.contains_key("valid_until") {
+                let until = field(row, "valid_until");
+                details.push(pick(
+                    english,
+                    format!("valid until {until}"),
+                    format!("gültig bis {until}"),
+                ));
+            }
+            if !details.is_empty() {
+                item.push_str(&format!(" ({})", details.join(", ")));
+            }
+            item
+        })
+        .collect();
+    if !shown.is_empty() {
+        text.push_str(&pick(
+            english,
+            " Newest: ".to_owned(),
+            " Neueste: ".to_owned(),
+        ));
+        text.push_str(&shown.join("; "));
+        let more = usize::try_from(total)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(shown.len());
+        if more > 0 {
+            text.push_str(&pick(
+                english,
+                format!("; and {more} more"),
+                format!("; und {more} weitere"),
+            ));
+        }
+        text.push('.');
+    }
+    text
+}
+
 struct Run<'a> {
     offered: &'a [Offered],
     owners: &'a Owners,
@@ -1290,6 +1509,45 @@ mod tests {
     }
 
     #[test]
+    fn examples_are_in_the_persons_language_and_about_their_question() {
+        let offered: Vec<Offered> = ["open_invoices", "overdue_invoices", "bom_where_used"]
+            .into_iter()
+            .map(|name| Offered {
+                source: typed::Source::Owner(crate::workspace::owner::Owner::Sales),
+                spec: serde_json::from_value(json!({"name": name, "description": "Synthetic.",
+                    "permission": "synthetic.read", "kind": "rows", "parameters": [],
+                    "columns": []}))
+                .unwrap(),
+            })
+            .collect();
+        assert_eq!(
+            examples(
+                &offered,
+                "Welche Rechnungen sind überfällig?",
+                Language::German
+            ),
+            ["Welche Rechnungen sind offen?", "Überfällige Rechnungen"]
+        );
+        assert_eq!(
+            examples(&offered, "unpaid invoices?", Language::English),
+            ["Which invoices are open?", "Overdue invoices"]
+        );
+        assert_eq!(
+            examples(&offered, "nur die mit Bestand", Language::German),
+            ["Welche Artikel enthalten NM-1000?"]
+        );
+        assert!(examples(&offered, "Wie ist das Wetter?", Language::German).is_empty());
+        assert!(
+            examples(
+                &offered,
+                "Welche Lieferantenrechnungen sind offen?",
+                Language::German
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn arrivals_customers_users_and_ai_spend_are_recognized() {
         use Language::{English, German};
         assert_eq!(
@@ -1319,6 +1577,14 @@ mod tests {
         assert_eq!(
             asked("How much have we spent on AI?"),
             Some((Question::AiSpend, English))
+        );
+        assert_eq!(
+            asked("gibt es offene angebote?"),
+            Some((Question::OpenQuotations, German))
+        );
+        assert_eq!(
+            asked("Was ist heute zu tun?"),
+            Some((Question::AttentionToday, German))
         );
         // A sentence is not the words of an article.
         assert_eq!(
