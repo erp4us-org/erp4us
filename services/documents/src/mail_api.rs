@@ -12,8 +12,9 @@ use crate::{
         App, Fail, Reply, conflict, db_error, fail, invalid, json, no_store, not_found, parse_json,
         unavailable,
     },
-    mail::{self, Inbox, MailError, Mailbox, Mailboxes, Part},
+    mail::{self, Inbox, MailError, Mailbox, Mailboxes, Part, Purpose},
     mail_intake,
+    mail_match::{self, Confidence, MailReference, Priority, Source},
     mail_settings::Panel,
     model::{Entity, rfc3339},
     owners::Printable,
@@ -128,6 +129,95 @@ pub(crate) struct MailRecord {
     created_at: DateTime,
     updated_at: DateTime,
     sent_at: Option<DateTime>,
+    /// The mailbox it came in on or went out from.
+    #[serde(default)]
+    mailbox_id: Option<String>,
+    /// That mailbox's purposes at the time.
+    #[serde(default)]
+    purposes: Vec<Purpose>,
+    /// The Message-ID this mail answers.
+    #[serde(default)]
+    in_reply_to: Option<String>,
+    /// `In-Reply-To` and `References`, the conversation before this mail.
+    #[serde(default)]
+    thread_ids: Vec<String>,
+    /// The received mail a sent reply answers.
+    #[serde(default)]
+    reply_to_mail: Option<String>,
+    /// Records the mail belongs to.
+    #[serde(default)]
+    references: Vec<MailReference>,
+    /// Weak signals a person decides about; never attached on their own.
+    #[serde(default)]
+    candidates: Vec<MailReference>,
+    /// `kind:id` and `kind#NUMBER` of references and candidates, for the lists by record.
+    #[serde(default)]
+    reference_keys: Vec<String>,
+    /// Received mail: whether the sender is a known partner or someone we wrote to.
+    #[serde(default)]
+    sender_known: Option<bool>,
+    /// Received mail: where it stands as work.
+    #[serde(default)]
+    work: Option<Work>,
+    #[serde(default)]
+    history: Vec<HistoryEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkState {
+    New,
+    Assigned,
+    Done,
+    Deleted,
+}
+
+/// A received mail as work: its state, priority and the purpose (and so the role) that has it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Work {
+    pub(crate) state: WorkState,
+    pub(crate) priority: Priority,
+    pub(crate) purpose: Purpose,
+}
+
+/// Who did what with a mail, and when; the system's own steps have no actor.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct HistoryEntry {
+    at: DateTime,
+    #[serde(default)]
+    actor_id: Option<String>,
+    action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+impl HistoryEntry {
+    fn system(action: &str, detail: Option<String>) -> Self {
+        Self {
+            at: DateTime::now(),
+            actor_id: None,
+            action: action.into(),
+            detail,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WorkView {
+    state: WorkState,
+    priority: Priority,
+    purpose: Purpose,
+    /// The predefined role that works this purpose.
+    role: &'static str,
+}
+
+#[derive(Serialize)]
+struct HistoryView {
+    at: String,
+    actor_id: Option<String>,
+    action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -151,6 +241,17 @@ struct MailView {
     sent_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    mailbox_id: Option<String>,
+    purposes: Vec<Purpose>,
+    in_reply_to: Option<String>,
+    reply_to_mail: Option<String>,
+    references: Vec<MailReference>,
+    candidates: Vec<MailReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_known: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work: Option<WorkView>,
+    history: Vec<HistoryView>,
 }
 
 impl From<&MailRecord> for MailView {
@@ -173,6 +274,29 @@ impl From<&MailRecord> for MailView {
             created_at: rfc3339(record.created_at),
             sent_at: record.sent_at.map(rfc3339),
             text: None,
+            mailbox_id: record.mailbox_id.clone(),
+            purposes: record.purposes.clone(),
+            in_reply_to: record.in_reply_to.clone(),
+            reply_to_mail: record.reply_to_mail.clone(),
+            references: record.references.clone(),
+            candidates: record.candidates.clone(),
+            sender_known: record.sender_known,
+            work: record.work.as_ref().map(|work| WorkView {
+                state: work.state,
+                priority: work.priority,
+                purpose: work.purpose,
+                role: work.purpose.role(),
+            }),
+            history: record
+                .history
+                .iter()
+                .map(|entry| HistoryView {
+                    at: rfc3339(entry.at),
+                    actor_id: entry.actor_id.clone(),
+                    action: entry.action.clone(),
+                    detail: entry.detail.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -183,8 +307,10 @@ pub(crate) struct Mail {
     pub(crate) file: Arc<Mailboxes>,
     /// Settings from Administration; `None` without a key file.
     pub(crate) panel: Option<Panel>,
-    messages: Collection<MailRecord>,
+    pub(crate) messages: Collection<MailRecord>,
     status: Collection<Document>,
+    /// Sender addresses tied to a partner by a person or a sent mail.
+    senders: Collection<Document>,
 }
 
 fn index(keys: Document, unique: bool, name: &str, partial: Option<Document>) -> IndexModel {
@@ -244,32 +370,60 @@ impl Mail {
                     "mail_about_v1",
                     None,
                 ),
+                index(
+                    scope(doc! { "message_id": 1 }),
+                    false,
+                    "mail_message_id_v1",
+                    None,
+                ),
+                index(
+                    scope(doc! { "reference_keys": 1, "created_at": -1 }),
+                    false,
+                    "mail_reference_v1",
+                    None,
+                ),
+                index(
+                    scope(doc! { "work.state": 1, "work.purpose": 1, "created_at": -1 }),
+                    false,
+                    "mail_work_v1",
+                    Some(doc! { "work.state": { "$type": "string" } }),
+                ),
             ])
             .await?;
+        if let Some(panel) = &panel {
+            panel.prepare().await?;
+        }
         Ok(Self {
             file: Arc::new(file),
             panel,
             messages,
             status: database.collection("mailbox_status"),
+            senders: database.collection("mail_senders"),
         })
     }
 
-    /// The company's mailbox: the mail file first, then Administration. Read on every use,
+    /// The company's mailboxes: the mail file first, then Administration. Read on every use,
     /// so saved settings apply without a restart.
-    async fn configured(&self, tenant: Uuid, organization: Uuid) -> Reply<Option<Arc<Mailbox>>> {
-        if let Some(mailbox) = self.file.get(tenant, organization) {
-            return Ok(Some(mailbox));
+    pub(crate) async fn configured(
+        &self,
+        tenant: Uuid,
+        organization: Uuid,
+    ) -> Reply<Vec<Arc<Mailbox>>> {
+        if let Some(company) = self.file.get(tenant, organization) {
+            return Ok(company.to_vec());
         }
         match &self.panel {
-            None => Ok(None),
-            Some(panel) => Ok(panel.get(tenant, organization).await?.map(Arc::new)),
+            None => Ok(Vec::new()),
+            Some(panel) => panel.get(tenant, organization).await,
         }
     }
 
-    async fn mailbox(&self, scope: Scope) -> Reply<Arc<Mailbox>> {
-        self.configured(scope.tenant, scope.organization)
-            .await?
-            .ok_or_else(|| conflict("No mailbox is configured for this company"))
+    async fn company(&self, scope: Scope) -> Reply<Vec<Arc<Mailbox>>> {
+        let company = self.configured(scope.tenant, scope.organization).await?;
+        if company.is_empty() {
+            return Err(conflict("No mailbox is configured for this company"));
+        }
+        Ok(company)
     }
 
     /// Every mailbox to poll now.
@@ -301,10 +455,10 @@ impl Mail {
     }
 
     /// A changed or removed mailbox starts without the old poll result.
-    pub(crate) async fn forget_status(&self, tenant: Uuid, organization: Uuid) {
+    pub(crate) async fn forget_status(&self, tenant: Uuid, organization: Uuid, mailbox: &str) {
         if self
             .status
-            .delete_one(doc! { "_id": status_id(tenant, organization) })
+            .delete_one(doc! { "_id": status_id(tenant, organization, mailbox) })
             .await
             .is_err()
         {
@@ -317,8 +471,8 @@ fn scoped(tenant: Uuid, organization: Uuid) -> Document {
     doc! { "tenant_id": tenant.to_string(), "organization_id": organization.to_string() }
 }
 
-fn status_id(tenant: Uuid, organization: Uuid) -> String {
-    format!("{tenant}:{organization}")
+fn status_id(tenant: Uuid, organization: Uuid, mailbox: &str) -> String {
+    format!("{tenant}:{organization}:{mailbox}")
 }
 
 // --- status and connection test ------------------------------------------
@@ -343,59 +497,106 @@ struct MailboxView {
     last_poll_at: Option<String>,
     last_success_at: Option<String>,
     last_error: Option<String>,
+    /// Every mailbox of the company with its own poll result; the fields above repeat the
+    /// `default` (or first) one for earlier clients.
+    mailboxes: Vec<MailboxStatus>,
+    /// Purposes no enabled mailbox carries; their mail goes through the `general` mailbox.
+    fallback_purposes: Vec<Purpose>,
+}
+
+#[derive(Serialize)]
+struct MailboxStatus {
+    id: String,
+    name: Option<String>,
+    purposes: Vec<Purpose>,
+    enabled: bool,
+    imap: Endpoint,
+    smtp: Endpoint,
+    last_poll_at: Option<String>,
+    last_success_at: Option<String>,
+    last_error: Option<String>,
+}
+
+fn endpoints(mailbox: &Mailbox) -> (Endpoint, Endpoint) {
+    (
+        Endpoint {
+            host: mailbox.imap.host.clone(),
+            port: mailbox.imap.port,
+            tls: mailbox.imap.tls,
+            user: mailbox.imap.user.clone(),
+            folder: Some(mailbox.imap.folder.clone()),
+            from: None,
+        },
+        Endpoint {
+            host: mailbox.smtp.host.clone(),
+            port: mailbox.smtp.port,
+            tls: mailbox.smtp.tls,
+            user: mailbox.smtp.user.clone(),
+            folder: None,
+            from: Some(mailbox.smtp.from.clone()),
+        },
+    )
 }
 
 pub(crate) async fn status(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
-    let Some(mailbox) = app
+    let company = app
         .mail
         .configured(scope.tenant, scope.organization)
-        .await?
-    else {
-        return Ok(json(
-            StatusCode::OK,
-            &MailboxView {
-                configured: false,
-                imap: None,
-                smtp: None,
-                last_poll_at: None,
-                last_success_at: None,
-                last_error: None,
-            },
-        ));
-    };
-    let state = app
-        .mail
-        .status
-        .find_one(doc! { "_id": status_id(scope.tenant, scope.organization) })
-        .await
-        .map_err(db_error)?
-        .unwrap_or_default();
-    let time = |name: &str| state.get_datetime(name).ok().map(|value| rfc3339(*value));
-    Ok(json(
-        StatusCode::OK,
-        &MailboxView {
-            configured: true,
-            imap: Some(Endpoint {
-                host: mailbox.imap.host.clone(),
-                port: mailbox.imap.port,
-                tls: mailbox.imap.tls,
-                user: mailbox.imap.user.clone(),
-                folder: Some(mailbox.imap.folder.clone()),
-                from: None,
-            }),
-            smtp: Some(Endpoint {
-                host: mailbox.smtp.host.clone(),
-                port: mailbox.smtp.port,
-                tls: mailbox.smtp.tls,
-                user: mailbox.smtp.user.clone(),
-                folder: None,
-                from: Some(mailbox.smtp.from.clone()),
-            }),
+        .await?;
+    let mut mailboxes = Vec::with_capacity(company.len());
+    for mailbox in &company {
+        let state = app
+            .mail
+            .status
+            .find_one(doc! { "_id": status_id(scope.tenant, scope.organization, &mailbox.id) })
+            .await
+            .map_err(db_error)?
+            .unwrap_or_default();
+        let time = |name: &str| state.get_datetime(name).ok().map(|value| rfc3339(*value));
+        let (imap, smtp) = endpoints(mailbox);
+        mailboxes.push(MailboxStatus {
+            id: mailbox.id.clone(),
+            name: mailbox.name.clone(),
+            purposes: mailbox.purposes.clone(),
+            enabled: mailbox.enabled,
+            imap,
+            smtp,
             last_poll_at: time("last_poll_at"),
             last_success_at: time("last_success_at"),
             last_error: state.get_str("last_error").ok().map(str::to_owned),
+        });
+    }
+    let fallback_purposes = mail::fallback_purposes(&company);
+    let primary = mailboxes
+        .iter()
+        .position(|mailbox| mailbox.id == mail::DEFAULT_ID)
+        .unwrap_or(0);
+    let view = match mailboxes.get(primary) {
+        None => MailboxView {
+            configured: false,
+            imap: None,
+            smtp: None,
+            last_poll_at: None,
+            last_success_at: None,
+            last_error: None,
+            mailboxes: Vec::new(),
+            fallback_purposes,
         },
-    ))
+        Some(first) => {
+            let (imap, smtp) = endpoints(&company[primary]);
+            MailboxView {
+                configured: true,
+                imap: Some(imap),
+                smtp: Some(smtp),
+                last_poll_at: first.last_poll_at.clone(),
+                last_success_at: first.last_success_at.clone(),
+                last_error: first.last_error.clone(),
+                mailboxes,
+                fallback_purposes,
+            }
+        }
+    };
+    Ok(json(StatusCode::OK, &view))
 }
 
 #[derive(Serialize)]
@@ -419,8 +620,7 @@ struct TestView {
     smtp: Check,
 }
 
-pub(crate) async fn test(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
-    let mailbox = app.mail.mailbox(scope).await?;
+async fn check(mailbox: &Mailbox) -> Reply {
     let (imap, smtp) = tokio::join!(
         mail::check_imap(&mailbox.imap),
         mail::check_smtp(&mailbox.smtp)
@@ -432,6 +632,29 @@ pub(crate) async fn test(State(app): State<App>, Extension(scope): Extension<Sco
             smtp: smtp.into(),
         },
     ))
+}
+
+/// Tests the `default` (or first) mailbox, as before several mailboxes.
+pub(crate) async fn test(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
+    let company = app.mail.company(scope).await?;
+    let mailbox = company
+        .iter()
+        .find(|mailbox| mailbox.id == mail::DEFAULT_ID)
+        .unwrap_or(&company[0]);
+    check(mailbox).await
+}
+
+pub(crate) async fn test_one(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+) -> Reply {
+    let company = app.mail.company(scope).await?;
+    let mailbox = company
+        .iter()
+        .find(|mailbox| mailbox.id == id)
+        .ok_or_else(not_found)?;
+    check(mailbox).await
 }
 
 // --- inbound ---------------------------------------------------------------
@@ -447,6 +670,9 @@ pub(crate) async fn poll_forever(app: App, every: Duration) {
     loop {
         ticker.tick().await;
         for mailbox in app.mail.all().await {
+            if !mailbox.enabled {
+                continue;
+            }
             let outcome = poll(&app, &mailbox).await;
             let now = DateTime::now();
             let mut set = doc! { "last_poll_at": now };
@@ -460,7 +686,7 @@ pub(crate) async fn poll_forever(app: App, every: Duration) {
                     set.insert("last_error", error);
                 }
             }
-            let id = status_id(mailbox.tenant_id, mailbox.organization_id);
+            let id = status_id(mailbox.tenant_id, mailbox.organization_id, &mailbox.id);
             if app
                 .mail
                 .status
@@ -514,6 +740,14 @@ struct Headers {
     from: String,
     to: Vec<String>,
     subject: String,
+    /// The Message-ID this mail answers, without angle brackets.
+    in_reply_to: Option<String>,
+    /// `In-Reply-To` and `References` together.
+    thread_ids: Vec<String>,
+    /// A mailing list or bulk mail (`List-Unsubscribe`, `Precedence: bulk`).
+    bulk: bool,
+    /// The start of the plain text, for record numbers; empty for header-only reads.
+    text: String,
 }
 
 fn addresses(value: Option<AddressList<'_>>) -> Vec<String> {
@@ -547,6 +781,10 @@ fn read_headers(bytes: &[u8]) -> Headers {
             from: String::new(),
             to: Vec::new(),
             subject: String::new(),
+            in_reply_to: None,
+            thread_ids: Vec::new(),
+            bulk: false,
+            text: String::new(),
         };
     };
     let message_id = message
@@ -561,16 +799,48 @@ fn read_headers(bytes: &[u8]) -> Headers {
             .unwrap_or_default(),
         to: addresses(message.to()),
         subject: clip(message.subject().unwrap_or_default(), 300),
+        in_reply_to: message
+            .in_reply_to()
+            .and_then(|ids| mail_match::message_ids(ids.iter()).pop()),
+        thread_ids: mail_match::message_ids(
+            message
+                .references()
+                .into_iter()
+                .flat_map(|ids| ids.iter())
+                .chain(message.in_reply_to().into_iter().flat_map(|ids| ids.iter())),
+        ),
+        bulk: message.list_unsubscribe().is_some()
+            || message.headers().get("Precedence").is_some_and(|header| {
+                let value = String::from_utf8_lossy(header.raw_value()).to_ascii_lowercase();
+                value.contains("bulk") || value.contains("list") || value.contains("junk")
+            }),
+        text: String::new(),
     }
+}
+
+/// The first 16 KiB of the plain text, on a character boundary.
+fn text_start(text: &str) -> String {
+    let mut end = text.len().min(MAX_SHOWN_TEXT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 /// The header fields and every attachment with the intake filter's verdict.
 fn read_message(bytes: &[u8]) -> (Headers, Vec<mail_intake::Item>) {
-    let items = parser()
-        .parse(bytes)
-        .map(|message| mail_intake::items(&message))
+    let parsed = parser().parse(bytes);
+    let items = parsed
+        .as_ref()
+        .map(|message| mail_intake::items(message))
         .unwrap_or_default();
-    (read_headers(bytes), items)
+    let mut headers = read_headers(bytes);
+    headers.text = parsed
+        .as_ref()
+        .and_then(|message| message.body_text(0))
+        .map(|text| text_start(&text))
+        .unwrap_or_default();
+    (headers, items)
 }
 
 fn object_key(tenant: &str, organization: &str, sha256: &str) -> String {
@@ -627,14 +897,285 @@ struct Received {
     reason: Option<String>,
 }
 
+/// Received mail matched to records, in the order thread, number, sender.
+struct Matched {
+    references: Vec<MailReference>,
+    candidates: Vec<MailReference>,
+    sender_known: bool,
+}
+
+impl Mail {
+    /// The records of the mails a received mail answers.
+    async fn thread(
+        &self,
+        scope: (Uuid, Uuid),
+        ids: &[String],
+    ) -> mongodb::error::Result<Vec<MailReference>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut filter = scoped(scope.0, scope.1);
+        filter.insert("message_id", doc! { "$in": ids });
+        let earlier: Vec<MailRecord> = self
+            .messages
+            .find(filter)
+            .limit(20)
+            .await?
+            .try_collect()
+            .await?;
+        let mut found = Vec::new();
+        for record in earlier {
+            for reference in record.references {
+                mail_match::add(
+                    &mut found,
+                    MailReference {
+                        source: Source::Thread,
+                        confidence: Confidence::High,
+                        ..reference
+                    },
+                );
+            }
+        }
+        Ok(found)
+    }
+
+    /// The record of one of our numbers, as a sent mail or a person tied it before.
+    async fn record_of_number(
+        &self,
+        scope: (Uuid, Uuid),
+        kind: &str,
+        number: &str,
+    ) -> mongodb::error::Result<Option<Uuid>> {
+        let mut filter = scoped(scope.0, scope.1);
+        filter.insert("reference_keys", mail_match::number_key(kind, number));
+        filter.insert(
+            "references",
+            doc! { "$elemMatch": { "kind": kind, "number": number, "id": { "$type": "string" } } },
+        );
+        let found = self
+            .messages
+            .find_one(filter)
+            .sort(doc! { "created_at": -1 })
+            .await?;
+        Ok(found.and_then(|record| {
+            record
+                .references
+                .into_iter()
+                .find(|reference| {
+                    reference.kind == kind && reference.number.as_deref() == Some(number)
+                })
+                .and_then(|reference| reference.id)
+        }))
+    }
+
+    /// The partner a sender's address was tied to, and whether we ever wrote to it.
+    async fn sender(
+        &self,
+        scope: (Uuid, Uuid),
+        address: &str,
+    ) -> mongodb::error::Result<(Option<Uuid>, bool)> {
+        if address.is_empty() {
+            return Ok((None, false));
+        }
+        let partner = self
+            .senders
+            .find_one(doc! { "_id": sender_key(scope.0, scope.1, address) })
+            .await?
+            .and_then(|entry| {
+                entry
+                    .get_str("partner_id")
+                    .ok()
+                    .and_then(|id| Uuid::try_parse(id).ok())
+            });
+        if partner.is_some() {
+            return Ok((partner, true));
+        }
+        let mut filter = scoped(scope.0, scope.1);
+        filter.insert("addresses", address);
+        filter.insert("direction", OUTBOUND);
+        Ok((None, self.messages.find_one(filter).await?.is_some()))
+    }
+
+    /// Ties a recipient's or sender's address to a partner for later mail.
+    async fn learn_sender(
+        &self,
+        scope: (Uuid, Uuid),
+        address: &str,
+        partner: Uuid,
+        actor: Option<&str>,
+    ) {
+        let address = address.to_lowercase();
+        if address.is_empty() || address.len() > 254 {
+            return;
+        }
+        let result = self
+            .senders
+            .update_one(
+                doc! { "_id": sender_key(scope.0, scope.1, &address) },
+                doc! { "$set": {
+                    "tenant_id": scope.0.to_string(),
+                    "organization_id": scope.1.to_string(),
+                    "address": &address,
+                    "partner_id": partner.to_string(),
+                    "updated_at": DateTime::now(),
+                    "updated_by": actor,
+                } },
+            )
+            .upsert(true)
+            .await;
+        if result.is_err() {
+            tracing::warn!("A sender address could not be stored");
+        }
+    }
+
+    async fn match_inbound(
+        &self,
+        scope: (Uuid, Uuid),
+        headers: &Headers,
+    ) -> mongodb::error::Result<Matched> {
+        let mut references = self.thread(scope, &headers.thread_ids).await?;
+        let mut candidates = Vec::new();
+        let searched = format!("{}\n{}", headers.subject, headers.text);
+        for (kind, number) in mail_match::numbers(&searched) {
+            match self.record_of_number(scope, kind, &number).await? {
+                Some(id) => mail_match::add(
+                    &mut references,
+                    MailReference {
+                        kind: kind.into(),
+                        id: Some(id),
+                        number: Some(number),
+                        source: Source::Number,
+                        confidence: Confidence::Medium,
+                    },
+                ),
+                None if !references.iter().any(|known| {
+                    known.kind == kind && known.number.as_deref() == Some(number.as_str())
+                }) =>
+                {
+                    mail_match::add(
+                        &mut candidates,
+                        MailReference {
+                            kind: kind.into(),
+                            id: None,
+                            number: Some(number),
+                            source: Source::Number,
+                            confidence: Confidence::Low,
+                        },
+                    );
+                }
+                None => {}
+            }
+        }
+        for serial in mail_match::serials(&headers.text) {
+            mail_match::add(
+                &mut candidates,
+                MailReference {
+                    kind: "serial-number".into(),
+                    id: None,
+                    number: Some(serial),
+                    source: Source::Number,
+                    confidence: Confidence::Low,
+                },
+            );
+        }
+        let (partner, sender_known) = self.sender(scope, &headers.from).await?;
+        if let Some(partner) = partner {
+            mail_match::add(
+                &mut references,
+                MailReference {
+                    kind: "partner".into(),
+                    id: Some(partner),
+                    number: None,
+                    source: Source::Sender,
+                    confidence: Confidence::Medium,
+                },
+            );
+        }
+        Ok(Matched {
+            references,
+            candidates,
+            sender_known,
+        })
+    }
+}
+
+fn sender_key(tenant: Uuid, organization: Uuid, address: &str) -> String {
+    format!("{tenant}:{organization}:{address}")
+}
+
+/// Index keys of references and candidates.
+fn reference_keys(references: &[MailReference], candidates: &[MailReference]) -> Vec<String> {
+    let mut keys: Vec<String> = references
+        .iter()
+        .chain(candidates)
+        .flat_map(MailReference::keys)
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The purpose that has a received mail: from its records first, then an e-invoice, then its
+/// mailbox.
+fn work_purpose(references: &[MailReference], e_invoice: bool, mailbox: &[Purpose]) -> Purpose {
+    references
+        .iter()
+        .filter(|reference| reference.kind != "partner")
+        .find_map(|reference| mail_match::purpose_of_kind(&reference.kind))
+        .or(e_invoice.then_some(Purpose::InvoicesIn))
+        .unwrap_or_else(|| mail_match::purpose_of_mailbox(mailbox))
+}
+
 async fn insert_inbound(app: &App, mailbox: &Mailbox, mail: Received) -> Result<(), &'static str> {
     let now = DateTime::now();
     let headers = mail.headers;
+    let scope = (mailbox.tenant_id, mailbox.organization_id);
+    let e_invoice = mail
+        .attachments
+        .iter()
+        .any(|attachment| attachment.kind.as_deref() == Some("e_invoice"));
+    let matched = app
+        .mail
+        .match_inbound(scope, &headers)
+        .await
+        .map_err(|_| STORAGE_DOWN)?;
     let mut all = headers.to.clone();
     all.push(headers.from.clone());
     all.retain(|address| !address.is_empty());
     all.sort();
     all.dedup();
+    let work = Work {
+        state: WorkState::New,
+        priority: mail_match::priority(&headers.subject, headers.bulk),
+        purpose: work_purpose(&matched.references, e_invoice, &mailbox.purposes),
+    };
+    let mut history = vec![HistoryEntry::system(
+        "received",
+        Some(format!("mailbox {}", mailbox.id)),
+    )];
+    if !matched.references.is_empty() {
+        let sources: Vec<String> = matched
+            .references
+            .iter()
+            .map(|reference| {
+                format!(
+                    "{} {} by {}",
+                    reference.kind,
+                    reference.number.clone().unwrap_or_else(|| {
+                        reference.id.map(|id| id.to_string()).unwrap_or_default()
+                    }),
+                    serde_json::to_value(reference.source)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        history.push(HistoryEntry::system("matched", Some(sources.join("; "))));
+    }
+    if !matched.sender_known {
+        history.push(HistoryEntry::system("unknown_sender", None));
+    }
     let record = MailRecord {
         id: Uuid::new_v4().to_string(),
         tenant_id: mailbox.tenant_id.to_string(),
@@ -661,6 +1202,17 @@ async fn insert_inbound(app: &App, mailbox: &Mailbox, mail: Received) -> Result<
         created_at: now,
         updated_at: now,
         sent_at: None,
+        mailbox_id: Some(mailbox.id.clone()),
+        purposes: mailbox.purposes.clone(),
+        in_reply_to: headers.in_reply_to,
+        thread_ids: headers.thread_ids,
+        reply_to_mail: None,
+        reference_keys: reference_keys(&matched.references, &matched.candidates),
+        references: matched.references,
+        candidates: matched.candidates,
+        sender_known: Some(matched.sender_known),
+        work: Some(work),
+        history,
     };
     match app.mail.messages.insert_one(&record).await {
         Ok(_) => Ok(()),
@@ -765,6 +1317,10 @@ pub(crate) struct ListQuery {
     direction: Option<String>,
     address: Option<String>,
     about: Option<String>,
+    /// Mail in both directions about one record, as kind:id.
+    reference: Option<String>,
+    /// Mail naming one of our record numbers, e.g. PO-00000007; with `reference`, either.
+    number: Option<String>,
     before: Option<String>,
     limit: Option<i64>,
 }
@@ -804,6 +1360,28 @@ pub(crate) async fn list(
         entity.validate().map_err(invalid)?;
         filter.insert("about_key", entity.key());
     }
+    let mut keys = Vec::new();
+    if let Some(reference) = query.reference.as_deref() {
+        keys.push(entity_key(reference)?);
+    }
+    if let Some(number) = query.number.as_deref() {
+        let number = number.trim().to_ascii_uppercase();
+        let found = mail_match::numbers(&number);
+        let [(kind, found)] = found.as_slice() else {
+            return Err(invalid(
+                "number must be one of our record numbers such as PO-00000007",
+            ));
+        };
+        if *found != number {
+            return Err(invalid(
+                "number must be one of our record numbers such as PO-00000007",
+            ));
+        }
+        keys.push(mail_match::number_key(kind, found));
+    }
+    if !keys.is_empty() {
+        filter.insert("reference_keys", doc! { "$in": keys });
+    }
     if let Some(before) = query.before.as_deref() {
         let before = DateTime::parse_rfc3339_str(before)
             .map_err(|_| invalid("before must be an RFC 3339 time"))?;
@@ -831,6 +1409,19 @@ pub(crate) async fn list(
             items: items.iter().map(MailView::from).collect(),
         },
     ))
+}
+
+/// A `kind:id` query value as its index key.
+fn entity_key(value: &str) -> Reply<String> {
+    let (kind, id) = value
+        .split_once(':')
+        .ok_or_else(|| invalid("reference must be kind:id"))?;
+    let entity = Entity {
+        kind: kind.to_owned(),
+        id: Uuid::try_parse(id).map_err(|_| invalid("reference must be kind:id"))?,
+    };
+    entity.validate().map_err(invalid)?;
+    Ok(entity.key())
 }
 
 async fn record(app: &App, scope: Scope, id: &str) -> Reply<MailRecord> {
@@ -966,6 +1557,44 @@ pub(crate) struct SendRequest {
     attachments: Vec<AttachmentRef>,
     #[serde(default)]
     about: Option<Entity>,
+    /// The received mail this answers: it goes out from the mailbox that mail came in on, with
+    /// `In-Reply-To`/`References` and a "Re:" subject, and keeps that mail's records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_to: Option<Uuid>,
+    /// Picks the from-mailbox; without it the kind of `about` decides, else `general`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purpose: Option<Purpose>,
+    /// More records the mail is about, such as the partner it goes to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    references: Vec<RecordRef>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecordRef {
+    kind: String,
+    id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    number: Option<String>,
+}
+
+impl RecordRef {
+    fn validate(&self) -> Result<(), &'static str> {
+        Entity {
+            kind: self.kind.clone(),
+            id: self.id,
+        }
+        .validate()?;
+        if self.number.as_deref().is_some_and(|number| {
+            !(1..=40).contains(&number.len())
+                || !number
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        }) {
+            return Err("A record number is 1-40 uppercase letters, digits and hyphens");
+        }
+        Ok(())
+    }
 }
 
 fn valid_command_id(value: &str) -> bool {
@@ -1002,6 +1631,12 @@ fn validate(request: &SendRequest) -> Reply<Vec<Address>> {
     if let Some(about) = &request.about {
         about.validate().map_err(invalid)?;
     }
+    if request.references.len() > 10 {
+        return Err(invalid("Name at most 10 records"));
+    }
+    for reference in &request.references {
+        reference.validate().map_err(invalid)?;
+    }
     Ok(to)
 }
 
@@ -1032,6 +1667,92 @@ fn rfc2822(now: DateTime) -> String {
     )
 }
 
+/// The received mail a reply answers, in this company.
+async fn answered(app: &App, scope: Scope, id: Uuid) -> Reply<MailRecord> {
+    let parent = record(app, scope, &id.to_string()).await?;
+    if parent.direction != INBOUND {
+        return Err(invalid("reply_to must be a received mail"));
+    }
+    Ok(parent)
+}
+
+/// The mailbox a mail goes out from: a reply from the mailbox its mail came in on, any other
+/// mail from the mailbox with its purpose (falling back to `general`).
+fn from_mailbox(
+    company: &[Arc<Mailbox>],
+    parent: Option<&MailRecord>,
+    purpose: Option<Purpose>,
+    stored: Option<&str>,
+) -> Reply<Arc<Mailbox>> {
+    let wanted = stored.or(parent.and_then(|parent| parent.mailbox_id.as_deref()));
+    if let Some(id) = wanted {
+        return company
+            .iter()
+            .find(|mailbox| mailbox.id == id && mailbox.enabled)
+            .cloned()
+            .ok_or_else(|| {
+                conflict(
+                    "The mailbox this conversation belongs to is not set up or is switched off",
+                )
+            });
+    }
+    mail::choose(company, purpose)
+        .ok_or_else(|| conflict("Every mailbox of this company is switched off"))
+}
+
+/// The records a sent mail is about: `about` with its number from the subject, the named
+/// records, and the records of the mail it answers.
+fn sent_references(
+    request: &SendRequest,
+    subject: &str,
+    parent: Option<&MailRecord>,
+) -> Vec<MailReference> {
+    let numbers = mail_match::numbers(subject);
+    let mut references = Vec::new();
+    if let Some(about) = &request.about {
+        let number = numbers
+            .iter()
+            .find(|(kind, _)| *kind == about.kind)
+            .map(|(_, number)| number.clone());
+        mail_match::add(
+            &mut references,
+            MailReference {
+                kind: about.kind.clone(),
+                id: Some(about.id),
+                number,
+                source: Source::Sent,
+                confidence: Confidence::High,
+            },
+        );
+    }
+    for reference in &request.references {
+        mail_match::add(
+            &mut references,
+            MailReference {
+                kind: reference.kind.clone(),
+                id: Some(reference.id),
+                number: reference.number.clone(),
+                source: Source::Sent,
+                confidence: Confidence::High,
+            },
+        );
+    }
+    for reference in parent
+        .into_iter()
+        .flat_map(|parent| parent.references.iter())
+    {
+        mail_match::add(
+            &mut references,
+            MailReference {
+                source: Source::Thread,
+                confidence: Confidence::High,
+                ..reference.clone()
+            },
+        );
+    }
+    references
+}
+
 pub(crate) async fn send(
     State(app): State<App>,
     Extension(scope): Extension<Scope>,
@@ -1040,15 +1761,31 @@ pub(crate) async fn send(
 ) -> Reply {
     let request: SendRequest = parse_json(&headers, &body)?;
     let to = validate(&request)?;
-    let mailbox = app.mail.mailbox(scope).await?;
+    let company = app.mail.company(scope).await?;
     let declaration = content::sha256_hex(
         serde_json::to_string(&request)
             .unwrap_or_default()
             .as_bytes(),
     );
     if let Some(existing) = by_command(&app, scope, &request.command_id).await? {
+        let mailbox =
+            from_mailbox(&company, None, None, existing.mailbox_id.as_deref()).or_else(|_| {
+                mail::choose(&company, None)
+                    .ok_or_else(|| conflict("Every mailbox of this company is switched off"))
+            })?;
         return resume(&app, &mailbox, existing, &declaration, to).await;
     }
+    let parent = match request.reply_to {
+        Some(id) => Some(answered(&app, scope, id).await?),
+        None => None,
+    };
+    let purpose = request.purpose.or_else(|| {
+        request
+            .about
+            .as_ref()
+            .and_then(|about| mail_match::purpose_of_kind(&about.kind))
+    });
+    let mailbox = from_mailbox(&company, parent.as_ref(), purpose, None)?;
 
     let mut parts = Vec::new();
     for reference in &request.attachments {
@@ -1060,11 +1797,27 @@ pub(crate) async fn send(
             "The attachments exceed the configured size limit",
         ));
     }
+    let subject = match &parent {
+        Some(_) => mail_match::reply_subject(&request.subject),
+        None => request.subject.trim().to_owned(),
+    };
     let from = mailbox.smtp.from.clone();
     let domain = from
         .rsplit_once('@')
         .map_or("localhost", |(_, domain)| domain);
     let message_id = format!("<{}@{domain}>", Uuid::new_v4());
+    let thread_ids: Vec<String> = match &parent {
+        Some(parent) => {
+            let mut ids = parent.thread_ids.clone();
+            ids.push(parent.message_id.clone());
+            mail_match::message_ids(ids.iter().map(String::as_str))
+        }
+        None => Vec::new(),
+    };
+    let bracketed: Vec<String> = thread_ids.iter().map(|id| format!("<{id}>")).collect();
+    let in_reply_to = parent
+        .as_ref()
+        .map(|parent| format!("<{}>", parent.message_id));
     let now = DateTime::now();
     let recipients: Vec<String> = to.iter().map(ToString::to_string).collect();
     let attachments: Vec<Part<'_>> = parts
@@ -1078,9 +1831,11 @@ pub(crate) async fn send(
     let bytes = mail::compose(&mail::Outgoing {
         from: &from,
         to: &recipients,
-        subject: request.subject.trim(),
+        subject: &subject,
         text: &request.text,
         message_id: &message_id,
+        in_reply_to: in_reply_to.as_deref(),
+        references: &bracketed,
         date: &rfc2822(now),
         attachments: &attachments,
     });
@@ -1096,6 +1851,7 @@ pub(crate) async fn send(
     addresses.push(from.to_lowercase());
     addresses.sort();
     addresses.dedup();
+    let references = sent_references(&request, &subject, parent.as_ref());
     let record = MailRecord {
         id: Uuid::new_v4().to_string(),
         tenant_id: scope.tenant.to_string(),
@@ -1104,15 +1860,15 @@ pub(crate) async fn send(
         message_id: message_id.trim_matches(['<', '>']).to_owned(),
         state: SENDING.into(),
         from,
-        to: recipients,
+        to: recipients.clone(),
         addresses,
-        subject: request.subject.trim().to_owned(),
+        subject,
         attachments: parts
             .into_iter()
             .map(|(attachment, _)| attachment)
             .collect(),
         about_key: request.about.as_ref().map(Entity::key),
-        about: request.about,
+        about: request.about.clone(),
         command_id: Some(request.command_id.clone()),
         declaration: Some(declaration.clone()),
         actor_id: Some(scope.actor.to_string()),
@@ -1125,6 +1881,22 @@ pub(crate) async fn send(
         created_at: now,
         updated_at: now,
         sent_at: None,
+        mailbox_id: Some(mailbox.id.clone()),
+        purposes: mailbox.purposes.clone(),
+        in_reply_to: parent.as_ref().map(|parent| parent.message_id.clone()),
+        thread_ids,
+        reply_to_mail: parent.as_ref().map(|parent| parent.id.clone()),
+        reference_keys: reference_keys(&references, &[]),
+        references,
+        candidates: Vec::new(),
+        sender_known: None,
+        work: None,
+        history: vec![HistoryEntry {
+            at: now,
+            actor_id: Some(scope.actor.to_string()),
+            action: "sent".into(),
+            detail: Some(format!("mailbox {}", mailbox.id)),
+        }],
     };
     match app.mail.messages.insert_one(&record).await {
         Ok(_) => {}
@@ -1135,6 +1907,22 @@ pub(crate) async fn send(
             return resume(&app, &mailbox, existing, &declaration, to).await;
         }
         Err(error) => return Err(db_error(error)),
+    }
+    for reference in request
+        .references
+        .iter()
+        .filter(|reference| reference.kind == "partner")
+    {
+        for recipient in &recipients {
+            app.mail
+                .learn_sender(
+                    (scope.tenant, scope.organization),
+                    recipient,
+                    reference.id,
+                    Some(&scope.actor.to_string()),
+                )
+                .await;
+        }
     }
     let record = deliver(&app, &mailbox, record, to, &bytes).await?;
     Ok(json(StatusCode::CREATED, &MailView::from(&record)))

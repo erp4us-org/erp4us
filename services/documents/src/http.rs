@@ -226,6 +226,30 @@ pub(crate) fn router(app: App) -> Router {
                 .route_layer(guard("documents.mail.configure")),
         )
         .route(
+            "/v1/documents/mailboxes",
+            get(crate::mail_settings::list)
+                .post(crate::mail_settings::create)
+                .route_layer(guard("documents.mail.configure")),
+        )
+        .route(
+            "/v1/documents/mailboxes/{id}",
+            put(crate::mail_settings::update)
+                .delete(crate::mail_settings::remove)
+                .route_layer(guard("documents.mail.configure")),
+        )
+        .route(
+            "/v1/documents/mailboxes/{id}/enable",
+            post(crate::mail_settings::enable).route_layer(guard("documents.mail.configure")),
+        )
+        .route(
+            "/v1/documents/mailboxes/{id}/disable",
+            post(crate::mail_settings::disable).route_layer(guard("documents.mail.configure")),
+        )
+        .route(
+            "/v1/documents/mailboxes/{id}/test",
+            post(crate::mail_api::test_one).route_layer(guard("documents.mailbox.manage")),
+        )
+        .route(
             "/v1/documents/mailbox/test",
             post(crate::mail_api::test).route_layer(guard("documents.mailbox.manage")),
         )

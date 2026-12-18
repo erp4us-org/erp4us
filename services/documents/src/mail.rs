@@ -1,9 +1,11 @@
-//! The company mailbox: one IMAP inbox and one SMTP account per company.
+//! Company mailboxes: each is one IMAP inbox and one SMTP account with one or more purposes.
 //!
-//! Settings come from an operator file named by `ERP4US_DOCUMENTS_MAIL_FILE` or, where the
-//! file has none for a company, from Administration (`mail_settings`). Passwords are never
-//! logged or returned. Server replies can echo account details,
-//! so every failure is reduced to a fixed sentence in plain words.
+//! A company has one or more mailboxes; each carries purposes (`sales`, `purchasing`,
+//! `invoices_in`, `invoices_out`, `service`, `general`). One mailbox may carry all of them, or
+//! the company splits them (`einkauf@` for purchasing, `rechnung@` for invoices). Settings come
+//! from an operator file named by `ERP4US_DOCUMENTS_MAIL_FILE` or, where the file has none for a
+//! company, from Administration. Passwords are never logged or returned. Server replies can
+//! echo account details, so every failure is reduced to a fixed sentence in plain words.
 use async_imap::error::Error as ImapError;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::TryStreamExt;
@@ -70,6 +72,13 @@ pub(crate) struct Imap {
     pub(crate) password: Secret,
     #[serde(default = "inbox")]
     pub(crate) folder: String,
+    /// Where a mail deleted in erp4us is moved; it stays restorable in the mail program.
+    #[serde(default = "trash")]
+    pub(crate) trash_folder: String,
+}
+
+pub(crate) fn trash() -> String {
+    "Trash".into()
 }
 
 pub(crate) fn inbox() -> String {
@@ -87,17 +96,119 @@ pub(crate) struct Smtp {
     pub(crate) from: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What a mailbox is for. Incoming mail is routed by it; outgoing mail picks its mailbox by it.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Purpose {
+    Sales,
+    Purchasing,
+    /// Supplier invoices.
+    InvoicesIn,
+    /// Our invoices and payment reminders.
+    InvoicesOut,
+    Service,
+    General,
+}
+
+impl Purpose {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Sales,
+        Self::Purchasing,
+        Self::InvoicesIn,
+        Self::InvoicesOut,
+        Self::Service,
+        Self::General,
+    ];
+
+    /// The predefined role whose people work this purpose's mail. There is no service role
+    /// yet, so service and general mail goes to the administrator.
+    pub(crate) fn role(self) -> &'static str {
+        match self {
+            Self::Sales | Self::InvoicesOut => "sales",
+            Self::Purchasing | Self::InvoicesIn => "purchasing",
+            Self::Service | Self::General => "administrator",
+        }
+    }
+}
+
+/// The mailbox id of a company's only mailbox from the earlier single-mailbox settings.
+pub(crate) const DEFAULT_ID: &str = "default";
+
+pub(crate) fn valid_mailbox_id(id: &str) -> bool {
+    (1..=40).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Purposes as stored: known, sorted, without duplicates, at least one.
+pub(crate) fn valid_purposes(purposes: &[Purpose]) -> Option<Vec<Purpose>> {
+    let mut sorted = purposes.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    (!sorted.is_empty()).then_some(sorted)
+}
+
+#[derive(Debug)]
 pub(crate) struct Mailbox {
     pub(crate) tenant_id: Uuid,
     pub(crate) organization_id: Uuid,
+    /// Stable within the company; `default` for the migrated single mailbox.
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) purposes: Vec<Purpose>,
+    pub(crate) enabled: bool,
     pub(crate) imap: Imap,
     pub(crate) smtp: Smtp,
 }
 
+/// One entry of the mail file: the earlier form with one mailbox, or a list of mailboxes.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileEntry {
+    Single(Box<SingleEntry>),
+    Many(ManyEntry),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SingleEntry {
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    imap: Imap,
+    smtp: Smtp,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManyEntry {
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    mailboxes: Vec<FileMailbox>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileMailbox {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    purposes: Vec<Purpose>,
+    #[serde(default = "enabled")]
+    enabled: bool,
+    imap: Imap,
+    smtp: Smtp,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// The company's mailboxes, in their configured order.
+pub(crate) type Company = Arc<Vec<Arc<Mailbox>>>;
+
 #[derive(Debug, Default)]
-pub(crate) struct Mailboxes(HashMap<(Uuid, Uuid), Arc<Mailbox>>);
+pub(crate) struct Mailboxes(HashMap<(Uuid, Uuid), Company>);
 
 pub(crate) fn valid_host(host: &str) -> bool {
     (1..=253).contains(&host.len())
@@ -110,6 +221,33 @@ pub(crate) fn valid_text(value: &str, max: usize) -> bool {
     (1..=max).contains(&value.len()) && !value.chars().any(char::is_control)
 }
 
+pub(crate) fn valid_folder(folder: &str) -> bool {
+    valid_text(folder, 200) && !folder.contains(['"', '\\'])
+}
+
+/// The mailbox for something sent with `purpose`: the first enabled mailbox with that purpose,
+/// else the first with `general`, else the first enabled one.
+pub(crate) fn choose(mailboxes: &[Arc<Mailbox>], purpose: Option<Purpose>) -> Option<Arc<Mailbox>> {
+    let enabled = || mailboxes.iter().filter(|mailbox| mailbox.enabled);
+    purpose
+        .and_then(|purpose| enabled().find(|mailbox| mailbox.has(purpose)))
+        .or_else(|| enabled().find(|mailbox| mailbox.has(Purpose::General)))
+        .or_else(|| enabled().next())
+        .cloned()
+}
+
+/// Purposes no enabled mailbox carries; their mail goes through the `general` mailbox.
+pub(crate) fn fallback_purposes(mailboxes: &[Arc<Mailbox>]) -> Vec<Purpose> {
+    Purpose::ALL
+        .into_iter()
+        .filter(|purpose| {
+            !mailboxes
+                .iter()
+                .any(|mailbox| mailbox.enabled && mailbox.has(*purpose))
+        })
+        .collect()
+}
+
 impl Mailbox {
     pub(crate) fn valid(&self) -> bool {
         valid_host(&self.imap.host)
@@ -120,9 +258,16 @@ impl Mailbox {
             && valid_text(&self.smtp.user, 256)
             && valid_text(&self.imap.password.0, 1024)
             && valid_text(&self.smtp.password.0, 1024)
-            && valid_text(&self.imap.folder, 200)
-            && !self.imap.folder.contains(['"', '\\'])
+            && valid_folder(&self.imap.folder)
+            && valid_folder(&self.imap.trash_folder)
             && Address::from_str(&self.smtp.from).is_ok()
+            && valid_mailbox_id(&self.id)
+            && self.name.as_deref().is_none_or(|name| valid_text(name, 80))
+            && !self.purposes.is_empty()
+    }
+
+    pub(crate) fn has(&self, purpose: Purpose) -> bool {
+        self.purposes.contains(&purpose)
     }
 
     /// Checked when the file is loaded.
@@ -133,25 +278,74 @@ impl Mailbox {
 
 impl Mailboxes {
     /// An empty file turns mail off. Parse errors never quote the file, which holds passwords.
+    /// An entry in the earlier form (`imap` and `smtp` next to the company) is one mailbox
+    /// `default` with every purpose.
     pub(crate) fn parse(text: &str) -> io::Result<Self> {
         if text.trim().is_empty() {
             return Ok(Self::default());
         }
-        let list: Vec<Mailbox> = serde_json::from_str(text).map_err(|error| {
+        let list: Vec<FileEntry> = serde_json::from_str(text).map_err(|error| {
             io::Error::other(format!(
                 "The Documents mail file is not a valid mailbox list (line {})",
                 error.line()
             ))
         })?;
         let mut by_scope = HashMap::new();
-        for mailbox in list {
-            if !mailbox.valid() {
+        for entry in list {
+            let (key, mailboxes) = match entry {
+                FileEntry::Single(single) => (
+                    (single.tenant_id, single.organization_id),
+                    vec![Mailbox {
+                        tenant_id: single.tenant_id,
+                        organization_id: single.organization_id,
+                        id: DEFAULT_ID.into(),
+                        name: None,
+                        purposes: Purpose::ALL.to_vec(),
+                        enabled: true,
+                        imap: single.imap,
+                        smtp: single.smtp,
+                    }],
+                ),
+                FileEntry::Many(many) => (
+                    (many.tenant_id, many.organization_id),
+                    many.mailboxes
+                        .into_iter()
+                        .map(|mailbox| Mailbox {
+                            tenant_id: many.tenant_id,
+                            organization_id: many.organization_id,
+                            id: mailbox.id,
+                            name: mailbox.name,
+                            purposes: valid_purposes(&mailbox.purposes).unwrap_or_default(),
+                            enabled: mailbox.enabled,
+                            imap: mailbox.imap,
+                            smtp: mailbox.smtp,
+                        })
+                        .collect(),
+                ),
+            };
+            if mailboxes.is_empty() || mailboxes.len() > 20 {
                 return Err(io::Error::other(
-                    "The Documents mail file has an invalid host, port, user, password, folder or from address",
+                    "The Documents mail file must list 1 to 20 mailboxes per company",
                 ));
             }
-            let key = (mailbox.tenant_id, mailbox.organization_id);
-            if by_scope.insert(key, Arc::new(mailbox)).is_some() {
+            if !mailboxes.iter().all(Mailbox::valid) {
+                return Err(io::Error::other(
+                    "The Documents mail file has an invalid mailbox id, purpose, host, port, user, password, folder or from address",
+                ));
+            }
+            let mut ids: Vec<&str> = mailboxes
+                .iter()
+                .map(|mailbox| mailbox.id.as_str())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() != mailboxes.len() {
+                return Err(io::Error::other(
+                    "The Documents mail file lists one mailbox id twice for a company",
+                ));
+            }
+            let company: Company = Arc::new(mailboxes.into_iter().map(Arc::new).collect());
+            if by_scope.insert(key, company).is_some() {
                 return Err(io::Error::other(
                     "The Documents mail file lists one company twice",
                 ));
@@ -169,12 +363,16 @@ impl Mailboxes {
         Self::parse(&text)
     }
 
-    pub(crate) fn get(&self, tenant: Uuid, organization: Uuid) -> Option<Arc<Mailbox>> {
+    /// The company's mailboxes when the file sets them; the file then wins over Administration.
+    pub(crate) fn get(&self, tenant: Uuid, organization: Uuid) -> Option<Company> {
         self.0.get(&(tenant, organization)).cloned()
     }
 
     pub(crate) fn all(&self) -> Vec<Arc<Mailbox>> {
-        self.0.values().cloned().collect()
+        self.0
+            .values()
+            .flat_map(|company| company.iter().cloned())
+            .collect()
     }
 }
 
@@ -473,6 +671,10 @@ pub(crate) struct Outgoing<'a> {
     pub(crate) subject: &'a str,
     pub(crate) text: &'a str,
     pub(crate) message_id: &'a str,
+    /// The message this one answers, with angle brackets; it keeps the conversation together.
+    pub(crate) in_reply_to: Option<&'a str>,
+    /// The conversation so far, oldest first, with angle brackets.
+    pub(crate) references: &'a [String],
     pub(crate) date: &'a str,
     pub(crate) attachments: &'a [Part<'a>],
 }
@@ -526,16 +728,27 @@ fn file_name_param(name: &str) -> String {
 pub(crate) fn compose(mail: &Outgoing<'_>) -> Vec<u8> {
     let boundary = format!("erp4us-{}", Uuid::new_v4().simple());
     let mut out = format!(
-        "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\nMIME-Version: 1.0\r\n\
-         Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n\
-         --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\
-         Content-Transfer-Encoding: base64\r\n\r\n",
+        "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\n",
         mail.from,
         mail.to.join(", "),
         header_text(mail.subject),
         mail.date,
         mail.message_id,
     );
+    if let Some(parent) = mail.in_reply_to {
+        out.push_str(&format!("In-Reply-To: {parent}\r\n"));
+    }
+    if !mail.references.is_empty() {
+        out.push_str(&format!(
+            "References: {}\r\n",
+            mail.references.join("\r\n ")
+        ));
+    }
+    out.push_str(&format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n\
+         --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n"
+    ));
     base64_lines(
         mail.text
             .replace("\r\n", "\n")
@@ -577,6 +790,67 @@ mod tests {
     }
 
     #[test]
+    fn reads_several_mailboxes_with_purposes_and_the_earlier_form() {
+        let boxes = Mailboxes::parse(MAILBOX).expect("earlier form");
+        let only = &boxes.all()[0];
+        assert_eq!(only.id, DEFAULT_ID);
+        assert_eq!(only.purposes, Purpose::ALL);
+        assert_eq!(only.imap.trash_folder, "Trash");
+        let endpoint = |user: &str| {
+            format!(
+                r#""imap":{{"host":"imap.example.test","port":993,"tls":"tls","user":"{user}","password":"synthetic-secret","trash_folder":"Papierkorb"}},
+                "smtp":{{"host":"smtp.example.test","port":465,"tls":"tls","user":"{user}","password":"synthetic-secret","from":"{user}@example.test"}}"#
+            )
+        };
+        let file = format!(
+            r#"[{{"tenant_id":"00000000-0000-4000-8000-000000000001",
+            "organization_id":"00000000-0000-4000-8000-000000000002","mailboxes":[
+            {{"id":"einkauf","purposes":["purchasing","invoices_in"],{}}},
+            {{"id":"info","name":"Info","purposes":["general"],"enabled":false,{}}}]}}]"#,
+            endpoint("einkauf"),
+            endpoint("info")
+        );
+        let boxes = Mailboxes::parse(&file).expect("new form");
+        let company = boxes
+            .get(
+                Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
+                Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0002),
+            )
+            .expect("company");
+        assert_eq!(company.len(), 2);
+        assert_eq!(
+            company[0].purposes,
+            [Purpose::Purchasing, Purpose::InvoicesIn]
+        );
+        assert_eq!(company[0].imap.trash_folder, "Papierkorb");
+        assert!(!company[1].enabled);
+        let chosen = |purpose| choose(&company, purpose).map(|mailbox| mailbox.id.clone());
+        assert_eq!(
+            chosen(Some(Purpose::Purchasing)).as_deref(),
+            Some("einkauf")
+        );
+        // No enabled sales or general mailbox: the first enabled one.
+        assert_eq!(chosen(Some(Purpose::Sales)).as_deref(), Some("einkauf"));
+        assert_eq!(
+            fallback_purposes(&company),
+            [
+                Purpose::Sales,
+                Purpose::InvoicesOut,
+                Purpose::Service,
+                Purpose::General
+            ]
+        );
+        for bad in [
+            file.replace(r#""id":"info""#, r#""id":"einkauf""#),
+            file.replace(r#"["general"]"#, "[]"),
+            file.replace(r#""id":"info""#, r#""id":"Info Box""#),
+            file.replace(r#""purposes":["general"]"#, r#""purposes":["marketing"]"#),
+        ] {
+            assert!(Mailboxes::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn rejects_bad_files_without_quoting_them() {
         let twice = format!("[{0},{0}]", &MAILBOX[1..MAILBOX.len() - 1]);
         for bad in [
@@ -606,6 +880,11 @@ mod tests {
             subject: "Angebot SQ-1001 für Müller",
             text: "Guten Tag,\nanbei das Angebot.",
             message_id: "<synthetic@example.test>",
+            in_reply_to: Some("<parent@supplier.example>"),
+            references: &[
+                "<root@example.test>".to_owned(),
+                "<parent@supplier.example>".to_owned(),
+            ],
             date: "Tue, 15 Dec 2026 10:00:00 +0000",
             attachments: &[Part {
                 file_name: "Angebot SQ-1001.pdf",
@@ -618,6 +897,16 @@ mod tests {
             .expect("parses");
         assert_eq!(message.subject(), Some("Angebot SQ-1001 für Müller"));
         assert_eq!(message.message_id(), Some("synthetic@example.test"));
+        assert_eq!(
+            message.in_reply_to().and_then(|ids| ids.first()),
+            Some("parent@supplier.example")
+        );
+        assert_eq!(
+            message
+                .references()
+                .map(|ids| ids.iter().collect::<Vec<_>>()),
+            Some(vec!["root@example.test", "parent@supplier.example"])
+        );
         assert_eq!(
             message.body_text(0).as_deref(),
             Some("Guten Tag,\r\nanbei das Angebot.")

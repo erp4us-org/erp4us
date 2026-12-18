@@ -7,6 +7,7 @@ mod mail;
 mod mail_api;
 mod mail_evidence;
 mod mail_intake;
+mod mail_match;
 mod mail_settings;
 mod model;
 mod owners;
