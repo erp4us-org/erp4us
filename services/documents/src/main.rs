@@ -5,10 +5,12 @@ mod downloads;
 mod http;
 mod mail;
 mod mail_api;
+mod mail_events;
 mod mail_evidence;
 mod mail_intake;
 mod mail_match;
 mod mail_settings;
+mod mail_work;
 mod model;
 mod owners;
 mod pdf_evidence;
@@ -44,7 +46,24 @@ fn main() -> io::Result<()> {
         }
         _ => {}
     }
+    if env::args_os().nth(1).is_some_and(|arg| arg == "relay") {
+        return relay();
+    }
     serve()
+}
+
+/// `documents relay`: publishes the mail outbox to the business event stream.
+#[tokio::main]
+async fn relay() -> io::Result<()> {
+    tracing_subscriber::fmt()
+        .json()
+        .try_init()
+        .map_err(|_| io::Error::other("Could not initialize Documents tracing"))?;
+    let uri = config::required("DOCUMENTS_MONGODB_URI").map_err(io::Error::other)?;
+    let store = store::Store::open(&uri)
+        .await
+        .map_err(|_| io::Error::other("Cannot initialize the Documents MongoDB database"))?;
+    mail_events::relay(store.database.collection("mail_messages")).await
 }
 
 #[tokio::main]
@@ -76,9 +95,10 @@ async fn serve() -> io::Result<()> {
         .await
         .map_err(|_| io::Error::other("Cannot initialize the Documents MongoDB database"))?;
     let panel = mail_settings::Panel::from_env(&store.database)?;
-    let mail = mail_api::Mail::open(&store.database, mailboxes, panel)
+    let mut mail = mail_api::Mail::open(&store.database, mailboxes, panel)
         .await
         .map_err(|_| io::Error::other("Cannot initialize the Documents mail store"))?;
+    mail.intake = mail_work::Intake::from_env()?.map(Arc::new);
     let app = http::App {
         store,
         storage: Arc::new(storage::Storage::from_env(max_bytes)?),

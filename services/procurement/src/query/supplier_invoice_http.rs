@@ -48,9 +48,24 @@ pub(super) struct Invoices {
     documents: Option<Arc<DocumentsOwner>>,
 }
 
-pub(super) fn routes(store: Store, documents: Option<Arc<DocumentsOwner>>) -> Router<Api> {
+pub(super) fn routes(
+    store: Store,
+    documents: Option<Arc<DocumentsOwner>>,
+    intake: Option<Arc<MailIntakeKey>>,
+) -> Router<Api> {
     let invoices = Invoices { store, documents };
+    let internal = match intake {
+        Some(key) => Router::<Api>::new()
+            .route(
+                MAIL_INTAKE_PATH,
+                post(from_mail_intake)
+                    .layer(DefaultBodyLimit::max(MAX_PDF_BYTES * 4 / 3 + COMMAND_LIMIT)),
+            )
+            .layer(Extension(key)),
+        None => Router::<Api>::new(),
+    };
     Router::new()
+        .merge(internal)
         .route(
             "/v1/procurement/supplier-invoices",
             get(list)
@@ -456,6 +471,137 @@ async fn from_mail(
     .await
 }
 
+// --- automatic intake from Documents ---------------------------------------------
+
+/// Documents hands an e-invoice attachment of a received mail over here when the mail arrived in
+/// a mailbox for supplier invoices, without a person and so without a user token.
+pub(crate) const MAIL_INTAKE_PATH: &str = "/internal/v1/procurement/supplier-invoices/from-mail";
+const MAIL_INTAKE_KEY_FILE: &str = "ERP4US_PROCUREMENT_MAIL_INTAKE_KEY_FILE";
+const MAIL_INTAKE_SIGNATURE: &str = "x-erp4us-mail-intake-signature";
+/// The actor of invoices received this way; it is no person and holds no permission.
+pub(crate) const MAIL_INTAKE_ACTOR: Uuid =
+    Uuid::from_u128(0x6d61_696c_2d69_4e74_8b61_6b65_0000_0001);
+
+/// The key Documents and Procurement share for this one route (32 bytes, the same file on both
+/// sides). Each request is signed over its company, mail, attachment and the file's checksum, so
+/// a signature cannot be reused for another company or another file, and the key never travels.
+pub(crate) struct MailIntakeKey(ring::hmac::Key);
+
+impl MailIntakeKey {
+    pub(crate) fn from_env() -> std::io::Result<Option<Self>> {
+        let Some(path) = std::env::var_os(MAIL_INTAKE_KEY_FILE) else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(path).map_err(|_| {
+            std::io::Error::other("Cannot read the Procurement mail intake key file")
+        })?;
+        if bytes.len() != 32 {
+            return Err(std::io::Error::other(
+                "The Procurement mail intake key file must hold exactly 32 bytes",
+            ));
+        }
+        Ok(Some(Self(ring::hmac::Key::new(
+            ring::hmac::HMAC_SHA256,
+            &bytes,
+        ))))
+    }
+
+    #[cfg(test)]
+    fn new(bytes: &[u8]) -> Self {
+        Self(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes))
+    }
+
+    fn verify(&self, command: &MailIntake, sha256: &str, signature: &str) -> bool {
+        hex::decode(signature).is_ok_and(|tag| {
+            ring::hmac::verify(&self.0, intake_message(command, sha256).as_bytes(), &tag).is_ok()
+        })
+    }
+}
+
+/// What is signed; Documents builds the same text.
+fn intake_message(command: &MailIntake, sha256: &str) -> String {
+    format!(
+        "erp4us-mail-intake-v1\n{}\n{}\n{}\n{}\n{sha256}",
+        command.tenant_id, command.organization_id, command.mail_id, command.attachment_index
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailIntake {
+    tenant_id: Uuid,
+    organization_id: Uuid,
+    mail_id: Uuid,
+    attachment_index: u32,
+    #[serde(default)]
+    file_name: Option<String>,
+    /// The attachment's bytes, base64.
+    content: String,
+}
+
+async fn from_mail_intake(
+    State(api): State<Api>,
+    Extension(invoices): Extension<Invoices>,
+    Extension(key): Extension<Arc<MailIntakeKey>>,
+    headers: HeaderMap,
+    body: Result<Json<MailIntake>, JsonRejection>,
+) -> Result<Response, StatusCode> {
+    use base64::Engine;
+    let Json(command) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(command.content.as_bytes())
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let signature = headers
+        .get(MAIL_INTAKE_SIGNATURE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !key.verify(&command, &sha256_hex(&bytes), signature) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if command.tenant_id.is_nil() || command.organization_id.is_nil() || command.mail_id.is_nil() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if bytes.is_empty() || bytes.len() > MAX_PDF_BYTES {
+        return Ok(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The file is empty or too large",
+        ));
+    }
+    let file_name = command
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty()
+                && name.chars().count() <= MAX_FILE_NAME
+                && !name.chars().any(char::is_control)
+        })
+        .map(str::to_owned);
+    let scope = Scope {
+        tenant_id: command.tenant_id,
+        organization_id: command.organization_id,
+    };
+    let step = Step {
+        at: DateTime::now(),
+        actor_id: MAIL_INTAKE_ACTOR,
+        actor_name: Some("Mail intake".into()),
+    };
+    let deadline = Instant::now() + SAVE_TIMEOUT;
+    let store = invoices.store.clone();
+    bounded(&api.operations.clone(), deadline, async move {
+        let incoming = Incoming {
+            source: Source::Mail {
+                mail_id: command.mail_id,
+                attachment_index: command.attachment_index,
+            },
+            file_name,
+            bytes,
+        };
+        receive(api, store, (scope, step), incoming, deadline).await
+    })
+    .await
+}
+
 // --- reading -------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -840,4 +986,49 @@ async fn pay(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_intake_signature_binds_company_mail_and_file() {
+        let key = MailIntakeKey::new(&[7; 32]);
+        let command = MailIntake {
+            tenant_id: Uuid::from_u128(1),
+            organization_id: Uuid::from_u128(2),
+            mail_id: Uuid::from_u128(3),
+            attachment_index: 0,
+            file_name: None,
+            content: String::new(),
+        };
+        let sha = "ab".repeat(32);
+        // The same vector as Documents' signing test.
+        let signature = "e83066d49db2d4bcb413097df53044fcc3bfc35dcd8a46660393726ad2a94ace";
+        assert!(key.verify(&command, &sha, signature));
+        assert!(!key.verify(&command, &"cd".repeat(32), signature));
+        let other = MailIntake {
+            organization_id: Uuid::from_u128(9),
+            ..command
+        };
+        assert!(!key.verify(&other, &sha, signature));
+        assert!(!MailIntakeKey::new(&[8; 32]).verify(&other, &sha, signature));
+        assert!(!key.verify(&other, &sha, "not hex"));
+        assert_eq!(
+            intake_message(
+                &MailIntake {
+                    organization_id: Uuid::from_u128(2),
+                    ..other
+                },
+                &sha
+            ),
+            format!(
+                "erp4us-mail-intake-v1\n{}\n{}\n{}\n0\n{sha}",
+                Uuid::from_u128(1),
+                Uuid::from_u128(2),
+                Uuid::from_u128(3)
+            )
+        );
+    }
 }

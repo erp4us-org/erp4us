@@ -570,6 +570,83 @@ impl Inbox {
         Ok(())
     }
 
+    /// Moves the message with `message_id` to `trash`, creating that folder once if the server
+    /// asks for it. `false` when the message is no longer in the folder (moved or deleted in the
+    /// mail program). Without MOVE support it copies, flags `\Deleted` and expunges.
+    pub(crate) async fn move_to_trash(
+        &mut self,
+        message_id: &str,
+        trash: &str,
+    ) -> Result<bool, MailError> {
+        if message_id.is_empty()
+            || message_id
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '\\' | ' '))
+        {
+            return Ok(false);
+        }
+        let session = &mut self.0;
+        // With the angle brackets, so a longer Message-ID containing this one never matches.
+        let query = format!("HEADER Message-ID \"<{message_id}>\"");
+        let found = timeout(COMMAND_TIMEOUT, session.uid_search(&query))
+            .await
+            .map_err(|_| MailError::Timeout)?
+            .map_err(|error| imap_error(&error))?;
+        if found.is_empty() {
+            return Ok(false);
+        }
+        let mut uids: Vec<u32> = found.into_iter().collect();
+        uids.sort_unstable();
+        let set = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        for attempt in 0..2 {
+            let moved = timeout(COMMAND_TIMEOUT, session.uid_mv(&set, trash))
+                .await
+                .map_err(|_| MailError::Timeout)?;
+            let error = match moved {
+                Ok(()) => return Ok(true),
+                Err(error) => error,
+            };
+            let copied = match error {
+                ImapError::No(_) | ImapError::Bad(_) => {
+                    timeout(COMMAND_TIMEOUT, session.uid_copy(&set, trash))
+                        .await
+                        .map_err(|_| MailError::Timeout)?
+                }
+                other => return Err(imap_error(&other)),
+            };
+            match copied {
+                Ok(()) => {
+                    timeout(COMMAND_TIMEOUT, async {
+                        session
+                            .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
+                            .await?
+                            .try_collect::<Vec<_>>()
+                            .await?;
+                        session.expunge().await?.try_collect::<Vec<_>>().await
+                    })
+                    .await
+                    .map_err(|_| MailError::Timeout)?
+                    .map_err(|error| imap_error(&error))?;
+                    return Ok(true);
+                }
+                // The trash folder does not exist yet: create it once and try again.
+                Err(ImapError::No(_)) if attempt == 0 => {
+                    timeout(COMMAND_TIMEOUT, session.create(trash))
+                        .await
+                        .map_err(|_| MailError::Timeout)?
+                        .map_err(|_| MailError::Folder)?;
+                }
+                Err(ImapError::No(_) | ImapError::Bad(_)) => return Err(MailError::Folder),
+                Err(other) => return Err(imap_error(&other)),
+            }
+        }
+        Err(MailError::Folder)
+    }
+
     pub(crate) async fn close(mut self) {
         let _ = timeout(CONNECT_TIMEOUT, self.0.logout()).await;
     }

@@ -262,8 +262,29 @@ pub(crate) fn router(app: App) -> Router {
             post(crate::mail_api::send).route_layer(guard("documents.mail.send")),
         )
         .route(
+            "/v1/documents/mail/work",
+            get(crate::mail_work::list).route_layer(guard("documents.mail.process")),
+        )
+        .route(
+            "/v1/documents/mail/{id}/assign",
+            post(crate::mail_work::assign).route_layer(guard("documents.mail.process")),
+        )
+        .route(
+            "/v1/documents/mail/{id}/priority",
+            post(crate::mail_work::priority).route_layer(guard("documents.mail.process")),
+        )
+        .route(
+            "/v1/documents/mail/{id}/done",
+            post(crate::mail_work::done).route_layer(guard("documents.mail.process")),
+        )
+        .route(
             "/v1/documents/mail/{id}",
-            get(crate::mail_api::get).route_layer(guard("documents.mail.read")),
+            get(crate::mail_api::get)
+                .route_layer(guard("documents.mail.read"))
+                .merge(
+                    axum::routing::delete(crate::mail_work::delete)
+                        .route_layer(guard("documents.mail.process")),
+                ),
         )
         .route(
             "/v1/documents/mail/{id}/attachments/{index}",

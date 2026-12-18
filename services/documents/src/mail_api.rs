@@ -62,24 +62,27 @@ const MAX_SHOWN_TEXT: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Attachment {
-    file_name: String,
-    media_type: String,
-    size_bytes: i64,
+    pub(crate) file_name: String,
+    pub(crate) media_type: String,
+    pub(crate) size_bytes: i64,
     #[serde(default)]
-    document_id: Option<String>,
+    pub(crate) document_id: Option<String>,
     #[serde(default)]
-    version: Option<i64>,
+    pub(crate) version: Option<i64>,
     /// Received mail only: `accepted` (stored, see `kind`) or `skipped` (see `reason`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
     /// The type found in the content: pdf, e_invoice, png, jpeg, text or csv.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    pub(crate) reason: Option<String>,
     /// Checksum of the stored bytes of an accepted attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sha256: Option<String>,
+    pub(crate) sha256: Option<String>,
+    /// The stored bytes were removed when the mail was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) removed: Option<bool>,
 }
 
 impl Attachment {
@@ -94,6 +97,7 @@ impl Attachment {
             kind: None,
             reason: None,
             sha256: None,
+            removed: None,
         }
     }
 }
@@ -101,66 +105,75 @@ impl Attachment {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MailRecord {
     #[serde(rename = "_id")]
-    id: String,
-    tenant_id: String,
-    organization_id: String,
-    direction: String,
-    message_id: String,
-    state: String,
-    from: String,
-    to: Vec<String>,
+    pub(crate) id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) organization_id: String,
+    pub(crate) direction: String,
+    pub(crate) message_id: String,
+    pub(crate) state: String,
+    pub(crate) from: String,
+    pub(crate) to: Vec<String>,
     /// Lowercase sender and recipients, for the per-partner list.
-    addresses: Vec<String>,
-    subject: String,
-    attachments: Vec<Attachment>,
-    about: Option<Entity>,
-    about_key: Option<String>,
-    command_id: Option<String>,
-    declaration: Option<String>,
-    actor_id: Option<String>,
-    storage_key: String,
-    size_bytes: i64,
-    sha256: String,
-    attempts: i32,
-    error: Option<String>,
+    pub(crate) addresses: Vec<String>,
+    pub(crate) subject: String,
+    pub(crate) attachments: Vec<Attachment>,
+    pub(crate) about: Option<Entity>,
+    pub(crate) about_key: Option<String>,
+    pub(crate) command_id: Option<String>,
+    pub(crate) declaration: Option<String>,
+    pub(crate) actor_id: Option<String>,
+    pub(crate) storage_key: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) sha256: String,
+    pub(crate) attempts: i32,
+    pub(crate) error: Option<String>,
     /// Why a received mail was skipped.
     #[serde(default)]
-    reason: Option<String>,
-    created_at: DateTime,
-    updated_at: DateTime,
-    sent_at: Option<DateTime>,
+    pub(crate) reason: Option<String>,
+    pub(crate) created_at: DateTime,
+    pub(crate) updated_at: DateTime,
+    pub(crate) sent_at: Option<DateTime>,
     /// The mailbox it came in on or went out from.
     #[serde(default)]
-    mailbox_id: Option<String>,
+    pub(crate) mailbox_id: Option<String>,
     /// That mailbox's purposes at the time.
     #[serde(default)]
-    purposes: Vec<Purpose>,
+    pub(crate) purposes: Vec<Purpose>,
     /// The Message-ID this mail answers.
     #[serde(default)]
-    in_reply_to: Option<String>,
+    pub(crate) in_reply_to: Option<String>,
     /// `In-Reply-To` and `References`, the conversation before this mail.
     #[serde(default)]
-    thread_ids: Vec<String>,
+    pub(crate) thread_ids: Vec<String>,
     /// The received mail a sent reply answers.
     #[serde(default)]
-    reply_to_mail: Option<String>,
+    pub(crate) reply_to_mail: Option<String>,
     /// Records the mail belongs to.
     #[serde(default)]
-    references: Vec<MailReference>,
+    pub(crate) references: Vec<MailReference>,
     /// Weak signals a person decides about; never attached on their own.
     #[serde(default)]
-    candidates: Vec<MailReference>,
+    pub(crate) candidates: Vec<MailReference>,
     /// `kind:id` and `kind#NUMBER` of references and candidates, for the lists by record.
     #[serde(default)]
-    reference_keys: Vec<String>,
+    pub(crate) reference_keys: Vec<String>,
     /// Received mail: whether the sender is a known partner or someone we wrote to.
     #[serde(default)]
-    sender_known: Option<bool>,
+    pub(crate) sender_known: Option<bool>,
     /// Received mail: where it stands as work.
     #[serde(default)]
-    work: Option<Work>,
+    pub(crate) work: Option<Work>,
     #[serde(default)]
-    history: Vec<HistoryEntry>,
+    pub(crate) history: Vec<HistoryEntry>,
+    /// Moving a deleted mail to the mailbox's trash folder.
+    #[serde(default)]
+    pub(crate) trash: Option<crate::mail_work::TrashMove>,
+    /// E-invoice attachments handed to Procurement's supplier invoice check.
+    #[serde(default)]
+    pub(crate) handoffs: Vec<crate::mail_work::Handoff>,
+    /// Unpublished and published events of this mail.
+    #[serde(default)]
+    pub(crate) events: Vec<crate::mail_events::OutboxEvent>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -183,16 +196,16 @@ pub(crate) struct Work {
 /// Who did what with a mail, and when; the system's own steps have no actor.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct HistoryEntry {
-    at: DateTime,
+    pub(crate) at: DateTime,
     #[serde(default)]
-    actor_id: Option<String>,
-    action: String,
+    pub(crate) actor_id: Option<String>,
+    pub(crate) action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
+    pub(crate) detail: Option<String>,
 }
 
 impl HistoryEntry {
-    fn system(action: &str, detail: Option<String>) -> Self {
+    pub(crate) fn system(action: &str, detail: Option<String>) -> Self {
         Self {
             at: DateTime::now(),
             actor_id: None,
@@ -221,7 +234,7 @@ struct HistoryView {
 }
 
 #[derive(Serialize)]
-struct MailView {
+pub(crate) struct MailView {
     id: String,
     direction: String,
     state: String,
@@ -252,6 +265,10 @@ struct MailView {
     #[serde(skip_serializing_if = "Option::is_none")]
     work: Option<WorkView>,
     history: Vec<HistoryView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trash: Option<crate::mail_work::TrashView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    handoffs: Vec<crate::mail_work::HandoffView>,
 }
 
 impl From<&MailRecord> for MailView {
@@ -297,6 +314,12 @@ impl From<&MailRecord> for MailView {
                     detail: entry.detail.clone(),
                 })
                 .collect(),
+            trash: record.trash.as_ref().map(crate::mail_work::TrashView::from),
+            handoffs: record
+                .handoffs
+                .iter()
+                .map(crate::mail_work::HandoffView::from)
+                .collect(),
         }
     }
 }
@@ -311,6 +334,8 @@ pub(crate) struct Mail {
     status: Collection<Document>,
     /// Sender addresses tied to a partner by a person or a sent mail.
     senders: Collection<Document>,
+    /// Procurement's supplier invoice intake for received e-invoices; `None` keeps them with the mail.
+    pub(crate) intake: Option<Arc<crate::mail_work::Intake>>,
 }
 
 fn index(keys: Document, unique: bool, name: &str, partial: Option<Document>) -> IndexModel {
@@ -388,6 +413,12 @@ impl Mail {
                     "mail_work_v1",
                     Some(doc! { "work.state": { "$type": "string" } }),
                 ),
+                index(
+                    doc! { "events.pending": 1, "created_at": 1 },
+                    false,
+                    "mail_outbox_v1",
+                    Some(doc! { "events.pending": true }),
+                ),
             ])
             .await?;
         if let Some(panel) = &panel {
@@ -399,6 +430,7 @@ impl Mail {
             messages,
             status: database.collection("mailbox_status"),
             senders: database.collection("mail_senders"),
+            intake: None,
         })
     }
 
@@ -467,7 +499,7 @@ impl Mail {
     }
 }
 
-fn scoped(tenant: Uuid, organization: Uuid) -> Document {
+pub(crate) fn scoped(tenant: Uuid, organization: Uuid) -> Document {
     doc! { "tenant_id": tenant.to_string(), "organization_id": organization.to_string() }
 }
 
@@ -515,6 +547,8 @@ struct MailboxStatus {
     last_poll_at: Option<String>,
     last_success_at: Option<String>,
     last_error: Option<String>,
+    /// Deleted mails whose move to the trash folder has an error.
+    trash_failures: i64,
 }
 
 fn endpoints(mailbox: &Mailbox) -> (Endpoint, Endpoint) {
@@ -564,6 +598,7 @@ pub(crate) async fn status(State(app): State<App>, Extension(scope): Extension<S
             last_poll_at: time("last_poll_at"),
             last_success_at: time("last_success_at"),
             last_error: state.get_str("last_error").ok().map(str::to_owned),
+            trash_failures: crate::mail_work::trash_failures(&app, mailbox).await,
         });
     }
     let fallback_purposes = mail::fallback_purposes(&company);
@@ -697,6 +732,7 @@ pub(crate) async fn poll_forever(app: App, every: Duration) {
             {
                 tracing::warn!("Mailbox status could not be written");
             }
+            crate::mail_work::background(&app, &mailbox).await;
         }
     }
 }
@@ -769,7 +805,7 @@ fn clip(value: &str, max: usize) -> String {
         .collect()
 }
 
-fn parser() -> MessageParser {
+pub(crate) fn parser() -> MessageParser {
     MessageParser::new().max_depth(6).max_parts(64)
 }
 
@@ -843,7 +879,7 @@ fn read_message(bytes: &[u8]) -> (Headers, Vec<mail_intake::Item>) {
     (headers, items)
 }
 
-fn object_key(tenant: &str, organization: &str, sha256: &str) -> String {
+pub(crate) fn object_key(tenant: &str, organization: &str, sha256: &str) -> String {
     format!("{tenant}/{organization}/mail/{sha256}")
 }
 
@@ -867,7 +903,7 @@ async fn put_object(
     }
 }
 
-const STORAGE_DOWN: &str =
+pub(crate) const STORAGE_DOWN: &str =
     "Document storage is unavailable; the message stays unread and is retried";
 
 async fn known(
@@ -997,7 +1033,7 @@ impl Mail {
     }
 
     /// Ties a recipient's or sender's address to a partner for later mail.
-    async fn learn_sender(
+    pub(crate) async fn learn_sender(
         &self,
         scope: (Uuid, Uuid),
         address: &str,
@@ -1104,7 +1140,10 @@ fn sender_key(tenant: Uuid, organization: Uuid, address: &str) -> String {
 }
 
 /// Index keys of references and candidates.
-fn reference_keys(references: &[MailReference], candidates: &[MailReference]) -> Vec<String> {
+pub(crate) fn reference_keys(
+    references: &[MailReference],
+    candidates: &[MailReference],
+) -> Vec<String> {
     let mut keys: Vec<String> = references
         .iter()
         .chain(candidates)
@@ -1187,7 +1226,7 @@ async fn insert_inbound(app: &App, mailbox: &Mailbox, mail: Received) -> Result<
         to: headers.to,
         addresses: all,
         subject: headers.subject,
-        attachments: mail.attachments,
+        attachments: mail.attachments.clone(),
         about: None,
         about_key: None,
         command_id: None,
@@ -1213,7 +1252,12 @@ async fn insert_inbound(app: &App, mailbox: &Mailbox, mail: Received) -> Result<
         sender_known: Some(matched.sender_known),
         work: Some(work),
         history,
+        trash: None,
+        handoffs: crate::mail_work::handoffs_for(&mail.attachments, &mailbox.purposes),
+        events: Vec::new(),
     };
+    let mut record = record;
+    record.events = crate::mail_work::intake_events(&record);
     match app.mail.messages.insert_one(&record).await {
         Ok(_) => Ok(()),
         Err(error) if is_duplicate(&error) => Ok(()),
@@ -1321,6 +1365,8 @@ pub(crate) struct ListQuery {
     reference: Option<String>,
     /// Mail naming one of our record numbers, e.g. PO-00000007; with `reference`, either.
     number: Option<String>,
+    /// Also mail deleted in erp4us, for the administrator's full list.
+    include_deleted: Option<bool>,
     before: Option<String>,
     limit: Option<i64>,
 }
@@ -1387,6 +1433,9 @@ pub(crate) async fn list(
             .map_err(|_| invalid("before must be an RFC 3339 time"))?;
         filter.insert("created_at", doc! { "$lt": before });
     }
+    if !query.include_deleted.unwrap_or(false) {
+        filter.insert("work.state", doc! { "$ne": "deleted" });
+    }
     let limit = query.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
         return Err(invalid("limit must be between 1 and 100"));
@@ -1424,7 +1473,7 @@ fn entity_key(value: &str) -> Reply<String> {
     Ok(entity.key())
 }
 
-async fn record(app: &App, scope: Scope, id: &str) -> Reply<MailRecord> {
+pub(crate) async fn record(app: &App, scope: Scope, id: &str) -> Reply<MailRecord> {
     let id = Uuid::try_parse(id).map_err(|_| not_found())?.to_string();
     let mut filter = scoped(scope.tenant, scope.organization);
     filter.insert("_id", id);
@@ -1436,7 +1485,7 @@ async fn record(app: &App, scope: Scope, id: &str) -> Reply<MailRecord> {
         .ok_or_else(not_found)
 }
 
-async fn stored_bytes(app: &App, record: &MailRecord) -> Reply<Vec<u8>> {
+pub(crate) async fn stored_bytes(app: &App, record: &MailRecord) -> Reply<Vec<u8>> {
     let unavailable = || {
         fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1497,7 +1546,11 @@ pub(crate) async fn attachment_file(
     let item = record
         .attachments
         .get(index)
-        .filter(|item| record.direction == INBOUND && item.status.as_deref() == Some(ACCEPTED))
+        .filter(|item| {
+            record.direction == INBOUND
+                && item.status.as_deref() == Some(ACCEPTED)
+                && item.removed != Some(true)
+        })
         .ok_or_else(not_found)?;
     let sha256 = item.sha256.as_deref().ok_or_else(not_found)?;
     let key = object_key(&record.tenant_id, &record.organization_id, sha256);
@@ -1897,6 +1950,9 @@ pub(crate) async fn send(
             action: "sent".into(),
             detail: Some(format!("mailbox {}", mailbox.id)),
         }],
+        trash: None,
+        handoffs: Vec::new(),
+        events: Vec::new(),
     };
     match app.mail.messages.insert_one(&record).await {
         Ok(_) => {}

@@ -41,7 +41,7 @@ pub(crate) struct Owners {
     by_kind: BTreeMap<String, Owner>,
 }
 
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host
