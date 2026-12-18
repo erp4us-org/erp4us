@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Documents
-  version: 1.7.0
+  version: 1.8.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
@@ -472,6 +472,80 @@ paths:
         '204': { description: The mailbox is switched off }
         '409': { description: 'The mailbox is set in the mail file, or this installation has no key for stored passwords' }
         default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mailboxes:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listMailboxes
+      description: 'Requires documents.mail.configure. Every mailbox of the company with its purposes, where they come from, and the purposes that no enabled mailbox carries and fall back to general. A company with one mailbox for everything has one entry with all purposes.'
+      responses:
+        '200': { description: The mailboxes, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxList' } } } }
+        default: { $ref: '#/components/responses/Failure' }
+    post:
+      operationId: addMailbox
+      description: 'Requires documents.mail.configure. Logs in to both servers first and adds the mailbox only if both work. At most 20 per company.'
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxInput' } } } }
+      responses:
+        '201': { description: The added mailbox, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxEntry' } } } }
+        '409': { description: 'The company''s mailboxes are set in the mail file, this installation has no key for stored passwords, or the company has 20 mailboxes' }
+        '422': { description: 'A field is invalid or a login failed (see MailboxSettingsRefused)', content: { application/problem+json: { schema: { $ref: '#/components/schemas/MailboxSettingsRefused' } } } }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mailboxes/{mailbox}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { name: mailbox, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: updateMailbox
+      description: 'Requires documents.mail.configure. Replaces the mailbox''s settings and purposes after logging in to both servers; a left-out password keeps the stored one.'
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxInput' } } } }
+      responses:
+        '200': { description: The saved mailbox, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxEntry' } } } }
+        '409': { description: 'The mailboxes are set in the mail file, or this installation has no key for stored passwords' }
+        '422': { description: 'A field is invalid or a login failed', content: { application/problem+json: { schema: { $ref: '#/components/schemas/MailboxSettingsRefused' } } } }
+        default: { $ref: '#/components/responses/Failure' }
+    delete:
+      operationId: removeMailbox
+      description: Requires documents.mail.configure. Removes the mailbox; mail received through it stays.
+      responses:
+        '204': { description: Removed }
+        '409': { description: 'The mailboxes are set in the mail file, or this installation has no key for stored passwords' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mailboxes/{mailbox}/enable:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { name: mailbox, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: enableMailbox
+      description: Requires documents.mail.configure. The mailbox is polled and used for sending again.
+      responses:
+        '200': { description: The mailbox, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxEntry' } } } }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mailboxes/{mailbox}/disable:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { name: mailbox, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: disableMailbox
+      description: Requires documents.mail.configure. The mailbox is neither polled nor used for sending; its settings stay.
+      responses:
+        '200': { description: The mailbox, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxEntry' } } } }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mailboxes/{mailbox}/test:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - { name: mailbox, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: testOneMailbox
+      description: Requires documents.mailbox.manage. Logs in to this mailbox's IMAP folder and SMTP server without sending; also for a mailbox from the mail file.
+      responses:
+        '200': { description: The result of both checks, content: { application/json: { schema: { $ref: '#/components/schemas/MailboxTest' } } } }
+        '409': { description: No mailbox is configured for this company }
+        default: { $ref: '#/components/responses/Failure' }
   /v1/documents/mailbox/test:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -498,6 +572,8 @@ paths:
         - { name: direction, in: query, schema: { type: string, enum: [inbound, outbound] } }
         - { name: address, in: query, description: 'Mail where this address is the sender or a recipient, for example a partner contact', schema: { type: string } }
         - { name: about, in: query, description: 'Sent mail about one record, as kind:id', schema: { type: string } }
+        - { name: reference, in: query, description: 'Mail in both directions belonging to one record, as kind:id: the conversation at the record', schema: { type: string } }
+        - { name: number, in: query, description: 'Mail naming one of our record numbers, e.g. PO-00000007, also before it is tied to a record; with reference, either', schema: { type: string } }
         - { name: before, in: query, description: 'Only mail stored before this time; pass the last item''s created_at for the next page', schema: { type: string, format: date-time } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
       responses:
@@ -513,7 +589,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     post:
       operationId: sendMail
-      description: Requires documents.mail.send and read authorization for every attached document; a printable record is read from its owner with the caller's credentials. Sends a plain-text mail from the company's SMTP account and stores the sent `.eml`. Idempotent per command_id; a repeated command returns the stored mail with 200 and sends again only after a failed attempt. A different mail under the same command_id returns 409. A send interrupted for more than five minutes is shown as failed, because it may have been delivered; a person decides about the retry.
+      description: Requires documents.mail.send and read authorization for every attached document; a printable record is read from its owner with the caller's credentials. Sends a plain-text mail and stores the sent `.eml` with its Message-ID and the records it is about (`references`). The from-mailbox is the one the answered mail came in on for a reply, else the first enabled mailbox with the purpose (given, or from the kind of `about`; quotation and order to sales, purchase order to purchasing, invoice and reminder to invoices_out), else general. Idempotent per command_id; a repeated command returns the stored mail with 200 and sends again only after a failed attempt. A different mail under the same command_id returns 409. A send interrupted for more than five minutes is shown as failed, because it may have been delivered; a person decides about the retry.
       requestBody:
         required: true
         content:
@@ -621,6 +697,96 @@ components:
         last_poll_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
         last_success_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
         last_error: { oneOf: [{ type: string }, { type: 'null' }] }
+        mailboxes: { type: array, description: 'Every mailbox of the company with its own poll result; the fields above repeat the `default` (or first) one', items: { $ref: '#/components/schemas/MailboxStatus' } }
+        fallback_purposes: { type: array, description: 'Purposes no enabled mailbox carries; their mail goes through the general mailbox', items: { $ref: '#/components/schemas/MailPurpose' } }
+    MailPurpose:
+      type: string
+      enum: [sales, purchasing, invoices_in, invoices_out, service, general]
+      description: 'What a mailbox is for. invoices_in are supplier invoices, invoices_out our invoices and payment reminders.'
+    MailboxStatus:
+      type: object
+      required: [id, name, purposes, enabled, imap, smtp, last_poll_at, last_success_at, last_error]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        name: { oneOf: [{ type: string }, { type: 'null' }] }
+        purposes: { type: array, items: { $ref: '#/components/schemas/MailPurpose' } }
+        enabled: { type: boolean }
+        imap: { $ref: '#/components/schemas/MailEndpoint' }
+        smtp: { $ref: '#/components/schemas/MailEndpoint' }
+        last_poll_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+        last_success_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+        last_error: { oneOf: [{ type: string }, { type: 'null' }] }
+    MailboxEntry:
+      type: object
+      required: [id, name, purposes, enabled, imap, smtp, updated_at]
+      additionalProperties: false
+      properties:
+        id: { type: string, description: 'Stable within the company; `default` for the mailbox taken over from the single-mailbox settings' }
+        name: { oneOf: [{ type: string }, { type: 'null' }] }
+        purposes: { type: array, minItems: 1, items: { $ref: '#/components/schemas/MailPurpose' } }
+        enabled: { type: boolean, description: A disabled mailbox is neither polled nor used for sending }
+        imap: { $ref: '#/components/schemas/MailSettingsEndpoint' }
+        smtp: { $ref: '#/components/schemas/MailSettingsEndpoint' }
+        updated_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
+    MailboxList:
+      type: object
+      required: [source, editable, items, fallback_purposes]
+      additionalProperties: false
+      properties:
+        source: { type: string, enum: [file, panel, none] }
+        editable: { type: boolean }
+        items: { type: array, items: { $ref: '#/components/schemas/MailboxEntry' } }
+        fallback_purposes: { type: array, items: { $ref: '#/components/schemas/MailPurpose' } }
+    MailboxInput:
+      type: object
+      required: [purposes, imap, smtp]
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 80 }
+        purposes: { type: array, minItems: 1, items: { $ref: '#/components/schemas/MailPurpose' } }
+        enabled: { type: boolean, default: true }
+        imap:
+          type: object
+          required: [host, port, tls, user]
+          additionalProperties: false
+          properties:
+            host: { type: string }
+            port: { type: integer, minimum: 1, maximum: 65535 }
+            tls: { type: string, enum: [tls, starttls, none] }
+            user: { type: string }
+            password: { type: string, writeOnly: true, description: Leave out to keep the stored password }
+            folder: { type: string, default: INBOX }
+            trash_folder: { type: string, default: Trash, description: 'Where a mail deleted in erp4us is moved; it stays restorable in the mail program' }
+        smtp: { $ref: '#/components/schemas/MailboxSettingsInput/properties/smtp' }
+    MailReference:
+      type: object
+      required: [kind, id, source, confidence]
+      additionalProperties: false
+      properties:
+        kind: { type: string, description: 'Record kind, e.g. order-purchase-order, sales-quotation, sales-order, sales-invoice, supplier-invoice, partner, serial-number' }
+        id: { oneOf: [{ type: string, format: uuid }, { type: 'null' }], description: Unknown for a number that is not tied to a record yet }
+        number: { type: string }
+        source: { type: string, enum: [thread, number, sender, person, e_invoice, sent], description: 'thread: the mail answers a stored mail; number: our record number is in the subject or text; sender: the address is tied to a partner; person: a person assigned it; e_invoice: created from its e-invoice; sent: named when sending' }
+        confidence: { type: string, enum: [high, medium, low] }
+    MailWork:
+      type: object
+      required: [state, priority, purpose, role]
+      additionalProperties: false
+      properties:
+        state: { type: string, enum: [new, assigned, done, deleted] }
+        priority: { type: string, enum: [high, normal, low] }
+        purpose: { $ref: '#/components/schemas/MailPurpose' }
+        role: { type: string, description: 'The predefined role that works this purpose: sales, purchasing or administrator' }
+    MailHistoryEntry:
+      type: object
+      required: [at, actor_id, action]
+      additionalProperties: false
+      properties:
+        at: { type: string, format: date-time }
+        actor_id: { oneOf: [{ type: string }, { type: 'null' }], description: None for the system's own steps }
+        action: { type: string }
+        detail: { type: string }
     MailSettingsEndpoint:
       type: object
       required: [host, port, tls, user, password_set]
@@ -631,6 +797,7 @@ components:
         tls: { type: string, enum: [tls, starttls, none] }
         user: { type: string }
         folder: { type: string, description: IMAP only }
+        trash_folder: { type: string, description: IMAP only; not in the single-mailbox settings }
         from: { type: string, description: SMTP only; the sender address }
         password_set: { type: boolean }
     MailboxSettings:
@@ -730,6 +897,15 @@ components:
         sent_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
         reason: { type: string, description: 'Why a received mail was skipped' }
         text: { type: string, description: 'Only on a single message: its plain text, as the sender wrote it' }
+        mailbox_id: { oneOf: [{ type: string }, { type: 'null' }], description: The mailbox it came in on or went out from }
+        purposes: { type: array, items: { $ref: '#/components/schemas/MailPurpose' }, description: That mailbox's purposes at the time }
+        in_reply_to: { oneOf: [{ type: string }, { type: 'null' }], description: The Message-ID this mail answers }
+        reply_to_mail: { oneOf: [{ type: string, format: uuid }, { type: 'null' }], description: The received mail a sent reply answers }
+        references: { type: array, items: { $ref: '#/components/schemas/MailReference' }, description: Records the mail belongs to }
+        candidates: { type: array, items: { $ref: '#/components/schemas/MailReference' }, description: 'Weak signals (a number not tied to a record, a serial number); never attached without a person' }
+        sender_known: { type: boolean, description: 'Received mail: false when the sender is neither tied to a partner nor someone the company wrote to' }
+        work: { $ref: '#/components/schemas/MailWork' }
+        history: { type: array, items: { $ref: '#/components/schemas/MailHistoryEntry' } }
     MailPage:
       type: object
       required: [items]
@@ -765,6 +941,20 @@ components:
                   kind: { $ref: '#/components/schemas/EntityKind' }
                   id: { type: string, format: uuid }
         about: { oneOf: [{ $ref: '#/components/schemas/Reference' }, { type: 'null' }] }
+        reply_to: { type: string, format: uuid, description: 'A received mail this answers: the mail goes out from the mailbox it came in on with In-Reply-To and References, the subject gets "Re: ", and it keeps that mail''s records' }
+        purpose: { $ref: '#/components/schemas/MailPurpose' }
+        references:
+          type: array
+          maxItems: 10
+          description: 'More records the mail is about. A partner here ties the recipients'' addresses to that partner for later received mail.'
+          items:
+            type: object
+            required: [kind, id]
+            additionalProperties: false
+            properties:
+              kind: { $ref: '#/components/schemas/EntityKind' }
+              id: { type: string, format: uuid }
+              number: { type: string, pattern: '^[A-Z0-9-]{1,40}$' }
     Problem:
       $ref: '../schemas/problem-v1.json'
     Sha256: { type: string, pattern: '^[0-9a-f]{64}$' }

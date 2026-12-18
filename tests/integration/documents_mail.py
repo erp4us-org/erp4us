@@ -69,20 +69,28 @@ def greenmail():
 
 QUOTATION = str(uuid4())
 QUOTATION_PDF = doc.pdf("SQ-00000012")
+PURCHASE_ORDER = str(uuid4())
+PURCHASE_ORDER_PDF = doc.pdf("PO-00000007")
 
 
 @contextmanager
 def quotation_owner():
-    """A stand-in for Sales' printable quotation: `{path}/pdf` of one issued quotation."""
+    """Stand-ins for the printable quotation and purchase order: `{path}/pdf` of one record each."""
+    printable = {
+        f"/v1/sales/quotations/{QUOTATION}/pdf": ("SQ-00000012.pdf", QUOTATION_PDF),
+        f"/v1/procurement/purchase-orders/{PURCHASE_ORDER}/pdf": ("PO-00000007.pdf", PURCHASE_ORDER_PDF),
+    }
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == f"/v1/sales/quotations/{QUOTATION}/pdf" and self.headers.get("Authorization"):
+            if self.path in printable and self.headers.get("Authorization"):
+                name, body = printable[self.path]
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
-                self.send_header("Content-Disposition", 'inline; filename="SQ-00000012.pdf"')
-                self.send_header("Content-Length", str(len(QUOTATION_PDF)))
+                self.send_header("Content-Disposition", f'inline; filename="{name}"')
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(QUOTATION_PDF)
+                self.wfile.write(body)
             else:
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
@@ -94,7 +102,10 @@ def quotation_owner():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        yield {"host": "127.0.0.1", "port": server.server_address[1], "path": "/v1/sales/quotations/{id}"}
+        port = server.server_address[1]
+        yield {"sales-quotation": {"host": "127.0.0.1", "port": port, "path": "/v1/sales/quotations/{id}"},
+               "order-purchase-order": {"host": "127.0.0.1", "port": port,
+                                        "path": "/v1/procurement/purchase-orders/{id}"}}
     finally:
         server.shutdown()
 
@@ -117,7 +128,9 @@ def inbox(ports):
         imap.select("INBOX", readonly=True)
         unseen = imap.search(None, "UNSEEN")[1][0].split()
         found = imap.search(None, "ALL")[1][0].split()
-        raw = [imap.fetch(number, "(BODY.PEEK[])")[1][0][1] for number in found]
+        # The poller may set flags meanwhile; such unsolicited FETCH lines are not messages.
+        raw = [next(part[1] for part in imap.fetch(number, "(BODY.PEEK[])")[1] if isinstance(part, tuple))
+               for number in found]
     return len(unseen), raw
 
 
@@ -333,6 +346,98 @@ def exercise_panel(call, ports):
                scope=NO_MAILBOX)
 
 
+def exercise_thread(call, ports):
+    """One round of mail as a process: we send PO-00000007 to the supplier, the supplier answers
+    in the thread with a confirmation PDF, and the answer is matched to the purchase order by its
+    In-Reply-To header, before any number or sender."""
+    reference = {"kind": "order-purchase-order", "id": PURCHASE_ORDER}
+    sent = call.ok(201, "POST", "/v1/documents/mail/outbound", {
+        "command_id": uuid4().hex, "to": [SUPPLIER], "subject": "Bestellung PO-00000007",
+        "text": "Guten Tag,\nanbei unsere Bestellung.\n", "attachments": [reference], "about": reference,
+    })
+    assert sent["state"] == "sent" and sent["mailbox_id"] == "default", sent
+    assert sent["references"] == [{**reference, "number": "PO-00000007", "source": "sent", "confidence": "high"}], sent
+
+    confirmation = doc.pdf("AB 4711")
+    answer = EmailMessage()
+    answer["From"], answer["To"] = f"Synthetic Supplier <{SUPPLIER}>", ADDRESS
+    answer["Subject"] = "AW: Bestellung"  # the mail program dropped the number
+    answer["Message-ID"] = "<ab-4711@supplier.example>"
+    answer["In-Reply-To"] = f"<{sent['message_id']}>"
+    answer["References"] = f"<{sent['message_id']}>"
+    answer.set_content("Wir bestätigen Ihre Bestellung, Lieferung KW 3.")
+    answer.add_attachment(confirmation, maintype="application", subtype="pdf", filename="AB 4711.pdf")
+    with smtplib.SMTP("127.0.0.1", ports["smtp"], timeout=10) as smtp:
+        smtp.send_message(answer)
+
+    conversation = f"/v1/documents/mail?reference=order-purchase-order:{PURCHASE_ORDER}"
+    eventually(lambda: len(call.ok(200, "GET", conversation)["items"]) == 2, "the answer in the PO conversation")
+    received, ours = call.ok(200, "GET", conversation)["items"]
+    assert ours["id"] == sent["id"] and received["direction"] == "inbound", received
+    assert received["in_reply_to"] == sent["message_id"]
+    assert received["references"] == [{**reference, "number": "PO-00000007", "source": "thread",
+                                       "confidence": "high"}], received
+    assert received["work"] == {"state": "new", "priority": "normal", "purpose": "purchasing",
+                                "role": "purchasing"}, received
+    assert received["mailbox_id"] == "default" and received["sender_known"] is True
+    assert received["attachments"][0]["kind"] == "pdf"
+    assert [entry["action"] for entry in received["history"]] == ["received", "matched"]
+    # The number finds the same conversation.
+    by_number = call.ok(200, "GET", "/v1/documents/mail?number=PO-00000007")["items"]
+    assert {item["id"] for item in by_number} == {sent["id"], received["id"]}
+
+    # A reply goes out from the mailbox it came in on, in the same thread, with the records.
+    reply = call.ok(201, "POST", "/v1/documents/mail/outbound", {
+        "command_id": uuid4().hex, "to": [SUPPLIER], "subject": "Bestellung", "text": "Danke.",
+        "reply_to": received["id"],
+    })
+    assert reply["subject"] == "Re: Bestellung" and reply["reply_to_mail"] == received["id"], reply
+    assert reply["in_reply_to"] == "ab-4711@supplier.example" and reply["mailbox_id"] == "default"
+    assert reply["references"][0]["id"] == PURCHASE_ORDER
+    stored = call.ok(200, "GET", f"/v1/documents/mail/{reply['id']}")
+    assert stored["state"] == "sent"
+
+    # A mail naming a number we never sent is only a candidate; nothing is attached.
+    deliver(ports, "Anfrage zu SO-00000099", "<ask-99@stranger.example>", "Wo bleibt SO-00000099?")
+    def asked():
+        items = call.ok(200, "GET", "/v1/documents/mail?number=SO-00000099")["items"]
+        return items[0] if items else None
+    eventually(asked, "the mail with an unknown number")
+    item = asked()
+    assert item["references"] == [] and item["candidates"] == [
+        {"kind": "sales-order", "id": None, "number": "SO-00000099", "source": "number", "confidence": "low"}], item
+
+
+def exercise_mailboxes(call, ports):
+    """Several mailboxes with purposes for a company set up in Administration."""
+    path = "/v1/documents/mailboxes"
+    assert call.ok(200, "GET", path)["source"] == "file"
+    call.fails(409, "POST", path, {})  # the mail file wins for this company
+    empty = call.ok(200, "GET", path, scope=NO_MAILBOX)
+    assert empty["items"] == [] and "general" in empty["fallback_purposes"], empty
+    box = {
+        "name": "Einkauf", "purposes": ["purchasing", "invoices_in"],
+        "imap": {"host": "127.0.0.1", "port": ports["imap"], "tls": "none", "user": USER,
+                 "password": PASSWORD, "trash_folder": "Trash"},
+        "smtp": {"host": "127.0.0.1", "port": ports["smtp"], "tls": "none", "user": USER,
+                 "password": PASSWORD, "from": ADDRESS},
+    }
+    created = call.ok(201, "POST", path, box, scope=NO_MAILBOX)
+    assert created["purposes"] == ["purchasing", "invoices_in"] and created["enabled"], created
+    listed = call.ok(200, "GET", path, scope=NO_MAILBOX)
+    assert [item["id"] for item in listed["items"]] == [created["id"]]
+    assert "purchasing" not in listed["fallback_purposes"] and "sales" in listed["fallback_purposes"]
+    assert call.ok(200, "POST", f"{path}/{created['id']}/test", scope=NO_MAILBOX)["imap"]["ok"]
+    assert call.ok(200, "POST", f"{path}/{created['id']}/disable", scope=NO_MAILBOX)["enabled"] is False
+    status = call.ok(200, "GET", "/v1/documents/mailbox", scope=NO_MAILBOX)
+    assert status["mailboxes"][0]["enabled"] is False, status
+    call.fails(409, "POST", "/v1/documents/mail/outbound", {
+        "command_id": uuid4().hex, "to": ["kunde@example.test"], "subject": "Hallo", "text": "x"},
+        scope=NO_MAILBOX)
+    call.ok(204, "DELETE", f"{path}/{created['id']}", scope=NO_MAILBOX)
+    assert call.ok(200, "GET", path, scope=NO_MAILBOX)["items"] == []
+
+
 def main():
     assert doc.BINARY.exists(), f"Build {doc.BINARY} first"
     with TemporaryDirectory() as directory, fixture_s3("documents") as s3, greenmail() as ports, \
@@ -349,7 +454,7 @@ def main():
             extra = {"ERP4US_DOCUMENTS_MAIL_FILE": str(mail_file(directory, ports)),
                      "ERP4US_DOCUMENTS_MAIL_KEY_FILE": str(key),
                      "DOCUMENTS_MAIL_POLL_SECONDS": "1"}
-            owners = doc.article_owner(md_port) | {"sales-quotation": quotations}
+            owners = doc.article_owner(md_port) | quotations
             with doc.documents(uris["documents"], directory, s3, owners,
                                log="documents-mail.log", extra_env=extra) as port:
                 call = doc.Docs(port)
@@ -357,6 +462,8 @@ def main():
                 exercise_test_and_errors(call, ports)
                 exercise_outbound(call, Client(md_port), ports)
                 exercise_panel(call, ports)
+                exercise_thread(call, ports)
+                exercise_mailboxes(call, ports)
             log = (Path(directory) / "documents-mail.log").read_text()
             assert PASSWORD not in log and "wrong-synthetic-pass" not in log, "a mail password reached the log"
     print("Documents mail: inbound once per Message-ID, connection test, idempotent sending, settings from Administration passed")

@@ -1,19 +1,26 @@
-//! Company mailbox settings entered in Administration.
+//! Company mailboxes entered in Administration.
 //!
-//! Stored per company in `mail_settings`. Passwords are sealed with AES-256-GCM under a key
-//! read from `ERP4US_DOCUMENTS_MAIL_KEY_FILE`; the key never reaches the database. The
-//! operator's mail file wins over these settings for the same company. A save first logs in
-//! to both servers and keeps nothing that does not work.
+//! A company has one or more mailboxes, each stored in `mailboxes` with its purposes. Passwords
+//! are sealed with AES-256-GCM under a key read from `ERP4US_DOCUMENTS_MAIL_KEY_FILE`; the key
+//! never reaches the database. The operator's mail file wins over these settings for the same
+//! company. A save first logs in to both servers and keeps nothing that does not work.
+//!
+//! The earlier single mailbox per company (`mail_settings`) is taken over once at start as the
+//! mailbox `default` with every purpose, so an existing install keeps working unchanged.
 use crate::{
-    http::{App, Fail, Reply, conflict, db_error, invalid, json, parse_json},
-    mail::{self, Imap, Mailbox, Secret, Smtp, Tls, valid_host, valid_text},
+    http::{App, Fail, Reply, conflict, db_error, invalid, json, not_found, parse_json},
+    mail::{
+        self, DEFAULT_ID, Imap, Mailbox, Purpose, Secret, Smtp, Tls, valid_folder, valid_host,
+        valid_purposes, valid_text,
+    },
     mail_api::Check,
     model::rfc3339,
+    store::is_duplicate,
 };
 use axum::{
     Extension,
     body::Bytes,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
 };
@@ -22,8 +29,9 @@ use erp4us_identity::Scope;
 use futures_util::TryStreamExt;
 use lettre::Address;
 use mongodb::{
-    Collection, Database,
+    Collection, Database, IndexModel,
     bson::{DateTime, doc},
+    options::IndexOptions,
 };
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
@@ -35,13 +43,14 @@ use uuid::Uuid;
 
 const NOT_AVAILABLE: &str = "Mailbox settings in Administration are not available on this installation; the operator sets the mailbox in the mail file on the server";
 const SET_IN_FILE: &str = "This mailbox is set on the server in the mail file; change it there or remove it from the file";
-const UNREADABLE: &str = "The stored mailbox password cannot be read on this server; enter the passwords again in Administration";
+const MAX_MAILBOXES: u64 = 20;
 
-/// The sealing key and the settings collection; absent without a key file.
+/// The sealing key and the settings collections; absent without a key file.
 #[derive(Clone)]
 pub(crate) struct Panel {
     key: Arc<LessSafeKey>,
-    settings: Collection<Stored>,
+    legacy: Collection<Legacy>,
+    mailboxes: Collection<Stored>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +60,8 @@ struct StoredImap {
     tls: Tls,
     user: String,
     folder: String,
+    #[serde(default = "mail::trash")]
+    trash_folder: String,
     password: String,
 }
 
@@ -64,8 +75,9 @@ struct StoredSmtp {
     password: String,
 }
 
+/// The earlier single mailbox of a company, sealed with the first binding.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Stored {
+struct Legacy {
     #[serde(rename = "_id")]
     id: String,
     tenant_id: String,
@@ -74,15 +86,40 @@ pub(crate) struct Stored {
     smtp: StoredSmtp,
     updated_at: DateTime,
     updated_by: String,
+    #[serde(default)]
+    migrated: bool,
 }
 
-fn settings_id(tenant: Uuid, organization: Uuid) -> String {
-    format!("{tenant}:{organization}")
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Stored {
+    #[serde(rename = "_id")]
+    key: String,
+    id: String,
+    tenant_id: String,
+    organization_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    purposes: Vec<Purpose>,
+    enabled: bool,
+    imap: StoredImap,
+    smtp: StoredSmtp,
+    created_at: DateTime,
+    updated_at: DateTime,
+    updated_by: String,
+}
+
+fn stored_key(tenant: Uuid, organization: Uuid, id: &str) -> String {
+    format!("{tenant}:{organization}:{id}")
 }
 
 /// Binds a sealed password to its company and side, so a copied value does not open elsewhere.
-fn aad(tenant: Uuid, organization: Uuid, side: &str) -> String {
+fn legacy_aad(tenant: Uuid, organization: Uuid, side: &str) -> String {
     format!("erp4us-documents-mail-v1:{tenant}:{organization}:{side}")
+}
+
+/// Binds a sealed password to its company, mailbox and side.
+fn aad(tenant: Uuid, organization: Uuid, mailbox: &str, side: &str) -> String {
+    format!("erp4us-documents-mail-v2:{tenant}:{organization}:{mailbox}:{side}")
 }
 
 fn seal(key: &LessSafeKey, aad: &str, plain: &str) -> Option<String> {
@@ -128,6 +165,13 @@ fn parse_key(bytes: &[u8]) -> io::Result<LessSafeKey> {
         .map_err(|_| io::Error::other("The Documents mail key file is not a valid key"))
 }
 
+fn scope_ids(stored: &Stored) -> Option<(Uuid, Uuid)> {
+    Some((
+        Uuid::try_parse(&stored.tenant_id).ok()?,
+        Uuid::try_parse(&stored.organization_id).ok()?,
+    ))
+}
+
 impl Panel {
     /// Without `ERP4US_DOCUMENTS_MAIL_KEY_FILE` the panel is off and only the mail file counts.
     pub(crate) fn from_env(database: &Database) -> io::Result<Option<Self>> {
@@ -138,69 +182,186 @@ impl Panel {
             .map_err(|_| io::Error::other("Cannot read the Documents mail key file"))?;
         Ok(Some(Self {
             key: Arc::new(parse_key(&bytes)?),
-            settings: database.collection("mail_settings"),
+            legacy: database.collection("mail_settings"),
+            mailboxes: database.collection("mailboxes"),
         }))
+    }
+
+    /// Indexes, and the earlier single mailbox of each company taken over as `default` with
+    /// every purpose. A legacy entry whose passwords no longer open stays where it is.
+    pub(crate) async fn prepare(&self) -> mongodb::error::Result<()> {
+        self.mailboxes
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "tenant_id": 1, "organization_id": 1, "created_at": 1, "_id": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name("mailbox_company_v1".to_owned())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+        let legacy: Vec<Legacy> = self
+            .legacy
+            .find(doc! { "migrated": { "$ne": true } })
+            .await?
+            .try_collect()
+            .await?;
+        for old in legacy {
+            let (Ok(tenant), Ok(organization)) = (
+                Uuid::try_parse(&old.tenant_id),
+                Uuid::try_parse(&old.organization_id),
+            ) else {
+                continue;
+            };
+            let opened = open(
+                &self.key,
+                &legacy_aad(tenant, organization, "imap"),
+                &old.imap.password,
+            )
+            .zip(open(
+                &self.key,
+                &legacy_aad(tenant, organization, "smtp"),
+                &old.smtp.password,
+            ));
+            let Some((imap_password, smtp_password)) = opened else {
+                tracing::warn!("A stored mailbox password cannot be read; it was not taken over");
+                continue;
+            };
+            let reseal = |side: &str, secret: &Secret| {
+                seal(
+                    &self.key,
+                    &aad(tenant, organization, DEFAULT_ID, side),
+                    secret.expose(),
+                )
+            };
+            let (Some(imap), Some(smtp)) = (
+                reseal("imap", &imap_password),
+                reseal("smtp", &smtp_password),
+            ) else {
+                continue;
+            };
+            let stored = Stored {
+                key: stored_key(tenant, organization, DEFAULT_ID),
+                id: DEFAULT_ID.into(),
+                tenant_id: old.tenant_id.clone(),
+                organization_id: old.organization_id.clone(),
+                name: None,
+                purposes: Purpose::ALL.to_vec(),
+                enabled: true,
+                imap: StoredImap {
+                    password: imap,
+                    ..old.imap
+                },
+                smtp: StoredSmtp {
+                    password: smtp,
+                    ..old.smtp
+                },
+                created_at: old.updated_at,
+                updated_at: old.updated_at,
+                updated_by: old.updated_by,
+            };
+            match self.mailboxes.insert_one(&stored).await {
+                Ok(_) => {}
+                Err(error) if is_duplicate(&error) => {}
+                Err(error) => return Err(error),
+            }
+            self.legacy
+                .update_one(
+                    doc! { "_id": &old.id },
+                    doc! { "$set": { "migrated": true } },
+                )
+                .await?;
+            tracing::info!("A single company mailbox was taken over with every purpose");
+        }
+        Ok(())
+    }
+
+    async fn company(
+        &self,
+        tenant: Uuid,
+        organization: Uuid,
+    ) -> mongodb::error::Result<Vec<Stored>> {
+        self.mailboxes
+            .find(doc! { "tenant_id": tenant.to_string(), "organization_id": organization.to_string() })
+            .sort(doc! { "created_at": 1, "_id": 1 })
+            .await?
+            .try_collect()
+            .await
     }
 
     async fn load(
         &self,
         tenant: Uuid,
         organization: Uuid,
+        id: &str,
     ) -> mongodb::error::Result<Option<Stored>> {
-        self.settings
-            .find_one(doc! { "_id": settings_id(tenant, organization) })
+        self.mailboxes
+            .find_one(doc! { "_id": stored_key(tenant, organization, id) })
             .await
     }
 
     pub(crate) async fn all(&self) -> mongodb::error::Result<Vec<Stored>> {
-        self.settings.find(doc! {}).await?.try_collect().await
+        self.mailboxes
+            .find(doc! {})
+            .sort(doc! { "tenant_id": 1, "organization_id": 1, "created_at": 1, "_id": 1 })
+            .await?
+            .try_collect()
+            .await
     }
 
     /// The mailbox with both passwords opened, or `None` if the key no longer fits.
     pub(crate) fn mailbox(&self, stored: &Stored) -> Option<Mailbox> {
-        let tenant = Uuid::try_parse(&stored.tenant_id).ok()?;
-        let organization = Uuid::try_parse(&stored.organization_id).ok()?;
-        let imap_password = open(
-            &self.key,
-            &aad(tenant, organization, "imap"),
-            &stored.imap.password,
-        )?;
-        let smtp_password = open(
-            &self.key,
-            &aad(tenant, organization, "smtp"),
-            &stored.smtp.password,
-        )?;
+        let (tenant, organization) = scope_ids(stored)?;
+        let side = |side: &str, sealed: &str| {
+            open(
+                &self.key,
+                &aad(tenant, organization, &stored.id, side),
+                sealed,
+            )
+        };
         Some(Mailbox {
             tenant_id: tenant,
             organization_id: organization,
+            id: stored.id.clone(),
+            name: stored.name.clone(),
+            purposes: stored.purposes.clone(),
+            enabled: stored.enabled,
             imap: Imap {
                 host: stored.imap.host.clone(),
                 port: u16::try_from(stored.imap.port).ok()?,
                 tls: stored.imap.tls,
                 user: stored.imap.user.clone(),
-                password: imap_password,
+                password: side("imap", &stored.imap.password)?,
                 folder: stored.imap.folder.clone(),
+                trash_folder: stored.imap.trash_folder.clone(),
             },
             smtp: Smtp {
                 host: stored.smtp.host.clone(),
                 port: u16::try_from(stored.smtp.port).ok()?,
                 tls: stored.smtp.tls,
                 user: stored.smtp.user.clone(),
-                password: smtp_password,
+                password: side("smtp", &stored.smtp.password)?,
                 from: stored.smtp.from.clone(),
             },
         })
     }
 
-    /// The company's mailbox from Administration, if one is saved.
-    pub(crate) async fn get(&self, tenant: Uuid, organization: Uuid) -> Reply<Option<Mailbox>> {
-        match self.load(tenant, organization).await.map_err(db_error)? {
-            None => Ok(None),
-            Some(stored) => self
-                .mailbox(&stored)
-                .map(Some)
-                .ok_or_else(|| conflict(UNREADABLE)),
-        }
+    /// The company's mailboxes from Administration, in their order. One whose password no
+    /// longer opens is left out and logged; its status names the problem.
+    pub(crate) async fn get(&self, tenant: Uuid, organization: Uuid) -> Reply<Vec<Arc<Mailbox>>> {
+        let stored = self.company(tenant, organization).await.map_err(db_error)?;
+        Ok(stored
+            .iter()
+            .filter_map(|stored| {
+                let mailbox = self.mailbox(stored);
+                if mailbox.is_none() {
+                    tracing::warn!("A stored mailbox password cannot be read");
+                }
+                mailbox.map(Arc::new)
+            })
+            .collect())
     }
 }
 
@@ -215,10 +376,88 @@ struct EndpointView {
     #[serde(skip_serializing_if = "Option::is_none")]
     folder: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    trash_folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<String>,
     password_set: bool,
 }
 
+/// One mailbox as Administration shows it.
+#[derive(Serialize)]
+struct MailboxView {
+    id: String,
+    name: Option<String>,
+    purposes: Vec<Purpose>,
+    enabled: bool,
+    imap: EndpointView,
+    smtp: EndpointView,
+    updated_at: Option<String>,
+}
+
+impl MailboxView {
+    fn from_file(mailbox: &Mailbox) -> Self {
+        Self {
+            id: mailbox.id.clone(),
+            name: mailbox.name.clone(),
+            purposes: mailbox.purposes.clone(),
+            enabled: mailbox.enabled,
+            imap: EndpointView {
+                host: mailbox.imap.host.clone(),
+                port: mailbox.imap.port,
+                tls: mailbox.imap.tls,
+                user: mailbox.imap.user.clone(),
+                folder: Some(mailbox.imap.folder.clone()),
+                trash_folder: Some(mailbox.imap.trash_folder.clone()),
+                from: None,
+                password_set: true,
+            },
+            smtp: EndpointView {
+                host: mailbox.smtp.host.clone(),
+                port: mailbox.smtp.port,
+                tls: mailbox.smtp.tls,
+                user: mailbox.smtp.user.clone(),
+                folder: None,
+                trash_folder: None,
+                from: Some(mailbox.smtp.from.clone()),
+                password_set: true,
+            },
+            updated_at: None,
+        }
+    }
+
+    fn from_stored(stored: &Stored) -> Self {
+        Self {
+            id: stored.id.clone(),
+            name: stored.name.clone(),
+            purposes: stored.purposes.clone(),
+            enabled: stored.enabled,
+            imap: EndpointView {
+                host: stored.imap.host.clone(),
+                port: u16::try_from(stored.imap.port).unwrap_or_default(),
+                tls: stored.imap.tls,
+                user: stored.imap.user.clone(),
+                folder: Some(stored.imap.folder.clone()),
+                trash_folder: Some(stored.imap.trash_folder.clone()),
+                from: None,
+                password_set: !stored.imap.password.is_empty(),
+            },
+            smtp: EndpointView {
+                host: stored.smtp.host.clone(),
+                port: u16::try_from(stored.smtp.port).unwrap_or_default(),
+                tls: stored.smtp.tls,
+                user: stored.smtp.user.clone(),
+                folder: None,
+                trash_folder: None,
+                from: Some(stored.smtp.from.clone()),
+                password_set: !stored.smtp.password.is_empty(),
+            },
+            updated_at: Some(rfc3339(stored.updated_at)),
+        }
+    }
+}
+
+/// The earlier single-mailbox view, kept for existing clients: the `default` mailbox (or the
+/// first one) of the company.
 #[derive(Serialize)]
 struct SettingsView {
     source: &'static str,
@@ -239,73 +478,92 @@ impl SettingsView {
         }
     }
 
-    fn from_file(mailbox: &Mailbox) -> Self {
+    fn of(source: &'static str, editable: bool, view: MailboxView) -> Self {
+        let strip = |mut endpoint: EndpointView| {
+            endpoint.trash_folder = None;
+            endpoint
+        };
         Self {
-            source: "file",
-            editable: false,
-            imap: Some(EndpointView {
-                host: mailbox.imap.host.clone(),
-                port: mailbox.imap.port,
-                tls: mailbox.imap.tls,
-                user: mailbox.imap.user.clone(),
-                folder: Some(mailbox.imap.folder.clone()),
-                from: None,
-                password_set: true,
-            }),
-            smtp: Some(EndpointView {
-                host: mailbox.smtp.host.clone(),
-                port: mailbox.smtp.port,
-                tls: mailbox.smtp.tls,
-                user: mailbox.smtp.user.clone(),
-                folder: None,
-                from: Some(mailbox.smtp.from.clone()),
-                password_set: true,
-            }),
-            updated_at: None,
-        }
-    }
-
-    fn from_stored(stored: &Stored) -> Self {
-        Self {
-            source: "panel",
-            editable: true,
-            imap: Some(EndpointView {
-                host: stored.imap.host.clone(),
-                port: u16::try_from(stored.imap.port).unwrap_or_default(),
-                tls: stored.imap.tls,
-                user: stored.imap.user.clone(),
-                folder: Some(stored.imap.folder.clone()),
-                from: None,
-                password_set: !stored.imap.password.is_empty(),
-            }),
-            smtp: Some(EndpointView {
-                host: stored.smtp.host.clone(),
-                port: u16::try_from(stored.smtp.port).unwrap_or_default(),
-                tls: stored.smtp.tls,
-                user: stored.smtp.user.clone(),
-                folder: None,
-                from: Some(stored.smtp.from.clone()),
-                password_set: !stored.smtp.password.is_empty(),
-            }),
-            updated_at: Some(rfc3339(stored.updated_at)),
+            source,
+            editable,
+            imap: Some(strip(view.imap)),
+            smtp: Some(view.smtp),
+            updated_at: view.updated_at,
         }
     }
 }
 
+/// The whole company: where its mailboxes come from, each mailbox, and the purposes that no
+/// enabled mailbox carries and therefore fall back to `general`.
+#[derive(Serialize)]
+struct ListView {
+    source: &'static str,
+    editable: bool,
+    items: Vec<MailboxView>,
+    fallback_purposes: Vec<Purpose>,
+}
+
+fn primary<T>(items: Vec<T>, id: impl Fn(&T) -> &str) -> Option<T> {
+    let position = items
+        .iter()
+        .position(|item| id(item) == DEFAULT_ID)
+        .unwrap_or(0);
+    items.into_iter().nth(position)
+}
+
 pub(crate) async fn get(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
-    if let Some(mailbox) = app.mail.file.get(scope.tenant, scope.organization) {
-        return Ok(json(StatusCode::OK, &SettingsView::from_file(&mailbox)));
+    if let Some(company) = app.mail.file.get(scope.tenant, scope.organization) {
+        let view = primary(company.to_vec(), |mailbox| mailbox.id.as_str())
+            .map(|mailbox| SettingsView::of("file", false, MailboxView::from_file(&mailbox)))
+            .unwrap_or_else(|| SettingsView::empty(false));
+        return Ok(json(StatusCode::OK, &view));
     }
     let Some(panel) = &app.mail.panel else {
         return Ok(json(StatusCode::OK, &SettingsView::empty(false)));
     };
-    let view = match panel
-        .load(scope.tenant, scope.organization)
+    let stored = panel
+        .company(scope.tenant, scope.organization)
         .await
-        .map_err(db_error)?
-    {
-        Some(stored) => SettingsView::from_stored(&stored),
+        .map_err(db_error)?;
+    let view = match primary(stored, |stored| stored.id.as_str()) {
+        Some(stored) => SettingsView::of("panel", true, MailboxView::from_stored(&stored)),
         None => SettingsView::empty(true),
+    };
+    Ok(json(StatusCode::OK, &view))
+}
+
+pub(crate) async fn list(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
+    let view = if let Some(company) = app.mail.file.get(scope.tenant, scope.organization) {
+        ListView {
+            source: "file",
+            editable: false,
+            items: company.iter().map(|m| MailboxView::from_file(m)).collect(),
+            fallback_purposes: mail::fallback_purposes(&company),
+        }
+    } else if let Some(panel) = &app.mail.panel {
+        let stored = panel
+            .company(scope.tenant, scope.organization)
+            .await
+            .map_err(db_error)?;
+        let mut fallback: Vec<Purpose> = Purpose::ALL.to_vec();
+        fallback.retain(|purpose| {
+            !stored
+                .iter()
+                .any(|stored| stored.enabled && stored.purposes.contains(purpose))
+        });
+        ListView {
+            source: if stored.is_empty() { "none" } else { "panel" },
+            editable: true,
+            items: stored.iter().map(MailboxView::from_stored).collect(),
+            fallback_purposes: fallback,
+        }
+    } else {
+        ListView {
+            source: "none",
+            editable: false,
+            items: Vec::new(),
+            fallback_purposes: Purpose::ALL.to_vec(),
+        }
     };
     Ok(json(StatusCode::OK, &view))
 }
@@ -321,6 +579,8 @@ struct ImapInput {
     password: Option<Secret>,
     #[serde(default)]
     folder: Option<String>,
+    #[serde(default)]
+    trash_folder: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -335,9 +595,22 @@ struct SmtpInput {
     from: String,
 }
 
+/// The earlier single-mailbox body.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsInput {
+    imap: ImapInput,
+    smtp: SmtpInput,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailboxInput {
+    #[serde(default)]
+    name: Option<String>,
+    purposes: Vec<Purpose>,
+    #[serde(default)]
+    enabled: Option<bool>,
     imap: ImapInput,
     smtp: SmtpInput,
 }
@@ -360,11 +633,24 @@ fn check_fields(mailbox: &Mailbox) -> Result<(), &'static str> {
     if !valid_text(imap.password.expose(), 1024) || !valid_text(smtp.password.expose(), 1024) {
         return Err("Enter a password of at most 1024 characters without line breaks");
     }
-    if !valid_text(&imap.folder, 200) || imap.folder.contains(['"', '\\']) {
+    if !valid_folder(&imap.folder) {
         return Err("Enter the folder name, for example INBOX");
+    }
+    if !valid_folder(&imap.trash_folder) || imap.trash_folder == imap.folder {
+        return Err("Enter a trash folder other than the inbox folder, for example Trash");
     }
     if Address::from_str(&smtp.from).is_err() {
         return Err("Enter the sender as an email address such as office@example.com");
+    }
+    if mailbox
+        .name
+        .as_deref()
+        .is_some_and(|name| !valid_text(name, 80))
+    {
+        return Err("Enter a name of at most 80 characters on one line");
+    }
+    if mailbox.purposes.is_empty() {
+        return Err("Choose at least one purpose for the mailbox");
     }
     Ok(())
 }
@@ -414,50 +700,60 @@ fn editable_panel(app: &App, scope: Scope) -> Reply<&Panel> {
     Ok(panel)
 }
 
-pub(crate) async fn put(
-    State(app): State<App>,
-    Extension(scope): Extension<Scope>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Reply {
-    let panel = editable_panel(&app, scope)?;
-    let input: SettingsInput = parse_json(&headers, &body)?;
+/// What a save keeps from before: the mailbox's passwords, purposes, state and creation time.
+struct Kept {
+    previous: Option<Stored>,
+}
+
+/// Checks the fields, logs in to both servers and stores the mailbox with sealed passwords.
+async fn save(
+    app: &App,
+    panel: &Panel,
+    scope: Scope,
+    id: &str,
+    input: MailboxInput,
+    kept: Kept,
+) -> Reply<Stored> {
     let (tenant, organization) = (scope.tenant, scope.organization);
-    let previous = panel.load(tenant, organization).await.map_err(db_error)?;
-    let kept = |side: &str, sealed: Option<&String>| {
-        sealed.and_then(|sealed| open(&panel.key, &aad(tenant, organization, side), sealed))
+    let previous = kept.previous.as_ref();
+    let opened = |side: &str, sealed: Option<&String>| {
+        sealed.and_then(|sealed| open(&panel.key, &aad(tenant, organization, id, side), sealed))
     };
     let imap_password = match input.imap.password {
         Some(password) => password,
-        None => kept(
-            "imap",
-            previous.as_ref().map(|stored| &stored.imap.password),
-        )
-        .ok_or_else(|| invalid("Enter the IMAP password"))?,
+        None => opened("imap", previous.map(|stored| &stored.imap.password))
+            .ok_or_else(|| invalid("Enter the IMAP password"))?,
     };
     let smtp_password = match input.smtp.password {
         Some(password) => password,
-        None => kept(
-            "smtp",
-            previous.as_ref().map(|stored| &stored.smtp.password),
-        )
-        .ok_or_else(|| invalid("Enter the SMTP password"))?,
+        None => opened("smtp", previous.map(|stored| &stored.smtp.password))
+            .ok_or_else(|| invalid("Enter the SMTP password"))?,
+    };
+    let trimmed = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
     };
     let mailbox = Mailbox {
         tenant_id: tenant,
         organization_id: organization,
+        id: id.to_owned(),
+        name: trimmed(input.name),
+        purposes: valid_purposes(&input.purposes).unwrap_or_default(),
+        enabled: input
+            .enabled
+            .or(previous.map(|stored| stored.enabled))
+            .unwrap_or(true),
         imap: Imap {
             host: input.imap.host.trim().to_owned(),
             port: input.imap.port,
             tls: input.imap.tls,
             user: input.imap.user.trim().to_owned(),
             password: imap_password,
-            folder: input
-                .imap
-                .folder
-                .map(|folder| folder.trim().to_owned())
-                .filter(|folder| !folder.is_empty())
-                .unwrap_or_else(mail::inbox),
+            folder: trimmed(input.imap.folder).unwrap_or_else(mail::inbox),
+            trash_folder: trimmed(input.imap.trash_folder)
+                .or_else(|| previous.map(|stored| stored.imap.trash_folder.clone()))
+                .unwrap_or_else(mail::trash),
         },
         smtp: Smtp {
             host: input.smtp.host.trim().to_owned(),
@@ -481,7 +777,7 @@ pub(crate) async fn put(
     let sealed = |side: &str, secret: &Secret| {
         seal(
             &panel.key,
-            &aad(tenant, organization, side),
+            &aad(tenant, organization, id, side),
             secret.expose(),
         )
         .ok_or_else(|| {
@@ -491,16 +787,22 @@ pub(crate) async fn put(
             ))
         })
     };
+    let now = DateTime::now();
     let stored = Stored {
-        id: settings_id(tenant, organization),
+        key: stored_key(tenant, organization, id),
+        id: id.to_owned(),
         tenant_id: tenant.to_string(),
         organization_id: organization.to_string(),
+        name: mailbox.name.clone(),
+        purposes: mailbox.purposes.clone(),
+        enabled: mailbox.enabled,
         imap: StoredImap {
             host: mailbox.imap.host.clone(),
             port: i32::from(mailbox.imap.port),
             tls: mailbox.imap.tls,
             user: mailbox.imap.user.clone(),
             folder: mailbox.imap.folder.clone(),
+            trash_folder: mailbox.imap.trash_folder.clone(),
             password: sealed("imap", &mailbox.imap.password)?,
         },
         smtp: StoredSmtp {
@@ -511,32 +813,180 @@ pub(crate) async fn put(
             from: mailbox.smtp.from.clone(),
             password: sealed("smtp", &mailbox.smtp.password)?,
         },
-        updated_at: DateTime::now(),
+        created_at: previous.map_or(now, |stored| stored.created_at),
+        updated_at: now,
         updated_by: scope.actor.to_string(),
     };
     panel
-        .settings
-        .replace_one(doc! { "_id": &stored.id }, &stored)
+        .mailboxes
+        .replace_one(doc! { "_id": &stored.key }, &stored)
         .upsert(true)
         .await
         .map_err(db_error)?;
-    app.mail.forget_status(tenant, organization).await;
+    app.mail.forget_status(tenant, organization, id).await;
     tracing::info!("Mailbox settings saved");
-    Ok(json(StatusCode::OK, &SettingsView::from_stored(&stored)))
+    Ok(stored)
 }
 
-pub(crate) async fn delete(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
+/// The earlier single-mailbox save: the `default` mailbox, with every purpose when new.
+pub(crate) async fn put(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
     let panel = editable_panel(&app, scope)?;
+    let input: SettingsInput = parse_json(&headers, &body)?;
+    let previous = panel
+        .load(scope.tenant, scope.organization, DEFAULT_ID)
+        .await
+        .map_err(db_error)?;
+    let input = MailboxInput {
+        name: previous.as_ref().and_then(|stored| stored.name.clone()),
+        purposes: previous
+            .as_ref()
+            .map_or_else(|| Purpose::ALL.to_vec(), |stored| stored.purposes.clone()),
+        enabled: None,
+        imap: input.imap,
+        smtp: input.smtp,
+    };
+    let stored = save(&app, panel, scope, DEFAULT_ID, input, Kept { previous }).await?;
+    Ok(json(
+        StatusCode::OK,
+        &SettingsView::of("panel", true, MailboxView::from_stored(&stored)),
+    ))
+}
+
+/// The earlier single-mailbox removal: the `default` mailbox.
+pub(crate) async fn delete(State(app): State<App>, Extension(scope): Extension<Scope>) -> Reply {
+    remove_one(&app, scope, DEFAULT_ID).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub(crate) async fn create(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    let panel = editable_panel(&app, scope)?;
+    let input: MailboxInput = parse_json(&headers, &body)?;
+    let count = panel
+        .mailboxes
+        .count_documents(
+            doc! { "tenant_id": scope.tenant.to_string(), "organization_id": scope.organization.to_string() },
+        )
+        .await
+        .map_err(db_error)?;
+    if count >= MAX_MAILBOXES {
+        return Err(conflict("A company can have at most 20 mailboxes"));
+    }
+    let id = Uuid::new_v4().to_string();
+    let stored = save(&app, panel, scope, &id, input, Kept { previous: None }).await?;
+    Ok(json(
+        StatusCode::CREATED,
+        &MailboxView::from_stored(&stored),
+    ))
+}
+
+fn mailbox_id(id: &str) -> Reply<&str> {
+    mail::valid_mailbox_id(id)
+        .then_some(id)
+        .ok_or_else(not_found)
+}
+
+pub(crate) async fn update(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    let panel = editable_panel(&app, scope)?;
+    let id = mailbox_id(&id)?;
+    let input: MailboxInput = parse_json(&headers, &body)?;
+    let previous = panel
+        .load(scope.tenant, scope.organization, id)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(not_found)?;
+    let stored = save(
+        &app,
+        panel,
+        scope,
+        id,
+        input,
+        Kept {
+            previous: Some(previous),
+        },
+    )
+    .await?;
+    Ok(json(StatusCode::OK, &MailboxView::from_stored(&stored)))
+}
+
+async fn remove_one(app: &App, scope: Scope, id: &str) -> Reply<()> {
+    let panel = editable_panel(app, scope)?;
     panel
-        .settings
-        .delete_one(doc! { "_id": settings_id(scope.tenant, scope.organization) })
+        .mailboxes
+        .delete_one(doc! { "_id": stored_key(scope.tenant, scope.organization, id) })
         .await
         .map_err(db_error)?;
     app.mail
-        .forget_status(scope.tenant, scope.organization)
+        .forget_status(scope.tenant, scope.organization, id)
         .await;
     tracing::info!("Mailbox settings removed");
+    Ok(())
+}
+
+/// Removes one mailbox; mail received through it stays.
+pub(crate) async fn remove(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+) -> Reply {
+    let id = mailbox_id(&id)?;
+    remove_one(&app, scope, id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn switch(app: &App, scope: Scope, id: &str, enabled: bool) -> Reply {
+    let panel = editable_panel(app, scope)?;
+    let id = mailbox_id(id)?;
+    let stored = panel
+        .mailboxes
+        .find_one_and_update(
+            doc! { "_id": stored_key(scope.tenant, scope.organization, id) },
+            doc! { "$set": {
+                "enabled": enabled,
+                "updated_at": DateTime::now(),
+                "updated_by": scope.actor.to_string(),
+            } },
+        )
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(not_found)?;
+    app.mail
+        .forget_status(scope.tenant, scope.organization, id)
+        .await;
+    Ok(json(StatusCode::OK, &MailboxView::from_stored(&stored)))
+}
+
+/// A disabled mailbox is neither polled nor used for sending; its settings stay.
+pub(crate) async fn enable(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+) -> Reply {
+    switch(&app, scope, &id, true).await
+}
+
+pub(crate) async fn disable(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    Path(id): Path<String>,
+) -> Reply {
+    switch(&app, scope, &id, false).await
 }
 
 #[cfg(test)]
@@ -548,9 +998,9 @@ mod tests {
     }
 
     #[test]
-    fn seals_passwords_per_company_and_side() {
+    fn seals_passwords_per_company_mailbox_and_side() {
         let (tenant, organization) = (Uuid::new_v4(), Uuid::new_v4());
-        let imap = aad(tenant, organization, "imap");
+        let imap = aad(tenant, organization, "default", "imap");
         let sealed = seal(&key(7), &imap, "synthetic-secret").expect("sealed");
         assert!(!sealed.contains("synthetic-secret"));
         assert_ne!(
@@ -560,8 +1010,31 @@ mod tests {
         let opened = open(&key(7), &imap, &sealed).expect("opens");
         assert_eq!(opened.expose(), "synthetic-secret");
         assert!(open(&key(8), &imap, &sealed).is_none(), "another key");
-        assert!(open(&key(7), &aad(tenant, organization, "smtp"), &sealed).is_none());
-        assert!(open(&key(7), &aad(Uuid::new_v4(), organization, "imap"), &sealed).is_none());
+        assert!(
+            open(
+                &key(7),
+                &aad(tenant, organization, "default", "smtp"),
+                &sealed
+            )
+            .is_none()
+        );
+        assert!(
+            open(
+                &key(7),
+                &aad(tenant, organization, "other", "imap"),
+                &sealed
+            )
+            .is_none()
+        );
+        assert!(
+            open(
+                &key(7),
+                &aad(Uuid::new_v4(), organization, "default", "imap"),
+                &sealed
+            )
+            .is_none()
+        );
+        assert!(open(&key(7), &legacy_aad(tenant, organization, "imap"), &sealed).is_none());
         assert!(open(&key(7), &imap, "AAAA").is_none());
     }
 
