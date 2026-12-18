@@ -1,8 +1,7 @@
 # ADR 0009: Canonical business values and owner adoption
 
 **Status:** accepted for WP1 ([#354]) by the [maintainer on 2026-12-08][approval].
-This records the decision; schema publication and owner adoption follow their
-own reviewed changes.
+This record preserves the original decision and its amendment.
 
 **Amendment:** [#367] records the [maintainer's 2026-12-08 direction][amendment-input].
 The [amendment below](#amendment--versioned-rounding-and-invoice-tax-evidence)
@@ -16,30 +15,16 @@ A buyer, receiver or seller needs to tell what was agreed, what was measured,
 and what was posted, and get the same answer after a retry or rule change.
 [#345] §8 already calls for exact decimal quantities with explicit units in
 the next affected majors. The decisions below apply to [#42]
-and [#56] ([UOM-001/002]); they build on [SDK #99], the [merged SDK PR #100]
+and [#56]; they build on [SDK #99], the [merged SDK PR #100]
 and its [pinned decision brief].
 
-### Current compatibility boundary
+### Implementation
 
-Rechecked on Backend `7e7a9087fa5e802eca00b56fb8901b32452b312d`
-and [SDK `fd3dc47`][sdk-tree]. SDK main has the shared NATS envelope and an
-Article event compatibility fixture; [SDK #108] supplies non-normative value
-fixtures. The Backend still [pins SDK code][lock] at `c50adda337a677e90b5cada1507b8fad12b88895`.
-
-- [Sales v1][sales] and its [confirmation event][confirmed] use whole `EA`;
-  Sales draft pieces are strings from 1 to 1000 and prices/totals are
-  two-place EUR strings. [Inventory v1][inventory] and its [receipt event][receipt]
-  use whole `EA` for stock and receipts. [Manufacturing v1][manufacturing]
-  also uses whole `EA` for execution and the newer read-only BOM preview.
-- [Procurement v1][procurement] and [v2][procurement-v2] linked purchasing
-  use whole `EA` and two-place EUR terms. The v1 manual draft accepts up to
-  three fractional places and buyer-entered codes such as `H`; this is draft
-  evidence without an Inventory binding.
-- [Master Data v1][master-data] registers scoped unit codes without Article
-  conversion bindings; [supplier-price preview][supplier-price] captures
-  currency tokens as source evidence. The [date/zone example][date-example]
-  is illustrative; delivery dates and UTC receipt/posting instants have
-  distinct meanings.
+The backend [pins](../../Cargo.toml) the [shared values library](https://github.com/erp4us-org/erp4us-sdk/tree/main/crates/erp4us-values).
+New [Sales amounts](../../services/sales/src/domain/offer.rs) and
+[purchase order lines](../../services/procurement/src/order_purchasing.rs) use
+commercial rounding (half-up). Saved amounts are not recalculated.
+The original decision below explains older records.
 
 ## Decision
 
@@ -84,7 +69,7 @@ fixtures. The Backend still [pins SDK code][lock] at `c50adda337a677e90b5cada150
 - **Rounding.** Convert into the price unit using the frozen terms, then
   compute `quantity × price amount / basis value` exactly (use a ratio if
   division does not terminate). Round once per priced net line at currency
-  scale using a configurable, versioned owner policy; default to half-even
+  scale using a configurable, versioned owner policy; originally default to half-even
   for both charges and credits. Sum those posted amounts with no second
   rounding. Freeze the operands, applied policy and version, and result.
   Document-level rounding would retain more aggregate precision, but would
@@ -129,69 +114,10 @@ fixtures. The Backend still [pins SDK code][lock] at `c50adda337a677e90b5cada150
   A New York posting at `2026-03-01T00:30:00Z` is February 28 there, even
   after a later zone change to Berlin.
 
-### Open owner-adoption details
+## Ownership
 
-| Decide before enabling the affected operation | Reviewer |
-| --- | --- |
-| Article/operation-specific scales and minimum provenance by measurement method | Purchasing, receiving, manufacturing |
-| Which non-default rounding modes, if any, the owner exposes | Purchasing, sales, finance |
-| Which configuration supplies the posting zone and open periods; which roles can backdate and which tax evidence is required at issue | Operations, finance |
-
-## Ownership and rollout
-
-The SDK owns small versioned, language-neutral JSON Schema definitions for
-Quantity, Money, UnitPrice and BusinessDate, with conformance fixtures.
-Owner OpenAPI and
-NATS bundles resolve reviewed references locally from an immutable SDK
-revision. Each service owns its payloads, contextual constraints, policy,
-document history and migrations,
-including the conversion snapshots and neutral tax fields.
-There are no shared business entities or shared business runtime
-([ADR 0001](0001-independent-services.md), [ADR 0003](0003-semantic-contracts.md)).
-
-The classic accessible UI and optional, provider-neutral model tools use the
-same deterministic owner commands and evidence ([#345]). The owner validates
-values and scope from verified credentials, rechecks permissions, and
-requires explicit approval where applicable. A suggestion or descriptor
-cannot authorize a write. Invalid precision, missing evidence or a foreign
-scope must leave no partial posting.
-
-Treat replacing a scalar, requiring a new input, or changing the meaning of
-an existing total as breaking. Keep current majors, Alpha.2 and [#152]
-unchanged. Use a separate additive operation where possible; an incompatible
-replacement needs a separately reviewed major. Owners and consumers agree
-on supported versions and migrate readers before new writers. Expose a
-legacy projection only where unit, precision and meaning all fit the old
-contract: a known `24 EA` can remain whole pieces, but a fractional kg
-receipt has no legacy `EA` representation. A new NATS payload major does
-not change the transport protocol major ([wire specification][wire]).
-Retain historical fixtures and original event payloads; replay uses stored
-evidence and preserves idempotency. Before cutover, prove supported
-reader/writer combinations, scoped denial, exact conversion and rounding,
-replay after rule changes, and rollback to compatible paths without losing
-new evidence.
-
-Start with reviewed canonical schemas and fixtures in the SDK, using
-[SDK #108] as input. The first proposed owner-backed flow is for a buyer
-to use the function-first Workspace entry from [UI #122] to compare and save
-one non-binding Procurement draft with an Article's fixed pack rule read
-from Master Data. Show the quoted terms and conversion evidence alongside
-the owner-calculated amount; a missing rule leaves the converted result
-unknown and blocks saving it. Prove an authorized retry retains the saved
-result after the rule changes. The UI prototype is synthetic; it does not
-define the owner contract or write path. Ship each adoption in its owning
-repository without changing the existing draft or issuance contracts.
-
-- **WP2** ([#24]): Inventory movement and reconciliation design needs the
-  posted stock quantity and conversion evidence.
-- **WP3** ([#27], [#51]): quotation and multi-line Sales design needs line
-  quantities, agreed price bases and posted amounts.
-- **WP4** ([#345], [ORG-004], [ADR 0007](0007-business-foundation-policies.md)):
-  document numbering and posting-date adoption use the BusinessDate value;
-  series, gap and reset rules belong to WP4.
-
-These are dependencies for the remaining [#16] acceptance, not delivery
-claims or prerequisites for the current alpha.
+Services own policy, conversion, validation and stored history. Sharing decimal
+arithmetic does not give one service authority to change another's records.
 
 ## Amendment — versioned rounding and invoice tax evidence
 
@@ -226,48 +152,15 @@ claims or prerequisites for the current alpha.
   unknown. Keep finalized records immutable. Correct through a linked
   reversal or correction, retaining the original and the audit trail.
 
-### Owner policy and compatibility rollout
+### Supplier quote policies
 
-[Backend #364] publishes `supplier-quote-net-line` revision `1`, mode
-`half-even`, scale `2`, as constants in [Procurement v1][procurement].
-[Backend #366] proves the scoped synthetic OIDC path on that contract, and
-the [UI #130] decoder accepts only that tuple. Use the same owner policy
-ID and existing evidence fields with a distinct immutable revision `2`
-for `half-up` on the adopting path. The revision is a calculation-policy
-version, independent of the Article pack rule revision, HTTP major, and
-NATS payload and transport versions. No new shared SDK type or schema
-major is needed for these values.
-
-1. Keep the existing v1 preview, save, and read operations on revision `1`.
-   Sending revision `2` there, or changing the result while retaining the
-   old tuple, would break the published contract. Updating the UI decoder
-   alone cannot make that change compatible with other v1 consumers.
-2. Prefer additive, explicitly selected quote operations alongside the
-   current ones. The new response contract supports the known revision/mode
-   pairs for historical readback and new calculations; reject unknown or
-   mismatched pairs rather than guessing. New saves bind the reviewed
-   terms, pack evidence and rounding revision under the same verified
-   actor and scope. If the reviewed calculation changes before a first
-   save, return a conflict and require fresh preview and confirmation.
-   An authorized identical retry on the original operation with the same
-   draft ID and command returns the original snapshot. Keep revision `2`
-   records out of legacy responses, even when both modes give the same
-   number. If adoption must replace the existing operations, the alternative
-   is a separately reviewed Procurement HTTP major with versioned
-   preview/save/read and parallel v1 support during migration. Do not
-   broaden v1's constants or silently change its default.
-3. Coordinate additive conformance examples with [SDK #113], preserving
-   its historical fixtures. Ship owner and UI readers for both revisions
-   before enabling any revision `2` writer. In the subsequent reviewed
-   owner PR, use existing CI to prove v1 isolation, both supported
-   revision/mode pairs, rejected mismatches, stale review, scoped denials
-   and immutable replay across cutover. Roll back by stopping new
-   revision `2` writes and directing new work to the legacy path; retain
-   compatible read/retry access and the stored evidence for revision `2`.
-   UI and optional model tools use the same authorized owner evidence and
-   explicit save, with no independent policy selection by clients.
+The [Procurement API][procurement] distinguishes original supplier quotes
+(revision 1, half-even) from policy-versioned operations. Preserve the recorded
+policy on read and check the preview when saving. See [policy selection](../../services/procurement/src/query/supplier_quote_http.rs).
 
 ### Invoice tax and export evidence
+
+These are design constraints, not an available invoicing workflow.
 
 An applicable invoice records the EN 16931 / UNCL5305 VAT category and
 applicable rate, with exemption reason or other evidence when required by
@@ -302,94 +195,21 @@ blanket compliance claim.
 | Saved draft after policy and pack rule changes | A revision `1` draft saved at exact EUR `1.005` still reads and replays as EUR `1.00`, even if a fresh calculation with the same exact net on the adopting path gives EUR `1.01`. A saved `2 CASE × 12 EA/CASE` at EUR `0.45 / 100 EA` retains `24 EA`, exact EUR `0.108` and posted EUR `0.11` after the ratio changes to 10. |
 | Standard-rate invoice | Two EUR `0.03` net lines in category `S` at `19%` give a taxable base of EUR `0.06`. The exact VAT is EUR `0.0114`, rounded to EUR `0.01` for the category, rather than EUR `0.02` from adding separately rounded line VAT. |
 
-This amendment precedes implementation. Adopt it in a subsequent reviewed
-owner PR using existing CI, with no new gate. It does not complete WP1 or
-change Alpha.2 or the administrative lifecycle.
+For planned invoicing work, see the [roadmap](../../ROADMAP.md#next-goals).
 
-## Amendment proposal — exact planned purchasing and fixed receipts
+For the exact purchasing examples see the [contract proposal](../../contracts/proposals/exact-planned-purchasing.md);
+the [published APIs](../../contracts/openapi/) determine supported operations.
 
-The [maintainer direction in #381](https://github.com/erp4us-org/erp4us/issues/381#issuecomment-7541432319)
-is one immutable contract path per admitted plan, additive readers before
-writers and **no v1 projection of exact-path records**. Keep the
-v1-compatible #380 flow for eligible legacy plans. [#345 §8][#345]
-authorizes exact `Quantity` in the next majors.
-
-**Decision requested:** approve the owner design for implementation planning:
-Inventory budgets immutable supply allocations against each net shortage;
-Procurement binds each buy allocation to one draft and issued line, with
-document-scoped approval of exact terms and manually selected volume tiers.
-Start with fixed-unit buy allocations without cancellation/reassignment.
-This amendment does not activate a runtime major.
-
-The [draft owner contracts and migration](../../contracts/proposals/exact-planned-purchasing.md)
-map the current call sites and specify exact plan and receipt facts (NATS
-payload v2), Procurement planned purchase/receipt-source HTTP v3, and
-Inventory fixed receipt HTTP v2. These are review fixtures.
-
-A buyer needs to cover a net shortage without buying it twice. Keep one
-demand identity for 100 EA split into 30 EA internal make, 30 EA from a
-Chinese supplier and 40 EA from a US supplier. Allocations have independent
-identities and budgets; an allocated amount can still be unfulfilled.
-One supplier and transaction currency apply per purchase document, so one
-plan can lead to multiple drafts and orders. Preserve multiple offers
-and quantity tiers per supplier/article; MOQ, order increment, tier
-threshold and price basis are distinct. Freeze the selected offer/tier
-revision, validity, approved terms, amount, rounding and fixed conversion.
-
-A separate receiver posts against the issued line and its allocation.
-Inventory receives in the frozen purchase unit (or the same stock unit for an inherited rule) and
-posts the exact result in the explicit stock unit, without looking up today's
-conversion. A missing, changed or nonrepresentable input blocks the new
-action. A service-only or fully covered plan needs no buy handoff. A
-measured timber lot or catch-weight article requires separate evidence of
-observed and accepted quantity; a nominal factor cannot substitute for it.
-
-Use the existing permission and transaction boundaries. Approval does not
-issue, issuance does not send an order, and neither posts stock. Retain one
-order per scoped draft, one claim per scoped buy allocation and one posting
-per scoped receipt across versions and retries. Legacy plans retain their
-existing issuance guard. The first fixed-unit path needs exact quantity
-conservation at demand, allocation, receipt and movement boundaries. Internal
-make execution, FX comparison and automated sourcing remain separate. General
-ledger migration/reconciliation ([#24]), authoritative open balances
-([#257](https://github.com/erp4us-org/erp4us/issues/257)), valuation, measured
-receipts, posting-date and tax expansion remain separate.
-
-[#16]: https://github.com/erp4us-org/erp4us/issues/16
-[#24]: https://github.com/erp4us-org/erp4us/issues/24
-[#27]: https://github.com/erp4us-org/erp4us/issues/27
 [#42]: https://github.com/erp4us-org/erp4us/issues/42
-[#51]: https://github.com/erp4us-org/erp4us/issues/51
 [#56]: https://github.com/erp4us-org/erp4us/issues/56
-[#152]: https://github.com/erp4us-org/erp4us/issues/152
 [#345]: https://github.com/erp4us-org/erp4us/issues/345
 [#354]: https://github.com/erp4us-org/erp4us/issues/354
 [#367]: https://github.com/erp4us-org/erp4us/issues/367
 [approval]: https://github.com/erp4us-org/erp4us/issues/354#issuecomment-7520124079
 [amendment-input]: https://github.com/erp4us-org/erp4us/issues/345#issuecomment-7528050248
-[Backend #364]: https://github.com/erp4us-org/erp4us/pull/364
-[Backend #366]: https://github.com/erp4us-org/erp4us/pull/366
 [SDK #99]: https://github.com/erp4us-org/erp4us-sdk/issues/99
 [merged SDK PR #100]: https://github.com/erp4us-org/erp4us-sdk/pull/100
-[SDK #108]: https://github.com/erp4us-org/erp4us-sdk/pull/108
-[SDK #113]: https://github.com/erp4us-org/erp4us-sdk/issues/113
-[UI #122]: https://github.com/erp4us-org/erp4us-ui/pull/122
-[UI #130]: https://github.com/erp4us-org/erp4us-ui/pull/130
 [peppol]: https://docs.peppol.eu/poacc/billing/3.0/bis/
 [peppol-category-vat]: https://docs.peppol.eu/poacc/billing/3.0/2026-Q4/rules/ubl-tc434/BR-CO-17/
 [pinned decision brief]: https://github.com/erp4us-org/erp4us-sdk/blob/51f914f8c81d83e7eac7f96a1993a9105c1e1d11/docs/compatibility/value-vocabulary-decision-brief.md
-[sdk-tree]: https://github.com/erp4us-org/erp4us-sdk/tree/fd3dc47e7d700d1bc1678a51a3f618415b0e5521/contracts/schemas
-[UOM-001/002]: ../requirements/catalog/UOM.yaml
-[ORG-004]: ../requirements/catalog/ORG.yaml
-[lock]: ../../Cargo.lock
-[sales]: ../../contracts/openapi/sales-v1.yaml
-[confirmed]: ../../contracts/schemas/nats-sales-order-confirmed-v1.json
-[inventory]: ../../contracts/openapi/inventory-v1.yaml
-[receipt]: ../../contracts/schemas/nats-inventory-purchase-receipt-posted-v1.json
-[manufacturing]: ../../contracts/openapi/manufacturing-v1.yaml
 [procurement]: ../../contracts/openapi/procurement-v1.yaml
-[procurement-v2]: ../../contracts/openapi/procurement-v2.yaml
-[master-data]: ../../contracts/openapi/master-data-v1.yaml
-[supplier-price]: ../../contracts/schemas/supplier-price-preview-v1.json
-[date-example]: ../../contracts/examples/business-date-v1.json
-[wire]: ../specifications/nats-messaging.md

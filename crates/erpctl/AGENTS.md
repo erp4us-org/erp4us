@@ -1,3 +1,3 @@
-# Retained erpctl copy
+# erpctl in backend checks
 
-The maintained `erpctl` lives in [erp4us-platform](https://github.com/erp4us-org/erp4us-platform). This copy only serves backend CI and is scheduled for removal.
+This copy supports backend checks. Make erpctl changes in [erp4us-platform](https://github.com/erp4us-org/erp4us-platform).

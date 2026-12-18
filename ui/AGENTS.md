@@ -1,3 +1,3 @@
-# Retained UI copy
+# Workspace in backend checks
 
-The maintained workspace lives in [erp4us-ui](https://github.com/erp4us-org/erp4us-ui). This copy only serves backend CI and is scheduled for removal.
+This copy supports backend checks. Make Workspace changes in [erp4us-ui](https://github.com/erp4us-org/erp4us-ui).
