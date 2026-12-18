@@ -27,7 +27,12 @@
       ],
       "due": "2027-01-05",
       "progress": { "done": 8, "total": 12 },
-      "file": "/v1/sales/orders/6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12/file"
+      "file": "/v1/sales/orders/6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12/file",
+      "next_step": {
+        "key": "sales-order.next.order-part",
+        "params": { "sku": "BRG-6204", "missing": "4", "more_parts": "0" },
+        "text": "Order 4 x BRG-6204: nobody reserved or ordered it yet; create the purchase order from the purchase proposal"
+      }
     }
   ],
   "truncated": false,

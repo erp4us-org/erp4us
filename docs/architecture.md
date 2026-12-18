@@ -44,13 +44,15 @@ owner for its own records at `GET /v1/{service}/timeline/{kind}/{id}` and read f
 records already keep, never written twice. Entries carry their source (person, mail, supplier
 confirmation, system, ...), the actor, a translatable title and links to other records. A file
 that spans owners is merged by the owner of the hub record with the caller's own token (the Sales
-order file reads Procurement's and Documents' parts); a part the caller may not read is reported
+order file reads Procurement's purchase orders, Inventory's goods receipts and Documents' mail
+and linked documents); a part the caller may not read is reported
 as incomplete, never guessed.
 
 Boards use the second building block, [`record-stage-v1`](../contracts/schemas/record-stage-v1.json):
 the owner places each record in a stage of the company's process (`GET /v1/{service}/board/{kind}`,
 `GET /v1/{service}/stage/{kind}/{id}`) with a severity (ok, at risk, blocked) and its reasons, a
-due date, progress and, once work items exist, who took the step over. Columns come from the owner,
+due date, progress, who took the step over and a deterministic `next_step` hint grounded in the
+same facts (which part to order, which purchase order to chase). Columns come from the owner,
 so adding an area means a stage list and a derivation, no new UI components.
 
 Work for people uses the third, [`work-item-v1`](../contracts/schemas/work-item-v1.json): Registry

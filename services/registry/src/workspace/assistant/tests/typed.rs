@@ -535,7 +535,7 @@ async fn the_done_when_questions_are_answered_and_followed_up_without_a_model() 
 
     let cheapest = ask(&gateway, "welcher ist der billigste?", Some(SESSION)).await;
     assert_eq!(
-        cheapest["answer"], "Am günstigsten ist NM-2000 Machine NM2 mit 1200.00 EUR/EA.",
+        cheapest["answer"], "Am günstigsten ist NM-2000 Machine NM2 mit 1.200,00 €/EA.",
         "{cheapest}"
     );
 
@@ -563,7 +563,7 @@ async fn the_done_when_questions_are_answered_and_followed_up_without_a_model() 
         answer["answer"]
             .as_str()
             .unwrap()
-            .starts_with("NM-MOTOR-48 Motor 48 V kostet bei Synthetic Motors 85.00 EUR/EA"),
+            .starts_with("NM-MOTOR-48 Motor 48 V kostet bei Synthetic Motors 85,00 €/EA"),
         "{prices}"
     );
     assert_eq!(answer["result"]["kind"], "prices");

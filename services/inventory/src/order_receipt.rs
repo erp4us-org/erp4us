@@ -16,6 +16,7 @@ pub(crate) mod events;
 pub(crate) mod http;
 pub(crate) mod releases;
 pub(crate) mod stock;
+pub(crate) mod timeline;
 
 use crate::{preview, sales_order, stock_admission, values::count_unit};
 use erp4us_values::{Decimal, Quantity};
@@ -405,16 +406,25 @@ pub(crate) async fn indexes(db: &Database) -> Result<()> {
             IndexModel::builder()
                 .keys(doc! {"_id.tenantId": 1, "_id.organizationId": 1, "lines.stock": 1})
                 .build(),
+            IndexModel::builder()
+                .keys(doc! {"_id.tenantId": 1, "_id.organizationId": 1, "salesOrderId": 1})
+                .build(),
         ])
         .await?;
     receipts(db)
-        .create_index(
+        .create_indexes([
             IndexModel::builder()
                 .keys(doc! {
                     "_id.tenantId": 1, "_id.organizationId": 1, "purchaseOrderId": 1, "recordedAt": 1,
                 })
                 .build(),
-        )
+            // The receipts that reserved stock for a Sales order, for its order file.
+            IndexModel::builder()
+                .keys(doc! {
+                    "_id.tenantId": 1, "_id.organizationId": 1, "allocations.salesOrderId": 1,
+                })
+                .build(),
+        ])
         .await?;
     Ok(())
 }

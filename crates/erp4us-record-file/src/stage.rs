@@ -66,6 +66,20 @@ pub struct RecordStage {
     pub progress: Option<Progress>,
     /// API path of the record's file (or timeline).
     pub file: String,
+    /// What to do next, derived from the record's facts and reasons; absent when nothing is
+    /// to do or the owner cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<NextStep>,
+}
+
+/// A short, data-grounded hint: the step, its parameters (numbers, dates, names) and the
+/// record it is about (e.g. the purchase order to chase). A hint only; nothing is done.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct NextStep {
+    #[serde(flatten)]
+    pub title: Title,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<RecordRef>,
 }
 
 /// A reason with its own health and an optional record it points to (e.g. the late purchase
@@ -172,6 +186,7 @@ mod tests {
             assignee: None,
             progress: None,
             file: String::new(),
+            next_step: None,
         };
         if health != Health::Ok {
             card.reason(Reason {

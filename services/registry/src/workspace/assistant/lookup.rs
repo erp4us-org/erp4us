@@ -5,7 +5,7 @@
 //! and two follow-ups on the conversation's last result: the cheapest, and
 //! only those in stock.
 use super::{
-    Answer, Grounding, Step, Usage,
+    Answer, Grounding, Step, Usage, amount,
     process::Language,
     tools::{Outcome, compact},
     typed::{self, Offered},
@@ -1037,11 +1037,15 @@ pub(in crate::workspace) async fn answer(
             let text = match cheapest {
                 Some(row) => pick(
                     english,
-                    format!("The cheapest is {} at {}.", label(row), money(&row[sort])),
+                    format!(
+                        "The cheapest is {} at {}.",
+                        label(row),
+                        money(&row[sort], true)
+                    ),
                     format!(
                         "Am günstigsten ist {} mit {}.",
                         label(row),
-                        money(&row[sort])
+                        money(&row[sort], false)
                     ),
                 ),
                 None if sort == "sales_price" => pick(
@@ -1231,7 +1235,7 @@ pub(in crate::workspace) async fn answer(
                     " {} · {}: {}, {hint} {}.",
                     field("invoice_number"),
                     field("customer"),
-                    money(row.get("remaining").unwrap_or(&Value::Null)),
+                    money(row.get("remaining").unwrap_or(&Value::Null), english),
                     field("due_date")
                 ));
             }
@@ -1249,7 +1253,7 @@ pub(in crate::workspace) async fn answer(
                 .first()
                 .and_then(|row| row.get("net"))
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            let amount = money(net);
+            let amount = money(net, english);
             (
                 pick(
                     english,
@@ -1272,7 +1276,7 @@ pub(in crate::workspace) async fn answer(
                         "{}. {} {}",
                         index + 1,
                         row.get("customer").and_then(Value::as_str).unwrap_or("?"),
-                        money(&row["order_value"])
+                        money(&row["order_value"], english)
                     )
                 })
                 .collect();
@@ -1315,14 +1319,17 @@ pub(in crate::workspace) async fn answer(
                 return Ok(Err(Clarification::Unsupported));
             };
             let month = row.get("month").and_then(Value::as_str).unwrap_or("?");
-            let spent = money(&row["spent"]);
+            let spent = money(&row["spent"], english);
             let text = match row.get("limit") {
                 Some(limit) => pick(
                     english,
-                    format!("In {month} the AI has cost {spent} of {}.", money(limit)),
+                    format!(
+                        "In {month} the AI has cost {spent} of {}.",
+                        money(limit, true)
+                    ),
                     format!(
                         "Im {month} hat die KI {spent} von {} gekostet.",
-                        money(limit)
+                        money(limit, false)
                     ),
                 ),
                 None => pick(
@@ -1381,7 +1388,7 @@ fn open_quotations(table: &Table, english: bool) -> String {
                 details.push(field(row, "customer"));
             }
             if let Some(total) = row.get("total") {
-                details.push(money(total));
+                details.push(money(total, english));
             }
             if row.contains_key("valid_until") {
                 let until = field(row, "valid_until");
@@ -1526,7 +1533,7 @@ fn supplier_invoices_text(table: &Table, to_check: bool, english: bool) -> Strin
     bounded_summary(table, english, none, head, first, |row| {
         let mut details = vec![text_of(row, "supplier")];
         if let Some(amount) = row.get("open_amount").or_else(|| row.get("total")) {
-            details.push(money(amount));
+            details.push(money(amount, english));
         }
         let state = row.get("status").and_then(Value::as_str);
         details.push(match (state, english) {
@@ -1658,16 +1665,21 @@ fn arrivals(table: &Table, dated: bool, english: bool) -> String {
     items.join("; ")
 }
 
-fn money(value: &Value) -> String {
-    let amount = value["amount"].as_str().unwrap_or("?");
-    let currency = value["currency"].as_str().unwrap_or("");
+fn money(value: &Value, english: bool) -> String {
+    let language = if english {
+        Language::English
+    } else {
+        Language::German
+    };
+    let amount = amount::of_value(value, language);
     match (
         value["per"]["value"].as_str(),
         value["per"]["unit"].as_str(),
     ) {
-        (Some("1"), Some(unit)) => format!("{amount} {currency}/{unit}"),
-        (Some(per), Some(unit)) => format!("{amount} {currency} per {per} {unit}"),
-        _ => format!("{amount} {currency}"),
+        (Some("1"), Some(unit)) => format!("{amount}/{unit}"),
+        (Some(per), Some(unit)) if english => format!("{amount} per {per} {unit}"),
+        (Some(per), Some(unit)) => format!("{amount} pro {per} {unit}"),
+        _ => amount,
     }
 }
 
@@ -1685,15 +1697,18 @@ fn prices(row: &Map<String, Value>, english: bool) -> String {
     let mut text = match (row.get("purchase_price"), supplier) {
         (Some(price), Some(supplier)) => pick(
             english,
-            format!("{article} costs {} at {supplier}", money(price)),
-            format!("{article} kostet bei {supplier} {}", money(price)),
+            format!("{article} costs {} at {supplier}", money(price, true)),
+            format!("{article} kostet bei {supplier} {}", money(price, false)),
         ),
         (Some(price), None) => pick(
             english,
-            format!("{article} costs {} at its preferred supplier", money(price)),
+            format!(
+                "{article} costs {} at its preferred supplier",
+                money(price, true)
+            ),
             format!(
                 "{article} kostet beim bevorzugten Lieferanten {}",
-                money(price)
+                money(price, false)
             ),
         ),
         (None, _) => pick(
@@ -1720,8 +1735,8 @@ fn prices(row: &Map<String, Value>, english: bool) -> String {
     if let Some(price) = row.get("sales_price") {
         text.push_str(&pick(
             english,
-            format!("; it sells for {}.", money(price)),
-            format!("; Verkaufspreis {}.", money(price)),
+            format!("; it sells for {}.", money(price, true)),
+            format!("; Verkaufspreis {}.", money(price, false)),
         ));
     } else {
         text.push('.');

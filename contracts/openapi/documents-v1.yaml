@@ -709,7 +709,13 @@ paths:
         at most 100: mail received or sent that is tied to the record (and, with number, mail
         naming the record's number before it was tied). Each entry's record is the mail
         (kind mail), source mail, refs the record; its kept attachments link to the attachment
-        download. A failed send is a problem. Deleted mail is left out.
+        download. A failed send is a problem. Deleted mail is left out. With
+        documents.document.read the documents linked to the record follow (at most 100, only
+        those whose every linked record the caller may read, as in the directory): kind
+        document, source document, document.linked at the time of linking and
+        document.revised for a later current version, with the file as an attachment naming
+        document_id. Without documents.document.read, or when a record owner cannot answer,
+        incomplete names documents.
       parameters:
         - { name: number, in: query, description: 'The record''s number, e.g. SO-00000012; a value that is not one of our numbers for this kind is ignored', schema: { type: string } }
       responses:

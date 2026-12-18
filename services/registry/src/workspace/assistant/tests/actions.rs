@@ -358,7 +358,7 @@ async fn each_command_is_prepared_from_owner_facts_and_nothing_is_written() {
             "sales_quotation",
             WRITES[0],
             "Create a draft quotation for Synthetic Works (CUST-SYN): 2 EA NM-1000 A Machine NM \
-             at 1200.00 EUR = 2400.00 EUR. Total 2400.00 EUR at today's catalog prices; Sales \
+             at EUR 1,200.00 = EUR 2,400.00. Total EUR 2,400.00 at today's catalog prices; Sales \
              prices the draft when it saves it.",
         ),
         (
@@ -366,7 +366,7 @@ async fn each_command_is_prepared_from_owner_facts_and_nothing_is_written() {
             "sales_order_from_quotation",
             WRITES[1],
             "Create a draft Sales order from quotation SQ-00000012 for Synthetic Works \
-             (CUST-SYN): 2 EA NM-1000 A Machine NM = 2400.00 EUR. Total 2400.00 EUR. The order \
+             (CUST-SYN): 2 EA NM-1000 A Machine NM = EUR 2,400.00. Total EUR 2,400.00. The order \
              still needs to be confirmed.",
         ),
         (
@@ -374,7 +374,7 @@ async fn each_command_is_prepared_from_owner_facts_and_nothing_is_written() {
             "purchase_order_drafts",
             WRITES[2],
             "Create 1 draft purchase order for the missing parts of order SO-00000042: from \
-             Synthetic Supply (SUP-WORKS): 4 EA NM-2000 B = 40.00 EUR, total 40.00 EUR, \
+             Synthetic Supply (SUP-WORKS): 4 EA NM-2000 B = EUR 40.00, total EUR 40.00, \
              expected 2026-12-29. Not proposed: NM-3000 1 EA (no preferred supplier). \
              Procurement computes the proposal again when you confirm; no supplier is contacted.",
         ),
@@ -935,7 +935,7 @@ async fn stock_is_reordered_and_bought_only_after_confirmation() {
         "Below minimum stock: NM-2000 (Spare): minimum 20, 6 free, 2 on order, 3 needed by \
          waiting orders, reorder 15; NM-3000 (Seal kit): minimum 10, 0 free, 0 on order, 0 \
          needed by waiting orders, reorder 10. Proposed purchase order from Synthetic Supply \
-         (SUP-WORKS): 15 EA NM-2000, total 75.00 EUR, expected 2026-12-25. Not proposed, buy by \
+         (SUP-WORKS): 15 EA NM-2000, total EUR 75.00, expected 2026-12-25. Not proposed, buy by \
          hand or complete the article: NM-3000 (no preferred supplier). Say \"Order what needs \
          reordering\" to draft these purchase orders. Asking ordered nothing."
     );

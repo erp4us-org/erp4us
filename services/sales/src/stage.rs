@@ -27,7 +27,7 @@ use erp4us_owner_http::{
 };
 use erp4us_record_file::{
     Actor, RecordRef, Title,
-    stage::{Board, Health, Progress, Reason, RecordStage, Stage},
+    stage::{Board, Health, NextStep, Progress, Reason, RecordStage, Stage},
 };
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,8 @@ pub(crate) struct Supply {
     parts: Option<(u32, u32)>,
     /// Parts nobody reserved or ordered.
     missing: u32,
+    /// Those parts: SKU and missing pieces, in the order of the Sales lines.
+    missing_parts: Vec<(String, i64)>,
     purchases: Vec<Purchase>,
 }
 
@@ -91,6 +93,9 @@ pub(crate) struct Purchase {
     /// The supplier's confirmed date, else the expected date.
     due: String,
     overdue: bool,
+    /// Not sent to the supplier yet.
+    draft: bool,
+    supplier: Option<String>,
 }
 
 fn reason(severity: Health, key: &str, text: String, params: &[(&str, &str)]) -> Reason {
@@ -108,9 +113,177 @@ fn reason(severity: Health, key: &str, text: String, params: &[(&str, &str)]) ->
     }
 }
 
-/// The card of one order; `None` for a cancelled order. `supply` is `None` when Procurement
-/// was not asked or could not be read.
+/// The card of one order with its next step; `None` for a cancelled order. `supply` is `None`
+/// when Procurement was not asked or could not be read.
 pub(crate) fn derive(
+    order: &SavedOrder,
+    invoices: &[&SavedInvoice],
+    supply: Option<&Supply>,
+    today: Date,
+) -> Option<RecordStage> {
+    let mut card = stage_of(order, invoices, supply, today)?;
+    card.next_step = next_step(&card, supply);
+    Some(card)
+}
+
+fn step(key: &str, text: String, params: &[(&str, &str)], record: Option<RecordRef>) -> NextStep {
+    NextStep {
+        title: reason(Health::Ok, key, text, params).title,
+        record,
+    }
+}
+
+/// What to do next, from the card's reasons and the supply facts, most pressing first: confirm
+/// a draft, order a part nobody ordered, send a drafted purchase order, chase a late supplier,
+/// remind a late payer; else the stage's own step. Deterministic; the assistant may say more.
+fn next_step(card: &RecordStage, supply: Option<&Supply>) -> Option<NextStep> {
+    let param = |reason: &Reason, name: &str| reason.title.params.get(name).cloned();
+    if card.stage == RECEIVED {
+        return Some(step(
+            "sales-order.next.confirm",
+            "Confirm the order".to_owned(),
+            &[],
+            None,
+        ));
+    }
+    if let Some(supply) = supply {
+        if let Some((sku, missing)) = supply.missing_parts.first() {
+            let missing = missing.to_string();
+            let others = (supply.missing_parts.len() - 1).to_string();
+            let more = if others == "0" {
+                String::new()
+            } else {
+                format!(" ({others} more parts missing)")
+            };
+            return Some(step(
+                "sales-order.next.order-part",
+                format!(
+                    "Order {missing} x {sku}: nobody reserved or ordered it yet; create the purchase order from the purchase proposal{more}"
+                ),
+                &[("sku", sku), ("missing", &missing), ("more_parts", &others)],
+                None,
+            ));
+        }
+        if card.stage == PROCUREMENT_STAGE
+            && let Some(draft) = supply.purchases.iter().find(|p| p.draft)
+        {
+            let supplier = draft.supplier.clone().unwrap_or_default();
+            return Some(step(
+                "sales-order.next.issue-purchase-order",
+                format!("Send the drafted purchase order to {supplier}"),
+                &[("supplier", &supplier), ("expected_date", &draft.due)],
+                Some(draft.record.clone()),
+            ));
+        }
+    }
+    let supplier_of = |record: &Option<RecordRef>| {
+        supply
+            .zip(record.as_ref())
+            .and_then(|(supply, record)| {
+                supply
+                    .purchases
+                    .iter()
+                    .find(|purchase| purchase.record.id == record.id)
+            })
+            .and_then(|purchase| purchase.supplier.clone())
+            .unwrap_or_default()
+    };
+    for found in &card.reasons {
+        let number = param(found, "purchase_order").unwrap_or_default();
+        let supply_date = param(found, "supply_date").unwrap_or_default();
+        let due = param(found, "due_date").unwrap_or_default();
+        let supplier = supplier_of(&found.record);
+        let next = match found.title.key.as_str() {
+            "sales-order.reason.supply-after-due" => step(
+                "sales-order.next.expedite-purchase-order",
+                format!(
+                    "Ask {supplier} to deliver {number} by {due} instead of {supply_date}, or agree a later delivery date with the customer"
+                ),
+                &[
+                    ("purchase_order", &number),
+                    ("supplier", &supplier),
+                    ("supply_date", &supply_date),
+                    ("due_date", &due),
+                ],
+                found.record.clone(),
+            ),
+            "sales-order.reason.purchase-overdue" => step(
+                "sales-order.next.chase-purchase-order",
+                format!("Ask {supplier} when {number} arrives; it was due on {supply_date}"),
+                &[
+                    ("purchase_order", &number),
+                    ("supplier", &supplier),
+                    ("supply_date", &supply_date),
+                ],
+                found.record.clone(),
+            ),
+            "sales-order.reason.late" if card.stage == SHIPMENT => step(
+                "sales-order.next.ship-late",
+                format!("Ship the order now; its delivery date {due} has passed"),
+                &[("due_date", &due)],
+                None,
+            ),
+            "sales-order.reason.late" => step(
+                "sales-order.next.agree-date",
+                format!("Agree a new delivery date with the customer; {due} has passed"),
+                &[("due_date", &due)],
+                None,
+            ),
+            "sales-order.reason.invoice-overdue" => {
+                let invoice = param(found, "invoice").unwrap_or_default();
+                step(
+                    "sales-order.next.remind-invoice",
+                    format!("Remind the customer of invoice {invoice}, due on {due}"),
+                    &[("invoice", &invoice), ("due_date", &due)],
+                    found.record.clone(),
+                )
+            }
+            _ => continue,
+        };
+        return Some(next);
+    }
+    match card.stage.as_str() {
+        PROCUREMENT_STAGE => {
+            let latest = supply?.purchases.iter().max_by(|a, b| a.due.cmp(&b.due))?;
+            let number = latest.record.number.clone().unwrap_or_default();
+            let supplier = latest.supplier.clone().unwrap_or_default();
+            Some(step(
+                "sales-order.next.await-goods",
+                format!(
+                    "Wait for {number} from {supplier}, expected on {}",
+                    latest.due
+                ),
+                &[
+                    ("purchase_order", &number),
+                    ("supplier", &supplier),
+                    ("supply_date", &latest.due),
+                ],
+                Some(latest.record.clone()),
+            ))
+        }
+        SHIPMENT => Some(step(
+            "sales-order.next.ship",
+            "Ship the order: every part is there".to_owned(),
+            &[],
+            None,
+        )),
+        INVOICING => Some(step(
+            "sales-order.next.invoice",
+            "Invoice the shipped goods".to_owned(),
+            &[],
+            None,
+        )),
+        PAYMENT => Some(step(
+            "sales-order.next.await-payment",
+            "Wait for the customer's payment".to_owned(),
+            &[],
+            None,
+        )),
+        _ => None,
+    }
+}
+
+fn stage_of(
     order: &SavedOrder,
     invoices: &[&SavedInvoice],
     supply: Option<&Supply>,
@@ -130,6 +303,7 @@ pub(crate) fn derive(
         assignee: None,
         progress: None,
         file: format!("/v1/sales/orders/{}/file", current.id),
+        next_step: None,
     };
     match current.status() {
         Status::Cancelled => return None,
@@ -275,6 +449,7 @@ impl Pieces {
 
 #[derive(Deserialize)]
 struct PartAvailability {
+    sku: String,
     needed: Pieces,
     reserved: Pieces,
     missing: Pieces,
@@ -291,7 +466,13 @@ struct SupplierConfirmation {
 }
 
 #[derive(Deserialize)]
+struct PurchaseSupplier {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct PurchaseOrder {
+    supplier: Option<PurchaseSupplier>,
     purchase_order_id: Uuid,
     purchase_order_number: Option<String>,
     state: String,
@@ -353,6 +534,7 @@ async fn supply(order: Uuid, bearer: &HeaderValue, scope: OwnerScope) -> Option<
     let (availability, purchases) = (availability?, purchases?);
     let mut parts = (0, 0);
     let mut missing = 0;
+    let mut missing_parts = Vec::new();
     for part in &availability.parts {
         let (needed, reserved, short) = (
             part.needed.count()?,
@@ -365,6 +547,7 @@ async fn supply(order: Uuid, bearer: &HeaderValue, scope: OwnerScope) -> Option<
         }
         if short > 0 {
             missing += 1;
+            missing_parts.push((part.sku.clone(), short));
         }
     }
     let purchases = purchases
@@ -383,11 +566,14 @@ async fn supply(order: Uuid, bearer: &HeaderValue, scope: OwnerScope) -> Option<
                     confirmation.delivery_date
                 }),
             overdue: order.overdue,
+            draft: order.state == "draft",
+            supplier: order.supplier.map(|supplier| supplier.name),
         })
         .collect();
     Some(Supply {
         parts: Some(parts),
         missing,
+        missing_parts,
         purchases,
     })
 }
@@ -689,6 +875,8 @@ mod tests {
             ),
             due: due.into(),
             overdue,
+            draft: false,
+            supplier: Some("Synthetic Supplier".into()),
         }
     }
 
@@ -739,6 +927,7 @@ mod tests {
         let supply = Supply {
             parts: Some((8, 12)),
             missing: 1,
+            missing_parts: vec![("BRG-6204".into(), 4)],
             purchases: vec![purchase("2027-01-10", false)],
         };
         let card = derive(&order, &[], Some(&supply), today()).unwrap();
@@ -761,6 +950,7 @@ mod tests {
         let on_time = Supply {
             parts: Some((12, 12)),
             missing: 0,
+            missing_parts: Vec::new(),
             purchases: Vec::new(),
         };
         let ready = derive(&order, &[], Some(&on_time), today()).unwrap();
@@ -771,5 +961,69 @@ mod tests {
         let late = derive(&confirmed("2026-12-10"), &[], Some(&on_time), today()).unwrap();
         assert_eq!(late.severity, Health::AtRisk);
         assert_eq!(late.reasons[0].title.key, "sales-order.reason.late");
+    }
+
+    fn next(card: &RecordStage) -> (&str, &BTreeMap<String, String>) {
+        let step = card.next_step.as_ref().unwrap();
+        (step.title.key.as_str(), &step.title.params)
+    }
+
+    #[test]
+    fn the_next_step_names_the_missing_part_then_the_late_purchase_order() {
+        let order = confirmed("2027-01-05");
+        let mut supply = Supply {
+            parts: Some((8, 12)),
+            missing: 1,
+            missing_parts: vec![("BRG-6204".into(), 4)],
+            purchases: vec![purchase("2027-01-10", false)],
+        };
+        let card = derive(&order, &[], Some(&supply), today()).unwrap();
+        let (key, params) = next(&card);
+        assert_eq!(key, "sales-order.next.order-part");
+        assert_eq!(params["sku"], "BRG-6204");
+        assert_eq!(params["missing"], "4");
+        assert_eq!(params["more_parts"], "0");
+
+        supply.missing = 0;
+        supply.missing_parts.clear();
+        let card = derive(&order, &[], Some(&supply), today()).unwrap();
+        let (key, params) = next(&card);
+        assert_eq!(key, "sales-order.next.expedite-purchase-order");
+        assert_eq!(params["purchase_order"], "PO-00000007");
+        assert_eq!(params["supplier"], "Synthetic Supplier");
+        assert_eq!(params["supply_date"], "2027-01-10");
+        assert_eq!(params["due_date"], "2027-01-05");
+        let step = card.next_step.as_ref().unwrap();
+        assert_eq!(step.record.as_ref().unwrap().id, Uuid::from_u128(40));
+        assert_eq!(
+            step.title.text,
+            "Ask Synthetic Supplier to deliver PO-00000007 by 2027-01-05 instead of 2027-01-10, or agree a later delivery date with the customer"
+        );
+
+        supply.purchases[0].draft = true;
+        let card = derive(&order, &[], Some(&supply), today()).unwrap();
+        assert_eq!(next(&card).0, "sales-order.next.issue-purchase-order");
+
+        supply.purchases = vec![purchase("2027-01-02", false)];
+        let card = derive(&order, &[], Some(&supply), today()).unwrap();
+        let (key, params) = next(&card);
+        assert_eq!(key, "sales-order.next.await-goods");
+        assert_eq!(params["supply_date"], "2027-01-02");
+    }
+
+    #[test]
+    fn a_draft_is_confirmed_next_and_a_ready_order_shipped() {
+        let draft = derive(&order(), &[], None, today()).unwrap();
+        assert_eq!(next(&draft).0, "sales-order.next.confirm");
+        let ready = Supply {
+            parts: Some((2, 2)),
+            ..Supply::default()
+        };
+        let card = derive(&confirmed("2027-01-05"), &[], Some(&ready), today()).unwrap();
+        assert_eq!(next(&card).0, "sales-order.next.ship");
+        let late = derive(&confirmed("2026-12-10"), &[], Some(&ready), today()).unwrap();
+        assert_eq!(next(&late).0, "sales-order.next.ship-late");
+        let unknown = derive(&confirmed("2027-01-05"), &[], None, today()).unwrap();
+        assert_eq!(unknown.next_step, None);
     }
 }

@@ -2,6 +2,24 @@
   "record": { "kind": "sales-order", "id": "6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12", "number": "SO-00000012" },
   "entries": [
     {
+      "id": "goods-receipt:3e4f5a6b-7c8d-4e9f-8a0b-1c2d3e4f5a6b:received",
+      "at": "2026-12-18T14:05:00Z",
+      "record": { "kind": "goods-receipt", "id": "3e4f5a6b-7c8d-4e9f-8a0b-1c2d3e4f5a6b" },
+      "source": "user",
+      "actor": { "id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "name": "Sam Example" },
+      "title": {
+        "key": "goods-receipt.received",
+        "params": { "purchase_order": "PO-00000007", "lines": "4 x BRG-6204", "complete": "false", "reserved": "4" },
+        "text": "Goods received for PO-00000007: 4 x BRG-6204 (partly)"
+      },
+      "refs": [
+        { "kind": "order-purchase-order", "id": "0b7a3c2e-5d4f-4e7a-8c1b-9e2d3f4a5b6c", "number": "PO-00000007" },
+        { "kind": "sales-order", "id": "6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12" }
+      ],
+      "attachments": [],
+      "severity": "info"
+    },
+    {
       "id": "order-purchase-order:0b7a3c2e-5d4f-4e7a-8c1b-9e2d3f4a5b6c:confirmed",
       "at": "2026-12-18T10:42:00Z",
       "record": { "kind": "order-purchase-order", "id": "0b7a3c2e-5d4f-4e7a-8c1b-9e2d3f4a5b6c", "number": "PO-00000007" },
@@ -33,6 +51,23 @@
       "severity": "info"
     },
     {
+      "id": "document:4f5a6b7c-8d9e-4f0a-9b1c-2d3e4f5a6b7c:linked",
+      "at": "2026-12-17T09:00:00Z",
+      "record": { "kind": "document", "id": "4f5a6b7c-8d9e-4f0a-9b1c-2d3e4f5a6b7c" },
+      "source": "document",
+      "actor": { "id": "3f6c1a2b-7d8e-4f90-a1b2-c3d4e5f6a7b8" },
+      "title": {
+        "key": "document.linked",
+        "params": { "title": "Signed order", "file_name": "signed-order.pdf", "version": "1" },
+        "text": "Document added: Signed order"
+      },
+      "refs": [{ "kind": "sales-order", "id": "6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12", "number": "SO-00000012" }],
+      "attachments": [
+        { "name": "signed-order.pdf", "media_type": "application/pdf", "document_id": "4f5a6b7c-8d9e-4f0a-9b1c-2d3e4f5a6b7c" }
+      ],
+      "severity": "info"
+    },
+    {
       "id": "sales-order:6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12:confirmed",
       "at": "2026-12-16T08:15:00Z",
       "record": { "kind": "sales-order", "id": "6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12", "number": "SO-00000012" },
@@ -56,6 +91,10 @@
       "record": { "kind": "order-purchase-order", "id": "0b7a3c2e-5d4f-4e7a-8c1b-9e2d3f4a5b6c", "number": "PO-00000007" },
       "state": "issued",
       "timeline": "/v1/procurement/timeline/order-purchase-order/0b7a3c2e-5d4f-4e7a-8c1b-9e2d3f4a5b6c"
+    },
+    {
+      "record": { "kind": "goods-receipt", "id": "3e4f5a6b-7c8d-4e9f-8a0b-1c2d3e4f5a6b" },
+      "timeline": "/v1/inventory/timeline/goods-receipt/3e4f5a6b-7c8d-4e9f-8a0b-1c2d3e4f5a6b"
     }
   ],
   "incomplete": []
