@@ -79,6 +79,7 @@ def author_second_company():
     assert scoped(path)[0] == 404
     status, created = scoped(BOMS, kit)
     assert status == 201
+    print("CREATED", created)
     assert created == {
         "sku": "FIELD-KIT", "revision": "A", "article_id": articles["FIELD-KIT"], "name": "Field Repair Kit",
         "components": [tray_pin | {"article_id": articles["FIELD-TRAY"], "name": "Tray Assembly"}],
