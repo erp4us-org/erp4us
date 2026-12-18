@@ -497,7 +497,7 @@ def model_provider(tls=None, *, assistant=False, connection_test=False, pause_fi
             if assistant:
                 self.reply_to_assistant(request)
                 return
-            assert request["max_completion_tokens"] == 128 and request["stream"] is False
+            assert request["max_completion_tokens"] == 256 and request["stream"] is False
             prompt = request["messages"][0]["content"]
             assert all(value not in prompt for value in (identity.TENANT, identity.ORGANIZATION, WAREHOUSE))
             catalog, question = prompt.split("Question (JSON string): ", 1)

@@ -147,7 +147,7 @@ def provider(request):
     assert request.headers["Authorization"] == "Bearer " + MODEL_TOKEN
     payload = json.loads(request.rfile.read(int(request.headers["Content-Length"])))
     assert payload["model"] == "synthetic-intent"
-    assert payload["max_completion_tokens"] == 128 and payload["stream"] is False
+    assert payload["max_completion_tokens"] == 256 and payload["stream"] is False
     prompt = payload["messages"][0]["content"]
     assert all(value not in prompt for value in (identity.TENANT, identity.ORGANIZATION, bearer("reader")))
     return {"choices": [{"index": 0, "finish_reason": "stop", "message": {
