@@ -7,12 +7,13 @@
 //! none yet. Reading mail needs `documents.mail.read`; mail content is data, never instructions.
 use crate::{
     content::{self, EML},
-    downloads::verified_bytes,
+    downloads::{attachment as download_disposition, verified_bytes},
     http::{
-        App, Fail, Reply, conflict, db_error, fail, invalid, json, not_found, parse_json,
+        App, Fail, Reply, conflict, db_error, fail, invalid, json, no_store, not_found, parse_json,
         unavailable,
     },
     mail::{self, Inbox, MailError, Mailbox, Mailboxes, Part},
+    mail_intake,
     mail_settings::Panel,
     model::{Entity, rfc3339},
     owners::Printable,
@@ -24,7 +25,8 @@ use axum::{
     Extension,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::IntoResponse,
 };
 use erp4us_identity::Scope;
 use futures_util::TryStreamExt;
@@ -42,6 +44,9 @@ use uuid::Uuid;
 pub(crate) const INBOUND: &str = "inbound";
 pub(crate) const OUTBOUND: &str = "outbound";
 const RECEIVED: &str = "received";
+/// Received but not taken: too large. Only its header fields are kept.
+const SKIPPED: &str = "skipped";
+const ACCEPTED: &str = "accepted";
 const SENDING: &str = "sending";
 const SENT: &str = "sent";
 const FAILED: &str = "failed";
@@ -63,6 +68,33 @@ pub(crate) struct Attachment {
     document_id: Option<String>,
     #[serde(default)]
     version: Option<i64>,
+    /// Received mail only: `accepted` (stored, see `kind`) or `skipped` (see `reason`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    /// The type found in the content: pdf, e_invoice, png, jpeg, text or csv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// Checksum of the stored bytes of an accepted attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+impl Attachment {
+    fn sent(file_name: String, media_type: String, size_bytes: i64) -> Self {
+        Self {
+            file_name,
+            media_type,
+            size_bytes,
+            document_id: None,
+            version: None,
+            status: None,
+            kind: None,
+            reason: None,
+            sha256: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,6 +122,9 @@ pub(crate) struct MailRecord {
     sha256: String,
     attempts: i32,
     error: Option<String>,
+    /// Why a received mail was skipped.
+    #[serde(default)]
+    reason: Option<String>,
     created_at: DateTime,
     updated_at: DateTime,
     sent_at: Option<DateTime>,
@@ -110,6 +145,8 @@ struct MailView {
     size_bytes: i64,
     attempts: i32,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     created_at: String,
     sent_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,6 +169,7 @@ impl From<&MailRecord> for MailView {
             size_bytes: record.size_bytes,
             attempts: record.attempts,
             error: record.error.clone(),
+            reason: record.reason.clone(),
             created_at: rfc3339(record.created_at),
             sent_at: record.sent_at.map(rfc3339),
             text: None,
@@ -445,7 +483,6 @@ async fn poll(app: &App, mailbox: &Mailbox) -> Result<(), &'static str> {
 }
 
 async fn take_unseen(app: &App, mailbox: &Mailbox, inbox: &mut Inbox) -> Result<(), &'static str> {
-    let mut too_large = false;
     for uid in inbox
         .unseen()
         .await
@@ -455,8 +492,12 @@ async fn take_unseen(app: &App, mailbox: &Mailbox, inbox: &mut Inbox) -> Result<
     {
         let size = inbox.size(uid).await.map_err(MailError::text)?;
         if size.is_none_or(|size| size as usize > app.config.max_bytes) {
-            // Left unread in the mailbox, where a person can still open it.
-            too_large = true;
+            // Not taken, but listed with its reason; it stays in the mailbox for a person.
+            let Some(header) = inbox.header(uid).await.map_err(MailError::text)? else {
+                continue;
+            };
+            store_skipped(app, mailbox, &header, size.unwrap_or_default()).await?;
+            inbox.mark_seen(uid).await.map_err(MailError::text)?;
             continue;
         }
         let Some(bytes) = inbox.message(uid).await.map_err(MailError::text)? else {
@@ -464,9 +505,6 @@ async fn take_unseen(app: &App, mailbox: &Mailbox, inbox: &mut Inbox) -> Result<
         };
         store_inbound(app, mailbox, bytes).await?;
         inbox.mark_seen(uid).await.map_err(MailError::text)?;
-    }
-    if too_large {
-        return Err("A message is larger than the document size limit and was left unread");
     }
     Ok(())
 }
@@ -476,7 +514,6 @@ struct Headers {
     from: String,
     to: Vec<String>,
     subject: String,
-    attachments: Vec<Attachment>,
 }
 
 fn addresses(value: Option<AddressList<'_>>) -> Vec<String> {
@@ -498,54 +535,24 @@ fn clip(value: &str, max: usize) -> String {
         .collect()
 }
 
+fn parser() -> MessageParser {
+    MessageParser::new().max_depth(6).max_parts(64)
+}
+
 fn read_headers(bytes: &[u8]) -> Headers {
     let sha = content::sha256_hex(bytes);
-    let parsed = MessageParser::new()
-        .max_depth(6)
-        .max_parts(64)
-        .parse_headers(bytes);
-    let Some(message) = parsed else {
+    let Some(message) = parser().parse_headers(bytes) else {
         return Headers {
             message_id: format!("sha256:{sha}"),
             from: String::new(),
             to: Vec::new(),
             subject: String::new(),
-            attachments: Vec::new(),
         };
     };
     let message_id = message
         .message_id()
         .filter(|id| (1..=250).contains(&id.len()) && !id.chars().any(char::is_control))
         .map_or_else(|| format!("sha256:{sha}"), str::to_owned);
-    let attachments = MessageParser::new()
-        .max_depth(6)
-        .max_parts(64)
-        .parse(bytes)
-        .map(|full| {
-            full.attachments()
-                .take(20)
-                .map(|part| Attachment {
-                    file_name: clip(part.attachment_name().unwrap_or("attachment"), 200),
-                    media_type: part
-                        .content_type()
-                        .map(|kind| {
-                            clip(
-                                &format!(
-                                    "{}/{}",
-                                    kind.ctype(),
-                                    kind.subtype().unwrap_or("octet-stream")
-                                ),
-                                100,
-                            )
-                        })
-                        .unwrap_or_else(|| "application/octet-stream".into()),
-                    size_bytes: part.decoded_len() as i64,
-                    document_id: None,
-                    version: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Headers {
         message_id,
         from: addresses(message.from())
@@ -554,50 +561,75 @@ fn read_headers(bytes: &[u8]) -> Headers {
             .unwrap_or_default(),
         to: addresses(message.to()),
         subject: clip(message.subject().unwrap_or_default(), 300),
-        attachments,
     }
+}
+
+/// The header fields and every attachment with the intake filter's verdict.
+fn read_message(bytes: &[u8]) -> (Headers, Vec<mail_intake::Item>) {
+    let items = parser()
+        .parse(bytes)
+        .map(|message| mail_intake::items(&message))
+        .unwrap_or_default();
+    (read_headers(bytes), items)
+}
+
+fn object_key(tenant: &str, organization: &str, sha256: &str) -> String {
+    format!("{tenant}/{organization}/mail/{sha256}")
 }
 
 /// Bytes are keyed by their checksum: a retry writes the same object, and a second message
 /// claiming an existing Message-ID cannot overwrite the first.
-async fn put_eml(app: &App, tenant: Uuid, organization: Uuid, bytes: &[u8]) -> Result<String, ()> {
-    let key = format!(
-        "{tenant}/{organization}/mail/{}",
-        content::sha256_hex(bytes)
+async fn put_object(
+    app: &App,
+    tenant: Uuid,
+    organization: Uuid,
+    media_type: &str,
+    bytes: &[u8],
+) -> Result<String, ()> {
+    let key = object_key(
+        &tenant.to_string(),
+        &organization.to_string(),
+        &content::sha256_hex(bytes),
     );
-    match app.storage.put_new(&key, EML, bytes.to_vec()).await {
+    match app.storage.put_new(&key, media_type, bytes.to_vec()).await {
         Ok(()) | Err(StorageError::Exists) => Ok(key),
         Err(_) => Err(()),
     }
 }
 
-async fn store_inbound(app: &App, mailbox: &Mailbox, bytes: Vec<u8>) -> Result<(), &'static str> {
-    const UNAVAILABLE: &str =
-        "Document storage is unavailable; the message stays unread and is retried";
-    let (tenant, organization) = (mailbox.tenant_id, mailbox.organization_id);
-    let headers = {
-        let bytes = bytes.clone();
-        tokio::task::spawn_blocking(move || read_headers(&bytes))
-            .await
-            .map_err(|_| UNAVAILABLE)?
-    };
+const STORAGE_DOWN: &str =
+    "Document storage is unavailable; the message stays unread and is retried";
+
+async fn known(
+    app: &App,
+    tenant: Uuid,
+    organization: Uuid,
+    message_id: &str,
+) -> Result<bool, &'static str> {
     let mut filter = scoped(tenant, organization);
     filter.insert("direction", INBOUND);
-    filter.insert("message_id", &headers.message_id);
-    if app
-        .mail
+    filter.insert("message_id", message_id);
+    app.mail
         .messages
         .find_one(filter)
         .await
-        .map_err(|_| UNAVAILABLE)?
-        .is_some()
-    {
-        return Ok(());
-    }
-    let storage_key = put_eml(app, tenant, organization, &bytes)
-        .await
-        .map_err(|_| UNAVAILABLE)?;
+        .map(|found| found.is_some())
+        .map_err(|_| STORAGE_DOWN)
+}
+
+struct Received {
+    headers: Headers,
+    state: &'static str,
+    attachments: Vec<Attachment>,
+    storage_key: String,
+    size_bytes: usize,
+    sha256: String,
+    reason: Option<String>,
+}
+
+async fn insert_inbound(app: &App, mailbox: &Mailbox, mail: Received) -> Result<(), &'static str> {
     let now = DateTime::now();
+    let headers = mail.headers;
     let mut all = headers.to.clone();
     all.push(headers.from.clone());
     all.retain(|address| !address.is_empty());
@@ -605,26 +637,27 @@ async fn store_inbound(app: &App, mailbox: &Mailbox, bytes: Vec<u8>) -> Result<(
     all.dedup();
     let record = MailRecord {
         id: Uuid::new_v4().to_string(),
-        tenant_id: tenant.to_string(),
-        organization_id: organization.to_string(),
+        tenant_id: mailbox.tenant_id.to_string(),
+        organization_id: mailbox.organization_id.to_string(),
         direction: INBOUND.into(),
         message_id: headers.message_id,
-        state: RECEIVED.into(),
+        state: mail.state.into(),
         from: headers.from,
         to: headers.to,
         addresses: all,
         subject: headers.subject,
-        attachments: headers.attachments,
+        attachments: mail.attachments,
         about: None,
         about_key: None,
         command_id: None,
         declaration: None,
         actor_id: None,
-        storage_key,
-        size_bytes: bytes.len() as i64,
-        sha256: content::sha256_hex(&bytes),
+        storage_key: mail.storage_key,
+        size_bytes: mail.size_bytes as i64,
+        sha256: mail.sha256,
         attempts: 0,
         error: None,
+        reason: mail.reason,
         created_at: now,
         updated_at: now,
         sent_at: None,
@@ -632,8 +665,96 @@ async fn store_inbound(app: &App, mailbox: &Mailbox, bytes: Vec<u8>) -> Result<(
     match app.mail.messages.insert_one(&record).await {
         Ok(_) => Ok(()),
         Err(error) if is_duplicate(&error) => Ok(()),
-        Err(_) => Err(UNAVAILABLE),
+        Err(_) => Err(STORAGE_DOWN),
     }
+}
+
+/// A mail over the size limit: listed with its header fields and the reason, nothing stored.
+async fn store_skipped(
+    app: &App,
+    mailbox: &Mailbox,
+    header: &[u8],
+    size: u32,
+) -> Result<(), &'static str> {
+    let headers = read_headers(header);
+    if known(
+        app,
+        mailbox.tenant_id,
+        mailbox.organization_id,
+        &headers.message_id,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let limit = app.config.max_bytes.div_ceil(1024 * 1024);
+    insert_inbound(
+        app,
+        mailbox,
+        Received {
+            headers,
+            state: SKIPPED,
+            attachments: Vec::new(),
+            storage_key: String::new(),
+            size_bytes: size as usize,
+            sha256: String::new(),
+            reason: Some(format!(
+                "The mail is larger than the {limit} MB limit and was not taken; it stays in the mailbox"
+            )),
+        },
+    )
+    .await
+}
+
+async fn store_inbound(app: &App, mailbox: &Mailbox, bytes: Vec<u8>) -> Result<(), &'static str> {
+    let (tenant, organization) = (mailbox.tenant_id, mailbox.organization_id);
+    let (headers, items) = {
+        let bytes = bytes.clone();
+        tokio::task::spawn_blocking(move || read_message(&bytes))
+            .await
+            .map_err(|_| STORAGE_DOWN)?
+    };
+    if known(app, tenant, organization, &headers.message_id).await? {
+        return Ok(());
+    }
+    let mut attachments = Vec::with_capacity(items.len());
+    for item in items {
+        attachments.push(match item.verdict {
+            Ok((kind, data)) => {
+                put_object(app, tenant, organization, kind.media_type(), &data)
+                    .await
+                    .map_err(|_| STORAGE_DOWN)?;
+                Attachment {
+                    status: Some(ACCEPTED.into()),
+                    kind: Some(kind.name().into()),
+                    sha256: Some(content::sha256_hex(&data)),
+                    ..Attachment::sent(item.file_name, kind.media_type().into(), data.len() as i64)
+                }
+            }
+            Err(reason) => Attachment {
+                status: Some(SKIPPED.into()),
+                reason: Some(reason.into()),
+                ..Attachment::sent(item.file_name, item.declared_type, item.size_bytes as i64)
+            },
+        });
+    }
+    let storage_key = put_object(app, tenant, organization, EML, &bytes)
+        .await
+        .map_err(|_| STORAGE_DOWN)?;
+    insert_inbound(
+        app,
+        mailbox,
+        Received {
+            headers,
+            state: RECEIVED,
+            attachments,
+            storage_key,
+            size_bytes: bytes.len(),
+            sha256: content::sha256_hex(&bytes),
+            reason: None,
+        },
+    )
+    .await
 }
 
 // --- reading -----------------------------------------------------------------
@@ -743,18 +864,20 @@ async fn stored_bytes(app: &App, record: &MailRecord) -> Reply<Vec<u8>> {
     Ok(bytes)
 }
 
-/// One message with its plain text. The text is the sender's data, shown as is.
+/// One message with its plain text; an HTML body is reduced to text without scripts, styles,
+/// images or links being loaded. The text is the sender's data, shown as is.
 pub(crate) async fn get(
     State(app): State<App>,
     Extension(scope): Extension<Scope>,
     Path(id): Path<String>,
 ) -> Reply {
     let record = record(&app, scope, &id).await?;
+    if record.state == SKIPPED {
+        return Ok(json(StatusCode::OK, &MailView::from(&record)));
+    }
     let bytes = stored_bytes(&app, &record).await?;
     let text = tokio::task::spawn_blocking(move || {
-        MessageParser::new()
-            .max_depth(6)
-            .max_parts(64)
+        parser()
             .parse(&bytes)
             .and_then(|message| message.body_text(0).map(|text| text.into_owned()))
             .map(|text| {
@@ -770,6 +893,55 @@ pub(crate) async fn get(
     let mut view = MailView::from(&record);
     view.text = Some(text.unwrap_or_default());
     Ok(json(StatusCode::OK, &view))
+}
+
+/// The bytes of one accepted attachment of a received mail, by its position in `attachments`.
+/// Always a download: never rendered inline, never sniffed by the browser.
+pub(crate) async fn attachment_file(
+    State(app): State<App>,
+    Extension(scope): Extension<Scope>,
+    Path((id, index)): Path<(String, usize)>,
+) -> Reply {
+    let record = record(&app, scope, &id).await?;
+    let item = record
+        .attachments
+        .get(index)
+        .filter(|item| record.direction == INBOUND && item.status.as_deref() == Some(ACCEPTED))
+        .ok_or_else(not_found)?;
+    let sha256 = item.sha256.as_deref().ok_or_else(not_found)?;
+    let key = object_key(&record.tenant_id, &record.organization_id, sha256);
+    let unavailable = || {
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Document storage is unavailable",
+        )
+    };
+    let bytes = app.storage.get(&key).await.map_err(|_| unavailable())?;
+    if content::sha256_hex(&bytes) != sha256 {
+        tracing::error!("A stored mail attachment failed its integrity check");
+        return Err(unavailable());
+    }
+    let mut response = (StatusCode::OK, axum::body::Body::from(bytes)).into_response();
+    let map = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&item.media_type) {
+        map.insert(header::CONTENT_TYPE, value);
+    }
+    map.insert(
+        header::CONTENT_DISPOSITION,
+        download_disposition(&item.file_name),
+    );
+    map.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    map.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if let Ok(value) = HeaderValue::from_str(sha256) {
+        map.insert("X-Document-Sha256", value);
+    }
+    Ok(no_store(response))
 }
 
 // --- outbound ----------------------------------------------------------------
@@ -912,7 +1084,7 @@ pub(crate) async fn send(
         date: &rfc2822(now),
         attachments: &attachments,
     });
-    let storage_key = put_eml(&app, scope.tenant, scope.organization, &bytes)
+    let storage_key = put_object(&app, scope.tenant, scope.organization, EML, &bytes)
         .await
         .map_err(|_| {
             fail(
@@ -949,6 +1121,7 @@ pub(crate) async fn send(
         sha256: content::sha256_hex(&bytes),
         attempts: 1,
         error: None,
+        reason: None,
         created_at: now,
         updated_at: now,
         sent_at: None,
@@ -995,11 +1168,9 @@ async fn attachment(
             let bytes = verified_bytes(app, &version).await?;
             Ok((
                 Attachment {
-                    file_name: version.file_name,
-                    media_type: version.media_type,
-                    size_bytes: version.size_bytes,
                     document_id: Some(version.document_id),
                     version: Some(version.version),
+                    ..Attachment::sent(version.file_name, version.media_type, version.size_bytes)
                 },
                 bytes,
             ))
@@ -1019,13 +1190,7 @@ async fn attachment(
                 .await
             {
                 Printable::Pdf { file_name, bytes } => Ok((
-                    Attachment {
-                        file_name,
-                        media_type: content::PDF.into(),
-                        size_bytes: bytes.len() as i64,
-                        document_id: None,
-                        version: None,
-                    },
+                    Attachment::sent(file_name, content::PDF.into(), bytes.len() as i64),
                     bytes,
                 )),
                 Printable::Refused(verdict) => {

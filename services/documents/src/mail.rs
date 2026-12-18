@@ -339,6 +339,24 @@ impl Inbox {
             .find_map(|fetch| fetch.body().map(<[u8]>::to_vec)))
     }
 
+    /// Only the header block, without setting `\Seen`; for a message too large to take.
+    pub(crate) async fn header(&mut self, uid: u32) -> Result<Option<Vec<u8>>, MailError> {
+        let session = &mut self.0;
+        let fetched = timeout(COMMAND_TIMEOUT, async {
+            session
+                .uid_fetch(uid.to_string(), "BODY.PEEK[HEADER]")
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await
+        .map_err(|_| MailError::Timeout)?
+        .map_err(|error| imap_error(&error))?;
+        Ok(fetched
+            .iter()
+            .find_map(|fetch| fetch.header().map(<[u8]>::to_vec)))
+    }
+
     pub(crate) async fn mark_seen(&mut self, uid: u32) -> Result<(), MailError> {
         let session = &mut self.0;
         timeout(COMMAND_TIMEOUT, async {

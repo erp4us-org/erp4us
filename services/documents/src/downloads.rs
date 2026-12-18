@@ -90,7 +90,7 @@ pub(crate) struct RedeemRequest {
     grant: String,
 }
 
-fn attachment(name: &str) -> HeaderValue {
+pub(crate) fn attachment(name: &str) -> HeaderValue {
     let ascii: String = name
         .chars()
         .map(|c| {

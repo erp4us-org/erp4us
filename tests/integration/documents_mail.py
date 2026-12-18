@@ -2,7 +2,8 @@
 
 GreenMail (digest pinned) plays the company mailbox with one synthetic account. Synthetic
 supplier messages arrive by SMTP; Documents polls the inbox, stores each message once and
-marks it read. Sending goes through the same server with a document attached. A third company
+marks it read; the intake filter keeps a PDF and skips a renamed program and an archive with
+reasons. Sending goes through the same server with a document attached. A third company
 sets its mailbox in Administration: a save logs in first, and the poller and sender pick it up
 without a restart. Usage, from
 the repository root:
@@ -169,6 +170,33 @@ def exercise_inbound(call, ports):
     assert status["imap"] == {"host": "127.0.0.1", "port": ports["imap"], "tls": "none", "user": USER,
                               "folder": "INBOX"}
     assert PASSWORD not in json.dumps(status)
+
+    # The intake filter keeps the PDF and skips a renamed program and an archive, with reasons.
+    offer = doc.pdf("Angebot 816")
+    message = EmailMessage()
+    message["From"], message["To"], message["Subject"] = SUPPLIER, ADDRESS, "Angebot 816"
+    message["Message-ID"] = "<quote-816@supplier.example>"
+    message.set_content("Anbei.")
+    message.add_alternative("<p>Anbei.<script>alert(1)</script></p>", subtype="html")
+    message.add_attachment(offer, maintype="application", subtype="pdf", filename="Angebot 816.pdf")
+    message.add_attachment(b"MZ\x90\x00synthetic", maintype="application", subtype="pdf", filename="setup.pdf")
+    message.add_attachment(b"PK\x05\x06" + bytes(18), maintype="application", subtype="zip", filename="more.zip")
+    with smtplib.SMTP("127.0.0.1", ports["smtp"], timeout=10) as smtp:
+        smtp.send_message(message)
+    def filtered():
+        items = call.ok(200, "GET", "/v1/documents/mail?direction=inbound")["items"]
+        return next((item for item in items if item["message_id"] == "quote-816@supplier.example"), None)
+    eventually(filtered, "the filtered mail")
+    mail = filtered()
+    assert [(a["file_name"], a["status"], a.get("kind"), a.get("reason")) for a in mail["attachments"]] == [
+        ("Angebot 816.pdf", "accepted", "pdf", None),
+        ("setup.pdf", "skipped", None, "programs and scripts are not processed"),
+        ("more.zip", "skipped", None, "archives are not processed"),
+    ], mail
+    status, headers, body = call("GET", f"/v1/documents/mail/{mail['id']}/attachments/0")
+    assert status == 200 and body == offer and headers["x-content-type-options"] == "nosniff"
+    call.fails(404, "GET", f"/v1/documents/mail/{mail['id']}/attachments/1")
+    assert "alert" not in call.ok(200, "GET", f"/v1/documents/mail/{mail['id']}")["text"]
 
     # Scope and permission: other companies see nothing, readers without the grant are refused.
     assert call.ok(200, "GET", "/v1/documents/mail", scope=SCOPE_B)["items"] == []
