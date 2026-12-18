@@ -15,7 +15,10 @@ master-data.company-profile.{read,write} in that scope.
 With --inventory-url the seed also books opening stock for some parts in the company's one
 warehouse, creating one if the company has none
 (inventory.stock-correction.write, inventory.warehouse.{read,write}); with --sales-url it creates and issues open
-quotations (sales.quotation.{read,draft.write,issue}). --into-empty-company refuses a company that
+quotations (sales.quotation.{read,draft.write,issue}). With --procurement-url as well, the
+machine-builder profile gets a few months of business on top (tools/seed/demo_history.py, listed in
+tools/seed/README.md): it needs the grants of the people who sell, buy, receive, ship, invoice and
+service, and with --documents-url it also files a few PDFs. --into-empty-company refuses a company that
 already has a company profile of its own, partners, articles or sales documents (exit status 3), and
 reports "already_loaded" without changing anything when this profile is complete there.
 """
@@ -39,6 +42,11 @@ WORDS = Path(__file__).with_name("master_data_words.json")
 CODE = re.compile(r"^[A-Z0-9-]{1,32}$")
 UNIT = "EA"
 CURRENCY = "EUR"
+
+# The services past Sales and Inventory this seed can fill; the platform runner passes their URLs
+# only to a seed that names them here.
+HISTORY_SERVICES = ("procurement", "documents")
+HISTORY_PROFILES = ("machine-builder",)
 
 # Codes and SKUs are numbered from a start; small-shop starts inside machine-builder's ranges on
 # purpose, so the same codes exist in both tenants with different records.
@@ -349,7 +357,9 @@ def seed(client, data, workers=4):
             facts["preferred_supplier"] = {"partner_id": ids[supplier["supplier"]],
                                            "lead_time_days": supplier["lead_time_days"]}
         stored = current.get("commercial") or {}
-        if {key: stored.get(key) for key in facts} != facts or set(facts) != set(stored) - {"updated_at", "updated_by"}:
+        # Facts this data set does not name (minimum stock, serial numbers, VAT rate) stay as they are.
+        kept = {"updated_at", "updated_by", "minimum_stock", "serial_numbered", "vat_percent"}
+        if {key: stored.get(key) for key in facts} != facts or set(facts) != set(stored) - kept:
             client.call("POST", f"/v1/articles/{current['id']}/set-commercial",
                         {"expected_revision": current["revision"], **facts})
             return created, True
@@ -398,7 +408,7 @@ def first(client, path):
     return bool(page["items"])
 
 
-def company_state(clients, data, plan):
+def company_state(clients, data, plan, history=None):
     """"empty", "loaded" (this profile, complete), "partial" (this profile) or "other"."""
     master, sales = clients["master"], clients.get("sales")
     status, profile = master.call("GET", "/v1/company-profile", expect=(200, 404))
@@ -408,6 +418,8 @@ def company_state(clients, data, plan):
         found = [sales.call("GET", f"/v1/sales/quotations/{q['id']}", expect=(200, 404))[1]
                  for q in plan["quotations"]]
         done = all(quotation and quotation.get("status") != "draft" for quotation in found)
+        if done and history is not None:
+            done = history.present() == "present"
         return "loaded" if done else "partial"
     used = status == 200 or first(master, "/v1/partners") or first(master, "/v1/articles")
     if sales is not None and not used:
@@ -466,6 +478,8 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--inventory-url", help="also book opening stock through this Inventory")
     parser.add_argument("--sales-url", help="also create and issue open quotations through this Sales")
+    parser.add_argument("--procurement-url", help="with Inventory and Sales: also load months of business")
+    parser.add_argument("--documents-url", help="with the history: also file a few PDFs in Documents")
     parser.add_argument("--into-empty-company", action="store_true",
                         help="refuse a company with data of its own; report a complete earlier run")
     parser.add_argument("--dry-run", action="store_true", help="generate and check the data without calling the API")
@@ -473,6 +487,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.dry_run and not (args.tenant and args.organization):
         parser.error("--tenant and --organization are required unless --dry-run is given")
+    started = time.monotonic()
     data = generate(args.profile)
     plan = flow(args.profile, data)
     summary = {"profile": args.profile, **counts(data), "state": "loaded"}
@@ -480,12 +495,22 @@ def main(argv=None):
         summary["stocked_articles"] = len(plan["stock"])
     if args.sales_url:
         summary["quotations"] = len(plan["quotations"])
+    history_roles = None
+    if args.profile in HISTORY_PROFILES and args.procurement_url and args.inventory_url and args.sales_url:
+        import demo_history
+        # Adds the stock the history needs to the opening stock.
+        history_roles = demo_history.plan(data, plan["stock"])
+        summary["stocked_articles"] = len(plan["stock"])
     try:
         if not args.dry_run:
             token = read_token(args)
             clients = {name: Client(url, args.tenant, args.organization, token) for name, url in (
-                ("master", args.base_url), ("inventory", args.inventory_url), ("sales", args.sales_url)) if url}
-            state = company_state(clients, data, plan) if args.into_empty_company else None
+                ("master", args.base_url), ("inventory", args.inventory_url), ("sales", args.sales_url),
+                ("procurement", args.procurement_url), ("documents", args.documents_url)) if url}
+            history = None
+            if history_roles is not None:
+                history = demo_history.History(clients, data, {})
+            state = company_state(clients, data, plan, history) if args.into_empty_company else None
             if state == "other":
                 print("seed refused: the company already has data of its own; "
                       "load the seed only into an empty company", file=sys.stderr)
@@ -500,8 +525,22 @@ def main(argv=None):
                     summary["stock_booked"] = book_stock(clients["inventory"], plan["stock"])
                 if "sales" in clients:
                     summary["quotations_issued"] = open_quotations(clients["sales"], plan, ids)
+                if history is not None:
+                    history.ids = ids
+                    found = history.present()
+                    if found == "partial":
+                        raise SeedError("the demo history stopped half-way earlier; reset the company and load again")
+                    if found == "absent":
+                        placed = [(sku, quantity // 2) for sku, quantity in sorted(plan["stock"].items())
+                                  if sku in history_roles["minimum_above"]]
+                        summary["history"] = history.run(history_roles, placed)
     except SeedError as error:
         sys.exit(f"seed failed: {error}")
+    except Exception as error:  # noqa: BLE001 - the history's own errors, reported like the seed's
+        if type(error).__name__ != "HistoryError":
+            raise
+        sys.exit(f"seed failed: {error}")
+    summary["seconds"] = round(time.monotonic() - started, 1)
     if args.json:
         print(json.dumps(summary, sort_keys=True))
         return summary
