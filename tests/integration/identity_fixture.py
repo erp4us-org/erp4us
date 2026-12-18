@@ -75,6 +75,7 @@ DEMO_SEED_PERMISSIONS = SEED_PERMISSIONS + [
         "quotation.convert", "order.read", "order.draft.create", "order.confirm", "order.service-done",
         "invoice.issue", "invoice.read", "payment.record")),
     *(f"procurement.purchase-order.{grant}" for grant in ("read", "draft.write", "issue", "confirmation.write")),
+    *(f"procurement.supplier-invoice.{grant}" for grant in ("read", "receive")),
 ]
 # The machine builder's people (tests/integration/machine_builder.py), again in the second tenant.
 MACHINE_BUILDER_SUBJECTS = ("synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer",

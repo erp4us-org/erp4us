@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.21.0
+  version: 1.22.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1589,6 +1589,216 @@ paths:
         '404': { description: No such tool. }
         '422': { description: 'Unknown, missing or invalid arguments.' }
         '503': { description: Persistence unavailable. }
+  /v1/procurement/supplier-invoices:
+    parameters: &supplierInvoiceScope
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: listSupplierInvoices
+      description: >
+        Requires procurement.supplier-invoice.read. Received supplier invoices, newest first.
+        Pass next_cursor as after with the same filters.
+      parameters:
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/SupplierInvoiceStatus' } }
+        - { in: query, name: purchase_order_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: query, name: after, schema: { type: string } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200':
+          description: A page of supplier invoices.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/SupplierInvoice' } }
+                  next_cursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+    post:
+      operationId: uploadSupplierInvoice
+      description: >
+        Requires procurement.supplier-invoice.receive. Receives a supplier's e-invoice: a CII
+        (ZUGFeRD, Factur-X, XRechnung) or UBL (XRechnung) Invoice or CreditNote as XML, or a
+        ZUGFeRD/Factur-X PDF with the XML embedded. The XML is read without a document type
+        declaration, so no entity is ever expanded. The invoice is checked against the issued
+        purchase order its order reference names and the quantities received for it, and kept
+        with the original file. The same file again returns the invoice received before (200);
+        another file with the seller's VAT ID (else name) and invoice number of an earlier one is a
+        conflict.
+      parameters:
+        - { in: query, name: file_name, schema: { type: string, maxLength: 200 } }
+      requestBody:
+        required: true
+        content:
+          application/xml: { schema: { type: string, format: binary } }
+          text/xml: { schema: { type: string, format: binary } }
+          application/pdf: { schema: { type: string, format: binary } }
+      responses:
+        '200': &supplierInvoiceReply
+          description: The checked supplier invoice.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierInvoice' }
+        '201': *supplierInvoiceReply
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '413': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '415': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '422': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoices/from-mail:
+    parameters: *supplierInvoiceScope
+    post:
+      operationId: receiveSupplierInvoiceFromMail
+      description: >
+        Requires procurement.supplier-invoice.receive. Receives an accepted attachment (kind
+        e_invoice, or a pdf with an embedded invoice) of a received mail. Procurement reads it
+        from Documents (GET /v1/documents/mail/{id}/attachments/{index}) with the caller's
+        credentials, so the caller also needs documents.mail.read. Otherwise as the upload.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mail_id, attachment_index]
+              properties:
+                mail_id: { $ref: '#/components/schemas/CanonicalId' }
+                attachment_index: { type: integer, minimum: 0 }
+      responses:
+        '200': *supplierInvoiceReply
+        '201': *supplierInvoiceReply
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '422': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoices/attention-today:
+    parameters: *supplierInvoiceScope
+    get:
+      operationId: getSupplierInvoiceAttention
+      description: Requires procurement.supplier-invoice.read. Counts for the Today view.
+      responses:
+        '200':
+          description: Invoices waiting for a decision, those with deviations, and approved invoices past their due date.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [to_check, exceptions, overdue]
+                properties:
+                  to_check: { type: integer, minimum: 0 }
+                  exceptions: { type: integer, minimum: 0 }
+                  overdue: { type: integer, minimum: 0 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoices/{id}:
+    parameters: &supplierInvoiceParameters
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getSupplierInvoice
+      description: Requires procurement.supplier-invoice.read.
+      responses:
+        '200': *supplierInvoiceReply
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoices/{id}/original:
+    parameters: *supplierInvoiceParameters
+    get:
+      operationId: getSupplierInvoiceOriginal
+      description: Requires procurement.supplier-invoice.read. The file as received, unchanged, as a download.
+      responses:
+        '200':
+          description: The original file.
+          content:
+            application/xml: { schema: { type: string, format: binary } }
+            application/pdf: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoices/{id}/approval:
+    parameters: *supplierInvoiceParameters
+    post:
+      operationId: approveSupplierInvoice
+      description: >
+        Requires procurement.supplier-invoice.approve. Approves a matched, exception or disputed
+        invoice for payment. The check runs again first; if it finds deviations, the request must
+        set accept_deviations, and the accepted deviations are recorded. A retry returns the
+        approved invoice. Nothing is posted or paid.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision]
+              properties:
+                expected_revision: { type: integer, minimum: 1 }
+                accept_deviations: { type: boolean, default: false }
+                reason: { type: string, maxLength: 500 }
+      responses: &supplierInvoiceDecision
+        '200': *supplierInvoiceReply
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoices/{id}/dispute:
+    parameters: *supplierInvoiceParameters
+    post:
+      operationId: disputeSupplierInvoice
+      description: >
+        Requires procurement.supplier-invoice.approve. Disputes a checked, or an approved and
+        unpaid, invoice with the supplier; the reason is required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, reason]
+              properties:
+                expected_revision: { type: integer, minimum: 1 }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses: *supplierInvoiceDecision
+  /v1/procurement/supplier-invoices/{id}/payment:
+    parameters: *supplierInvoiceParameters
+    post:
+      operationId: markSupplierInvoicePaid
+      description: >
+        Requires procurement.supplier-invoice.approve. Marks an approved invoice paid on a date
+        that is not in the future. A status only: no posting and no bank matching.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, paid_on]
+              properties:
+                expected_revision: { type: integer, minimum: 1 }
+                paid_on: { type: string, format: date }
+      responses: *supplierInvoiceDecision
 components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -1703,6 +1913,183 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
   schemas:
+    SupplierInvoiceStatus:
+      type: string
+      enum: [matched, exception, approved, disputed, paid]
+      description: >
+        matched and exception wait for a decision (exception has deviations); approved is open
+        for payment until marked paid; disputed is not to be paid as is.
+    SupplierInvoiceStep:
+      type: object
+      required: [at, actor_id]
+      properties:
+        at: { type: string, format: date-time }
+        actor_id: { $ref: '#/components/schemas/CanonicalId' }
+        actor_name: { type: string }
+    SupplierInvoice:
+      type: object
+      required: [id, revision, status, overdue, source, file, invoice, check, received, decision, payment]
+      properties:
+        id: { $ref: '#/components/schemas/CanonicalId' }
+        revision: { type: integer, minimum: 1 }
+        status: { $ref: '#/components/schemas/SupplierInvoiceStatus' }
+        overdue: { type: boolean, description: Approved, not paid and past the due date. }
+        source:
+          type: object
+          required: [kind]
+          properties:
+            kind: { type: string, enum: [mail, upload] }
+            mail_id: { $ref: '#/components/schemas/CanonicalId' }
+            attachment_index: { type: integer, minimum: 0 }
+        file:
+          type: object
+          required: [file_name, media_type, size_bytes, sha256]
+          properties:
+            file_name: { type: string }
+            media_type: { type: string, enum: [application/xml, application/pdf] }
+            size_bytes: { type: integer, minimum: 1 }
+            sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        invoice:
+          type: object
+          description: >
+            The fields read from the e-invoice. Amounts, quantities and rates are decimal text in
+            the invoice currency.
+          required: [syntax, kind, number, type_code, issue_date, currency, seller, lines, vat, totals]
+          properties:
+            syntax: { type: string, enum: [cii, ubl] }
+            kind: { type: string, enum: [invoice, credit_note] }
+            number: { type: string }
+            type_code: { type: string }
+            issue_date: { type: string, format: date }
+            due_date: { type: string, format: date }
+            delivery_date: { type: string, format: date }
+            currency: { type: string }
+            order_reference: { type: string }
+            seller:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                vat_id: { type: string }
+                id: { type: string }
+            buyer_name: { type: string }
+            payment_terms: { type: string }
+            cash_discount:
+              type: object
+              required: [days, percent, until]
+              properties:
+                days: { type: integer }
+                percent: { type: string }
+                until: { type: string, format: date }
+            lines:
+              type: array
+              items:
+                type: object
+                required: [id, name, quantity, unit, unit_price, price_basis, net]
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+                  seller_item_id: { type: string }
+                  buyer_item_id: { type: string }
+                  order_line: { type: string }
+                  quantity: { type: string }
+                  unit: { type: string }
+                  unit_price: { type: string }
+                  price_basis: { type: string }
+                  net: { type: string }
+                  vat_category: { type: string }
+                  vat_percent: { type: string }
+            vat:
+              type: array
+              items:
+                type: object
+                required: [category, basis, amount]
+                properties:
+                  category: { type: string }
+                  percent: { type: string }
+                  basis: { type: string }
+                  amount: { type: string }
+            totals:
+              type: object
+              required: [lines, net, vat, gross, due]
+              properties:
+                lines: { type: string }
+                allowances: { type: string }
+                charges: { type: string }
+                net: { type: string }
+                vat: { type: string }
+                gross: { type: string }
+                prepaid: { type: string }
+                due: { type: string }
+        check:
+          type: object
+          required: [state, lines, deviations]
+          properties:
+            state: { type: string, enum: [matched, exception] }
+            purchase_order:
+              type: object
+              required: [purchase_order_id, purchase_order_number, supplier]
+              properties:
+                purchase_order_id: { $ref: '#/components/schemas/CanonicalId' }
+                purchase_order_number: { type: string }
+                supplier:
+                  type: object
+                  required: [id, code, name]
+                  properties:
+                    id: { $ref: '#/components/schemas/CanonicalId' }
+                    code: { type: string }
+                    name: { type: string }
+            lines:
+              type: array
+              items:
+                type: object
+                required: [line, quantity]
+                properties:
+                  line: { type: string }
+                  purchase_line_id: { $ref: '#/components/schemas/CanonicalId' }
+                  sku: { type: string }
+                  quantity: { type: string }
+                  ordered: { type: integer }
+                  received: { type: integer }
+                  invoiced_before: { type: string }
+                  ordered_price: { type: string }
+            expected_net: { type: string }
+            deviations:
+              type: array
+              items:
+                type: object
+                required: [code, message]
+                properties:
+                  code:
+                    type: string
+                    description: >
+                      line_amount, line_total, net_total, vat_amount, vat_rate, vat_basis,
+                      vat_total, gross_total, amount_due, credit_note, no_order_reference,
+                      order_not_found, order_not_issued, order_cancelled, supplier, currency,
+                      line_not_ordered, unit, price, quantity_over_order, quantity_not_received.
+                  message: { type: string }
+                  line: { type: string }
+        received: { $ref: '#/components/schemas/SupplierInvoiceStep' }
+        decision:
+          oneOf:
+            - type: 'null'
+            - allOf:
+                - $ref: '#/components/schemas/SupplierInvoiceStep'
+                - type: object
+                  required: [status, accepted_deviations]
+                  properties:
+                    status: { type: string, enum: [approved, disputed] }
+                    reason: { type: string }
+                    accepted_deviations: { type: array, items: { type: string } }
+        payment:
+          oneOf:
+            - type: 'null'
+            - allOf:
+                - $ref: '#/components/schemas/SupplierInvoiceStep'
+                - type: object
+                  required: [paid_on]
+                  properties:
+                    paid_on: { type: string, format: date }
     ConfiguredQuoteDraftSummary:
       type: object
       additionalProperties: false

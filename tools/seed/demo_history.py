@@ -12,6 +12,7 @@ from hashlib import sha256
 import time
 from urllib.parse import urlencode
 from uuid import NAMESPACE_URL, uuid5
+from xml.sax.saxutils import escape
 
 PROFILE = "machine-builder"
 EACH = "EA"
@@ -75,6 +76,81 @@ def pdf(title, lines):
     out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
     out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, table)
     return out
+
+
+def e_invoice(syntax, number, issued, due, seller, order_number, lines):
+    """A small synthetic e-invoice, CII or UBL, with 19% VAT. `lines` are (sku, name, quantity, price, price basis)."""
+    nets = [Decimal(cents(Decimal(quantity) * Decimal(price) / Decimal(basis))) for _, _, quantity, price, basis in lines]
+    net = sum(nets, Decimal(0))
+    vat = Decimal(cents(net * Decimal("0.19")))
+    gross = net + vat
+    seller = escape(seller)
+    if syntax == "cii":
+        items = "".join(
+            f"<ram:IncludedSupplyChainTradeLineItem><ram:AssociatedDocumentLineDocument><ram:LineID>{n}</ram:LineID>"
+            f"</ram:AssociatedDocumentLineDocument><ram:SpecifiedTradeProduct><ram:BuyerAssignedID>{escape(sku)}"
+            f"</ram:BuyerAssignedID><ram:Name>{escape(name)}</ram:Name></ram:SpecifiedTradeProduct>"
+            f"<ram:SpecifiedLineTradeAgreement><ram:NetPriceProductTradePrice><ram:ChargeAmount>{price}</ram:ChargeAmount>"
+            f"<ram:BasisQuantity unitCode=\"H87\">{basis}</ram:BasisQuantity>"
+            f"</ram:NetPriceProductTradePrice></ram:SpecifiedLineTradeAgreement><ram:SpecifiedLineTradeDelivery>"
+            f"<ram:BilledQuantity unitCode=\"H87\">{quantity}</ram:BilledQuantity></ram:SpecifiedLineTradeDelivery>"
+            f"<ram:SpecifiedLineTradeSettlement><ram:ApplicableTradeTax><ram:TypeCode>VAT</ram:TypeCode>"
+            f"<ram:CategoryCode>S</ram:CategoryCode><ram:RateApplicablePercent>19</ram:RateApplicablePercent>"
+            f"</ram:ApplicableTradeTax><ram:SpecifiedTradeSettlementLineMonetarySummation><ram:LineTotalAmount>"
+            f"{line_net}</ram:LineTotalAmount></ram:SpecifiedTradeSettlementLineMonetarySummation>"
+            f"</ram:SpecifiedLineTradeSettlement></ram:IncludedSupplyChainTradeLineItem>"
+            for n, ((sku, name, quantity, price, basis), line_net) in enumerate(zip(lines, nets), 1))
+        day = lambda value: value.replace("-", "")
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100" '
+            'xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100" '
+            'xmlns:udt="urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100">'
+            f"<rsm:ExchangedDocument><ram:ID>{number}</ram:ID><ram:TypeCode>380</ram:TypeCode><ram:IssueDateTime>"
+            f'<udt:DateTimeString format="102">{day(issued)}</udt:DateTimeString></ram:IssueDateTime></rsm:ExchangedDocument>'
+            f"<rsm:SupplyChainTradeTransaction>{items}<ram:ApplicableHeaderTradeAgreement><ram:SellerTradeParty>"
+            f"<ram:Name>{seller}</ram:Name></ram:SellerTradeParty><ram:BuyerOrderReferencedDocument>"
+            f"<ram:IssuerAssignedID>{order_number}</ram:IssuerAssignedID></ram:BuyerOrderReferencedDocument>"
+            "</ram:ApplicableHeaderTradeAgreement><ram:ApplicableHeaderTradeDelivery/>"
+            "<ram:ApplicableHeaderTradeSettlement><ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>"
+            f"<ram:ApplicableTradeTax><ram:CalculatedAmount>{vat}</ram:CalculatedAmount><ram:TypeCode>VAT</ram:TypeCode>"
+            f"<ram:BasisAmount>{net}</ram:BasisAmount><ram:CategoryCode>S</ram:CategoryCode>"
+            "<ram:RateApplicablePercent>19</ram:RateApplicablePercent></ram:ApplicableTradeTax>"
+            "<ram:SpecifiedTradePaymentTerms><ram:Description>#SKONTO#TAGE=10#PROZENT=2.00#</ram:Description>"
+            f'<ram:DueDateDateTime><udt:DateTimeString format="102">{day(due)}</udt:DateTimeString></ram:DueDateDateTime>'
+            "</ram:SpecifiedTradePaymentTerms><ram:SpecifiedTradeSettlementHeaderMonetarySummation>"
+            f"<ram:LineTotalAmount>{net}</ram:LineTotalAmount><ram:TaxBasisTotalAmount>{net}</ram:TaxBasisTotalAmount>"
+            f'<ram:TaxTotalAmount currencyID="EUR">{vat}</ram:TaxTotalAmount><ram:GrandTotalAmount>{gross}'
+            f"</ram:GrandTotalAmount><ram:DuePayableAmount>{gross}</ram:DuePayableAmount>"
+            "</ram:SpecifiedTradeSettlementHeaderMonetarySummation></ram:ApplicableHeaderTradeSettlement>"
+            "</rsm:SupplyChainTradeTransaction></rsm:CrossIndustryInvoice>").encode()
+    amount = lambda value: f'currencyID="EUR">{value}'
+    items = "".join(
+        f"<cac:InvoiceLine><cbc:ID>{n}</cbc:ID><cbc:InvoicedQuantity unitCode=\"H87\">{quantity}</cbc:InvoicedQuantity>"
+        f"<cbc:LineExtensionAmount {amount(line_net)}</cbc:LineExtensionAmount><cac:Item><cbc:Name>{escape(name)}</cbc:Name>"
+        f"<cac:BuyersItemIdentification><cbc:ID>{escape(sku)}</cbc:ID></cac:BuyersItemIdentification>"
+        "<cac:ClassifiedTaxCategory><cbc:ID>S</cbc:ID><cbc:Percent>19</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID>"
+        f"</cac:TaxScheme></cac:ClassifiedTaxCategory></cac:Item><cac:Price><cbc:PriceAmount {amount(price)}"
+        f"</cbc:PriceAmount><cbc:BaseQuantity unitCode=\"H87\">{basis}</cbc:BaseQuantity></cac:Price></cac:InvoiceLine>"
+        for n, ((sku, name, quantity, price, basis), line_net) in enumerate(zip(lines, nets), 1))
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" '
+        'xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" '
+        'xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">'
+        f"<cbc:ID>{number}</cbc:ID><cbc:IssueDate>{issued}</cbc:IssueDate><cbc:DueDate>{due}</cbc:DueDate>"
+        "<cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode><cbc:DocumentCurrencyCode>EUR</cbc:DocumentCurrencyCode>"
+        f"<cac:OrderReference><cbc:ID>{order_number}</cbc:ID></cac:OrderReference>"
+        f"<cac:AccountingSupplierParty><cac:Party><cac:PartyLegalEntity><cbc:RegistrationName>{seller}"
+        "</cbc:RegistrationName></cac:PartyLegalEntity></cac:Party></cac:AccountingSupplierParty>"
+        f"<cac:TaxTotal><cbc:TaxAmount {amount(vat)}</cbc:TaxAmount><cac:TaxSubtotal><cbc:TaxableAmount {amount(net)}"
+        f"</cbc:TaxableAmount><cbc:TaxAmount {amount(vat)}</cbc:TaxAmount><cac:TaxCategory><cbc:ID>S</cbc:ID>"
+        "<cbc:Percent>19</cbc:Percent><cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme></cac:TaxCategory>"
+        "</cac:TaxSubtotal></cac:TaxTotal>"
+        f"<cac:LegalMonetaryTotal><cbc:LineExtensionAmount {amount(net)}</cbc:LineExtensionAmount>"
+        f"<cbc:TaxExclusiveAmount {amount(net)}</cbc:TaxExclusiveAmount><cbc:TaxInclusiveAmount {amount(gross)}"
+        f"</cbc:TaxInclusiveAmount><cbc:PayableAmount {amount(gross)}</cbc:PayableAmount></cac:LegalMonetaryTotal>"
+        f"{items}</Invoice>").encode()
 
 
 def plan(data, stock):
@@ -270,6 +346,7 @@ class History:
                 orders.append((key, self.issue(self.stated_order(key, supplier, lines), key)))
             for key, order in orders:
                 self.receive(order, key)
+        self.last_purchases = [order for _, order in orders]
         for sku, price in last.items():
             self.set_commercial(sku, purchase_price=price)
         self.count("price_history_articles", len(last))
@@ -500,6 +577,26 @@ class History:
             expect=(201,))
         self.count("service_entries", 2)
 
+    # -- supplier invoices -----------------------------------------------------------------------
+    def supplier_invoices(self):
+        """Two suppliers invoice their last, fully received order: one at the ordered prices, one
+        with a higher price on its first line, which the check lists as a deviation."""
+        for index, purchase in enumerate(self.last_purchases[:2]):
+            order = eventually(lambda: (lambda current: current if current["state"] == "received" else None)(
+                self.purchase_order(purchase["purchase_order_id"])), "goods receipt in Procurement")
+            lines = [(line["sku"], line["name"], line["quantity"]["value"],
+                      cents(Decimal(line["unit_price"]["amount"]) * Decimal("1.05") + Decimal("0.01"))
+                      if index == 1 and n == 0 else line["unit_price"]["amount"],
+                      line["unit_price"]["per"]["value"])
+                     for n, line in enumerate(order["lines"])]
+            number = f"SI-{self.today.year}-{4711 + index}"
+            data = e_invoice("cii" if index == 0 else "ubl", number, self.day(-1), self.day(29),
+                             order["supplier"]["name"], order["purchase_order_number"], lines)
+            query = urlencode({"file_name": f"{number}.xml"})
+            self.procurement.call("POST", f"/v1/procurement/supplier-invoices?{query}", data,
+                                  expect=(200, 201), content_type="application/xml")
+            self.count("supplier_invoices")
+
     # -- documents -------------------------------------------------------------------------------
     def upload(self, key, title, name, data, references):
         declaration = {"command_id": self.uuid("document", key).replace("-", ""), "file_name": name,
@@ -550,6 +647,11 @@ class History:
         self.release_version(roles["machines"][0], "Stronger mounting plate")
         self.change_sales_prices([roles["order_spares"][0], roles["order_spares"][1], roles["order_parts"][0],
                                   roles["machines"][0], roles["machines"][1]])
+        try:
+            # Supplier invoices are an extra: a company without the permission still gets the rest.
+            self.supplier_invoices()
+        except Exception as error:  # noqa: BLE001 - reported in the summary
+            self.counts["supplier_invoices_error"] = str(error)[:300]
         if self.documents is not None:
             # The files are an extra: a Documents problem leaves the rest of the demo standing.
             try:
