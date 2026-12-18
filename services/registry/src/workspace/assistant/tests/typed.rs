@@ -635,3 +635,71 @@ async fn the_model_runs_an_owner_tool_and_answers_with_its_typed_result() {
     assert_eq!(stocked["source"], "deterministic", "{stocked}");
     assert_eq!(stocked["result"]["total"], 2);
 }
+
+#[tokio::test]
+async fn my_tasks_come_from_the_owners_lists_with_the_callers_token() {
+    let order = json!({
+        "purchase_order_id": "00000000-0000-4000-8000-000000000011",
+        "purchase_order_number": "PO-00000011",
+        "state": "issued",
+        "supplier": {"id": "00000000-0000-4000-8000-000000000099", "code": "S-1", "name": "Synthetic Parts"},
+        "expected_date": "2999-01-01",
+        "overdue": false,
+        "confirmation": null
+    });
+    let source = owner(vec![
+        (
+            "/v1/procurement/order-purchase-orders?state=issued",
+            200,
+            json!({"items": [order], "next_cursor": null}),
+        ),
+        (
+            "/v1/procurement/order-purchase-orders?state=partly_received",
+            200,
+            json!({"items": [], "next_cursor": null}),
+        ),
+        ("/v1/procurement/supplier-invoices", 403, json!({})),
+    ])
+    .await;
+    let permissions = [
+        "procurement.purchase-order.read",
+        "procurement.purchase-order.confirmation.write",
+        "procurement.supplier-invoice.read",
+        "procurement.supplier-invoice.approve",
+    ];
+    let gateway = Gateway::start_with_config(&permissions, config(&source), None).await;
+    let (status, body) = today(&gateway, "/v1/workspace/tasks", TENANT, ORGANIZATION).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["mine"].as_array().unwrap().len(), 1, "{body}");
+    let item = &body["mine"][0];
+    assert_eq!(item["kind"], "purchase-order-unconfirmed");
+    assert_eq!(item["record"]["number"], "PO-00000011");
+    assert_eq!(item["area"], "purchasing");
+    assert_eq!(item["shared"], false);
+    assert_eq!(body["unowned"], json!([]));
+    assert_eq!(body["shared"], false);
+    assert_eq!(body["me"], json!({"absent": false, "until": null}));
+    // A denied list is not part of this person's work; it is not reported as missing.
+    assert_eq!(body["incomplete"], json!([]));
+    for read in source.requests() {
+        assert_eq!(read.headers["authorization"], BEARER);
+        assert_eq!(read.headers["x-erp4us-tenant"], TENANT.to_string());
+    }
+    // Nothing to take over alone; without a store taking over is unavailable.
+    let id = item["id"].as_str().unwrap();
+    let (status, _) = super::support::exchange(
+        gateway.addr,
+        "POST",
+        &format!("/v1/workspace/tasks/{id}/take-over"),
+        &[
+            ("authorization", BEARER),
+            ("x-erp4us-tenant", &TENANT.to_string()),
+            ("x-erp4us-organization", &ORGANIZATION.to_string()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 503);
+    let (status, _) = today(&gateway, "/v1/workspace/tasks?x=1", TENANT, ORGANIZATION).await;
+    assert_eq!(status, 400);
+}

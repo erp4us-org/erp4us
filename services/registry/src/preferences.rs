@@ -137,7 +137,7 @@ fn access(key: &str) -> Result<Access, StatusCode> {
 
 // Platform access alone never establishes company membership. The pinned SDK exposes
 // the verified principal's memberships via serialization, as in Master Data's session.
-fn membership(auth: &Auth, headers: &HeaderMap) -> Result<Scope, StatusCode> {
+pub(crate) fn membership(auth: &Auth, headers: &HeaderMap) -> Result<Scope, StatusCode> {
     #[derive(Deserialize)]
     struct Membership {
         tenant_id: Uuid,

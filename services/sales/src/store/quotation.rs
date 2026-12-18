@@ -26,6 +26,18 @@ pub(crate) enum NumberFilter {
     Exact(String),
     /// Quotations whose canonical number starts with this (validated: `S`, `Q`, `-`, digits).
     Prefix(String),
+    /// Quotations waiting for a step, not a number filter.
+    Pending(Pending),
+}
+
+/// A step a quotation waits for.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Pending {
+    /// A draft to issue.
+    Issue,
+    /// Accepted by the customer, not turned into an order yet.
+    Convert,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -420,6 +432,13 @@ impl Store {
                     "issuance.quotation_number",
                     doc! { "$regex": format!("^{prefix}") },
                 );
+            }
+            Some(NumberFilter::Pending(Pending::Issue)) => {
+                filter.insert("issuance", doc! { "$exists": false });
+            }
+            Some(NumberFilter::Pending(Pending::Convert)) => {
+                filter.insert("decision.outcome", "accepted");
+                filter.insert("conversion", doc! { "$exists": false });
             }
             None => {}
         }

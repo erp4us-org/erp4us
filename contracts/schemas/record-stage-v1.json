@@ -37,7 +37,7 @@
         "reasons": { "description": "Most severe first; empty when ok.", "type": "array", "items": { "$ref": "#/$defs/Reason" } },
         "due": { "type": "string", "format": "date" },
         "assignee": {
-          "description": "Who took the current step over (work items, #826); absent means the area owns it.",
+          "description": "Who took the current step over (work-item-v1, Registry GET /v1/workspace/tasks/taken-over); absent means the area owns it or Registry is not there.",
           "type": "object",
           "properties": { "id": { "type": "string" }, "name": { "type": "string" } }
         },

@@ -24,7 +24,7 @@ pub(crate) mod invoice_export;
 mod letterhead;
 pub(crate) mod partial;
 mod quotation;
-pub(crate) use quotation::NumberFilter;
+pub(crate) use quotation::{NumberFilter, Pending};
 pub(crate) mod timeline;
 
 /// Sales dispatch intents (execution preview). An order with one cannot change any more.
