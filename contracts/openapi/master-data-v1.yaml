@@ -1301,10 +1301,13 @@ paths:
         revision. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null
         clears it. serial_numbered (never for a service) makes Inventory ask for one serial number per
         shipped unit; omitted, the stored value is kept. vat_percent (19, 7 or 0; absent means 19)
-        is the default VAT rate of the article's invoice lines; omitted keeps it, null resets it. Prices are exact, non-negative and per a positive quantity basis; amounts
+        is the default VAT rate of the article's invoice lines; omitted keeps it, null resets it.
+        sales_price_breaks and purchase_price_breaks (up to 10 each) are quantity breaks: from their
+        quantity on, their price applies; omitted keeps them while their price is set, [] or null
+        clears them. Prices are exact, non-negative and per a positive quantity basis; amounts
         are canonical decimal strings. The preferred supplier must be a partner with the supplier role in
         the same company, otherwise 422. getArticle, findArticleBySku and this response return the facts
-        as commercial. An absent or foreign Article produces the same 404. Request bodies are limited to 4096 bytes.
+        as commercial. An absent or foreign Article produces the same 404. Request bodies are limited to 8192 bytes.
       requestBody:
         required: true
         content:
@@ -1315,6 +1318,10 @@ paths:
               kind: bought_in_part
               sales_price: { amount: '18.9', currency: EUR, per: { value: '1', unit: EA } }
               purchase_price: { amount: '7.25', currency: EUR, per: { value: '1', unit: EA } }
+              sales_price_breaks:
+                - { from: { value: '10', unit: EA }, price: { amount: '17.5', currency: EUR, per: { value: '1', unit: EA } } }
+              purchase_price_breaks:
+                - { from: { value: '50', unit: EA }, price: { amount: '6.8', currency: EUR, per: { value: '1', unit: EA } } }
               preferred_supplier: { partner_id: 7d0c7a3e-63a1-4d61-9a43-5f1f6c2b9e10, lead_time_days: 14, supplier_article_number: LG-20/7 }
               minimum_stock: { value: '20', unit: EA }
               serial_numbered: false

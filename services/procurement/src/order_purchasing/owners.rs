@@ -1,7 +1,7 @@
 //! Reads from the owners of the facts a purchase proposal needs: Inventory (what an order needs
 //! and has reserved) and Master Data (article prices and preferred suppliers). Every call
 //! forwards the caller's bearer and verified scope; nothing is read from another database.
-use super::{ArticleFacts, ArticleVersion, Coverage, Part, Pieces, PreferredSupplier};
+use super::{ArticleFacts, ArticleVersion, Coverage, Part, Pieces, PreferredSupplier, PriceBreak};
 use crate::{Scope, master_data, material_plan::canonical_id, owner_http, terms::Supplier};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_owner_http::hyper_transport::Peer;
@@ -260,6 +260,8 @@ struct Commercial {
     #[serde(default)]
     purchase_price: Option<UnitPrice>,
     #[serde(default)]
+    purchase_price_breaks: Vec<PriceBreak>,
+    #[serde(default)]
     preferred_supplier: Option<PreferredSupplier>,
     #[serde(default)]
     minimum_stock: Option<Quantity>,
@@ -283,6 +285,34 @@ fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, 
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let commercial = article.commercial;
+    let purchase_price = commercial
+        .as_ref()
+        .and_then(|facts| facts.purchase_price.clone())
+        .filter(|price| !price.amount.is_negative());
+    // Breaks Procurement cannot use (another currency or unit, negative, not ascending) end
+    // the list; the price before them applies.
+    let mut previous: Option<Quantity> = None;
+    let purchase_price_breaks = match (&purchase_price, &commercial) {
+        (Some(single), Some(facts)) => facts
+            .purchase_price_breaks
+            .iter()
+            .take_while(|step| {
+                let usable = !step.price.amount.is_negative()
+                    && step.price.currency == single.currency
+                    && step.price.per.unit == single.per.unit
+                    && step.from.unit == single.per.unit
+                    && previous
+                        .as_ref()
+                        .is_none_or(|before| step.from.value.cmp(&before.value).is_gt());
+                if usable {
+                    previous = Some(step.from.clone());
+                }
+                usable
+            })
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
     Ok(ArticleFacts {
         discontinued: match article
             .current_version
@@ -299,10 +329,8 @@ fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, 
             label: version.label,
         }),
         name: article.name,
-        purchase_price: commercial
-            .as_ref()
-            .and_then(|facts| facts.purchase_price.clone())
-            .filter(|price| !price.amount.is_negative()),
+        purchase_price,
+        purchase_price_breaks,
         preferred_supplier: commercial
             .as_ref()
             .and_then(|facts| facts.preferred_supplier.clone()),

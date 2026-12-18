@@ -586,6 +586,12 @@ fn revised_lines(
             }
             changed_count = true;
         }
+        // The supplier's confirmed price replaces the proposal; its quantity-break notes no
+        // longer describe it.
+        if line.line.quantity != change.quantity || line.line.unit_price != *price {
+            line.line.price_break_from = None;
+            line.line.cheaper_break = None;
+        }
         line.line.quantity = change.quantity;
         line.line.unit_price = price.clone();
         let quantity = change.quantity.quantity().map_err(|_| Failure::Invalid)?;

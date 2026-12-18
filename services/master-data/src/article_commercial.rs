@@ -6,6 +6,11 @@
 //! unit; Inventory records the numbers at shipment. The VAT rate (19, 7 or 0 percent; absent
 //! means 19) is the default rate on the article's invoice lines.
 //!
+//! A price may carry quantity breaks (#803): from a line quantity on, another unit price applies.
+//! The single price is the price from the first unit; breaks start above it, ascending, in the
+//! price's currency and unit. The sales price has one list; the purchase price, which is the
+//! preferred supplier's, has its own.
+//!
 //! The facts live inside the Article document, so one revision-checked write changes
 //! them together with the Article revision. Articles without them read as before.
 use crate::{
@@ -38,14 +43,19 @@ const MAX_LEAD_TIME_DAYS: u16 = 365;
 const COUNT_UNIT: &str = "EA";
 const MAX_MINIMUM_STOCK: i64 = 1_000_000;
 const MAX_SUPPLIER_ARTICLE_NUMBER: usize = 64;
+/// At most this many quantity breaks per price.
+pub(crate) const MAX_PRICE_BREAKS: usize = 10;
 
 pub(crate) fn routes(auth: &Auth) -> Router<Store> {
     Router::new().route(
         "/v1/articles/{id}/set-commercial",
-        post(set).layer(middleware::from_fn_with_state(
-            (auth.clone(), WRITE),
-            authorize,
-        )),
+        // Quantity breaks make the body larger than the other Master Data commands.
+        post(set)
+            .layer(axum::extract::DefaultBodyLimit::max(8192))
+            .layer(middleware::from_fn_with_state(
+                (auth.clone(), WRITE),
+                authorize,
+            )),
     )
 }
 
@@ -83,6 +93,14 @@ pub(crate) fn valid_supplier_article_number(number: &str) -> bool {
         && !number.chars().any(char::is_control)
 }
 
+/// From `from` on (a line quantity in the price's unit), `price` applies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PriceBreak {
+    pub(crate) from: Quantity,
+    pub(crate) price: UnitPrice,
+}
+
 /// The facts a person sets. Prices use the shared exact value types.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Facts {
@@ -91,6 +109,12 @@ pub(crate) struct Facts {
     pub(crate) sales_price: Option<UnitPrice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) purchase_price: Option<UnitPrice>,
+    /// Quantity breaks of the sales price, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sales_price_breaks: Vec<PriceBreak>,
+    /// Quantity breaks of the purchase price at the preferred supplier, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) purchase_price_breaks: Vec<PriceBreak>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preferred_supplier: Option<PreferredSupplier>,
     /// Keep at least this much in stock; below it the article is proposed for reordering.
@@ -140,10 +164,55 @@ fn validate_price(price: Option<&UnitPrice>) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The price for `quantity` units: that of the highest break it reaches, else the single price.
+pub(crate) fn price_at<'a>(
+    base: &'a UnitPrice,
+    breaks: &'a [PriceBreak],
+    quantity: &Decimal,
+) -> &'a UnitPrice {
+    breaks
+        .iter()
+        .rev()
+        .find(|step| step.from.value.cmp(quantity).is_le())
+        .map_or(base, |step| &step.price)
+}
+
+/// Breaks need the single price they refine; each starts above one unit and above the one
+/// before, in the single price's unit and currency.
+fn validate_breaks(base: Option<&UnitPrice>, breaks: &[PriceBreak]) -> Result<(), &'static str> {
+    if breaks.is_empty() {
+        return Ok(());
+    }
+    let Some(base) = base else {
+        return Err("Price breaks need a price from the first unit");
+    };
+    if breaks.len() > MAX_PRICE_BREAKS {
+        return Err("At most 10 price breaks per price");
+    }
+    let one = Decimal::new(1, 0).map_err(|_| "Invalid price break")?;
+    let mut previous = one;
+    for step in breaks {
+        validate_price(Some(&step.price))?;
+        if step.price.currency != base.currency
+            || step.price.per.unit != base.per.unit
+            || step.from.unit != base.per.unit
+        {
+            return Err("A price break uses the currency and unit of its price");
+        }
+        if step.from.value.cmp(&previous).is_le() {
+            return Err("Price breaks start above one unit and ascend");
+        }
+        previous = step.from.value;
+    }
+    Ok(())
+}
+
 impl Facts {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         validate_price(self.sales_price.as_ref())?;
         validate_price(self.purchase_price.as_ref())?;
+        validate_breaks(self.sales_price.as_ref(), &self.sales_price_breaks)?;
+        validate_breaks(self.purchase_price.as_ref(), &self.purchase_price_breaks)?;
         if self.kind == Kind::Service {
             let hourly = |price: &Option<UnitPrice>| {
                 price
@@ -206,6 +275,12 @@ struct SetCommercial {
     sales_price: Option<UnitPrice>,
     purchase_price: Option<UnitPrice>,
     preferred_supplier: Option<PreferredSupplier>,
+    /// Absent keeps the stored breaks while their price stays; `[]` or `null` clears them.
+    #[serde(default, deserialize_with = "present")]
+    sales_price_breaks: Option<Option<Vec<PriceBreak>>>,
+    /// Like `sales_price_breaks`, for the purchase price.
+    #[serde(default, deserialize_with = "present")]
+    purchase_price_breaks: Option<Option<Vec<PriceBreak>>>,
     /// Absent keeps the stored minimum stock, so a client that does not know the field
     /// cannot clear it; `null` clears it.
     #[serde(default, deserialize_with = "present")]
@@ -246,6 +321,8 @@ async fn set(
     let stored = if command.minimum_stock.is_none()
         || command.serial_numbered.is_none()
         || command.vat_percent.is_none()
+        || command.sales_price_breaks.is_none()
+        || command.purchase_price_breaks.is_none()
     {
         match store.get(scope, id).await {
             Ok(Some(article)) => article.commercial.map(|commercial| commercial.facts),
@@ -255,8 +332,24 @@ async fn set(
     } else {
         None
     };
+    // Kept breaks go with a price that is still set; a cleared price clears them.
+    let breaks = |sent: Option<Option<Vec<PriceBreak>>>,
+                  price: &Option<UnitPrice>,
+                  kept: fn(&Facts) -> &Vec<PriceBreak>| match sent {
+        Some(sent) => sent.unwrap_or_default(),
+        None if price.is_some() => stored.as_ref().map(kept).cloned().unwrap_or_default(),
+        None => Vec::new(),
+    };
     let facts = Facts {
         kind: command.kind,
+        sales_price_breaks: breaks(command.sales_price_breaks, &command.sales_price, |f| {
+            &f.sales_price_breaks
+        }),
+        purchase_price_breaks: breaks(
+            command.purchase_price_breaks,
+            &command.purchase_price,
+            |f| &f.purchase_price_breaks,
+        ),
         sales_price: command.sales_price,
         purchase_price: command.purchase_price,
         preferred_supplier: command.preferred_supplier,
@@ -390,6 +483,49 @@ mod tests {
         ] {
             assert!(facts(invalid.clone()).validate().is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn price_breaks_ascend_above_one_unit_in_the_price_currency_and_unit() {
+        let step = |from: &str, amount: &str| json!({"from": {"value": from, "unit": "EA"}, "price": price(amount, "EUR")});
+        let with = |breaks: serde_json::Value| {
+            facts(
+                json!({"kind": "bought_in_part", "sales_price": price("11.2", "EUR"),
+                "purchase_price": price("8", "EUR"),
+                "sales_price_breaks": breaks.clone(), "purchase_price_breaks": breaks}),
+            )
+            .validate()
+        };
+        assert_eq!(with(json!([step("10", "10.5"), step("50", "9.8")])), Ok(()));
+        let mut dollars = step("10", "10.5");
+        dollars["price"]["currency"] = "USD".into();
+        let mut kilos = step("10", "10.5");
+        kilos["from"]["unit"] = "KG".into();
+        for wrong in [
+            json!([step("1", "10.5")]),
+            json!([step("50", "9.8"), step("10", "10.5")]),
+            json!([step("10", "9.8"), step("10", "9.5")]),
+            json!([step("10", "-1")]),
+            json!([dollars]),
+            json!([kilos]),
+            json!(
+                (2..13)
+                    .map(|n| step(&n.to_string(), "1"))
+                    .collect::<Vec<_>>()
+            ),
+        ] {
+            assert!(with(wrong.clone()).is_err(), "{wrong}");
+        }
+        let unpriced = facts(json!({"kind": "spare_part",
+            "sales_price_breaks": [step("10", "1")]}));
+        assert!(unpriced.validate().is_err());
+        let plain = facts(json!({"kind": "machine"}));
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("sales_price_breaks")
+                .is_none()
+        );
     }
 
     #[test]

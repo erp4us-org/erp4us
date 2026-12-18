@@ -104,6 +104,19 @@ def price(value, per="1", unit=UNIT):
     return {"amount": amount(value), "currency": CURRENCY, "per": {"value": per, "unit": unit}}
 
 
+# Quantity breaks (#803): from this many pieces, this share of the single price.
+BREAK_ARTICLES = 6
+SALES_BREAKS = (("10", "0.95"), ("50", "0.9"))
+PURCHASE_BREAKS = (("25", "0.94"), ("100", "0.88"))
+
+
+def breaks(single, steps):
+    return [{"from": {"value": quantity, "unit": single["per"]["unit"]},
+             "price": price(Decimal(single["amount"]) * Decimal(share), single["per"]["value"],
+                            single["per"]["unit"])}
+            for quantity, share in steps]
+
+
 def weighted(rng, pairs):
     values, weights = zip(*pairs)
     return rng.choices(values, weights=weights)[0]
@@ -220,6 +233,13 @@ def generate(profile_name, words=None):
     start, count = profile["articles"]["bought_in_part"]
     parts("bought_in_part", words["bought_in_parts"], count, start,
           lambda family, a, b: f"{family['name']} {family['a'][a]} {family['b'][b]}")
+    # Quantity breaks on the first few parts priced per piece; computed, not drawn, so the rest of
+    # the data stays the same.
+    priced_per_piece = [a for a in articles if a["kind"] in ("spare_part", "bought_in_part")
+                        and a["sales_price"]["per"]["value"] == "1"]
+    for item in priced_per_piece[:BREAK_ARTICLES]:
+        item["sales_price_breaks"] = breaks(item["sales_price"], SALES_BREAKS)
+        item["purchase_price_breaks"] = breaks(item["purchase_price"], PURCHASE_BREAKS)
     # Services come last and draw nothing at random, so the goods above stay the same.
     for number, (name, cost, sales) in enumerate(SERVICES, start=5001):
         articles.append({"sku": f"{SKU_PREFIX['service']}-{number}", "name": name, "kind": "service",
@@ -351,7 +371,8 @@ def seed(client, data, workers=4):
             if status == 409:
                 _, current = client.call("GET", f"/v1/articles:find-by-sku?{urlencode({'sku': item['sku']})}")
             created = status == 201
-        facts = {key: item[key] for key in ("kind", "sales_price", "purchase_price")}
+        facts = {key: item[key] for key in ("kind", "sales_price", "purchase_price",
+                                            "sales_price_breaks", "purchase_price_breaks") if key in item}
         if "preferred_supplier" in item:
             supplier = item["preferred_supplier"]
             facts["preferred_supplier"] = {"partner_id": ids[supplier["supplier"]],

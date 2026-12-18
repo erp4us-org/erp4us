@@ -2,9 +2,9 @@
 //! articles from Master Data, product revisions from Manufacturing.
 //!
 //! A line that names a product revision is priced from the Manufacturing catalog. A line without
-//! one names a Master Data article and is priced from its Master Data sales price, so a company
-//! that buys everything it sells needs no Manufacturing products.
-use crate::domain::{ArticleVersion, CreateDraft, Customer, Product};
+//! one names a Master Data article and is priced from its Master Data sales price and its
+//! quantity breaks, so a company that buys everything it sells needs no Manufacturing products.
+use crate::domain::{ArticleVersion, CreateDraft, Customer, PriceBreak, Product};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use erp4us_identity::Scope;
 use erp4us_owner_http::{
@@ -131,6 +131,9 @@ struct Commercial {
     kind: Option<String>,
     #[serde(default)]
     sales_price: Option<UnitPrice>,
+    /// Quantity breaks of the sales price, ascending.
+    #[serde(default)]
+    sales_price_breaks: Vec<PriceBreak>,
 }
 
 /// An article is sellable when Master Data keeps a sales price for it that Sales can use.
@@ -164,6 +167,7 @@ fn sellable_article(
     else {
         return Ok(None);
     };
+    product = product.with_breaks(commercial.sales_price_breaks);
     if !service {
         let release = article
             .current_version
@@ -419,6 +423,14 @@ mod tests {
             decode(&inconsistent, "MCH-1001"),
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
+
+        let mut tiered = article.clone();
+        tiered["commercial"]["sales_price_breaks"] = serde_json::json!([{
+            "from": {"value": "2", "unit": "EA"},
+            "price": {"amount": "19500", "currency": "EUR", "per": {"value": "1", "unit": "EA"}},
+        }]);
+        assert!(!product.has_breaks());
+        assert!(decode(&tiered, "MCH-1001").unwrap().unwrap().has_breaks());
 
         let mut unpriced = article.clone();
         unpriced["commercial"]

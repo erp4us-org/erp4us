@@ -6,7 +6,7 @@
 //! supplier: an empty cell keeps the stored number while the supplier stays the same.
 use super::{Report, Row, Status, decimal, repeated, whole};
 use crate::{
-    article_commercial::{self, Commercial, Facts, Kind, PreferredSupplier},
+    article_commercial::{self, Commercial, Facts, Kind, PreferredSupplier, PriceBreak},
     domain::{Article, RegisterArticle, Scope, validate_article_name, validate_sku},
     store::{InsertError, Store},
 };
@@ -96,14 +96,26 @@ impl Patch {
             }
             None => {}
         }
+        let sales_price = self
+            .sales_price
+            .over(stored.and_then(|stored| stored.sales_price.as_ref()));
+        let purchase_price = self
+            .purchase_price
+            .over(stored.and_then(|stored| stored.purchase_price.as_ref()));
+        // Quantity breaks are not imported; stored ones stay while their price does.
+        let kept = |price: &Option<UnitPrice>, breaks: fn(&Facts) -> &Vec<PriceBreak>| {
+            stored
+                .filter(|_| price.is_some())
+                .map(breaks)
+                .cloned()
+                .unwrap_or_default()
+        };
         let facts = Facts {
             kind,
-            sales_price: self
-                .sales_price
-                .over(stored.and_then(|stored| stored.sales_price.as_ref())),
-            purchase_price: self
-                .purchase_price
-                .over(stored.and_then(|stored| stored.purchase_price.as_ref())),
+            sales_price_breaks: kept(&sales_price, |stored| &stored.sales_price_breaks),
+            purchase_price_breaks: kept(&purchase_price, |stored| &stored.purchase_price_breaks),
+            sales_price,
+            purchase_price,
             preferred_supplier,
             minimum_stock: self
                 .minimum_stock

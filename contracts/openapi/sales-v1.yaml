@@ -568,8 +568,10 @@ paths:
       description: >-
         Requires sales.order.change. Changes a draft or confirmed order before anything ships: the
         delivery date and/or the complete line set. Kept lines are named by ID with their new
-        quantity (price and discounts stay); new lines are priced from the catalog like quotation
-        lines; lines not named are removed. The document discount stays and the totals are
+        quantity (discounts stay; a manual price stays; a catalog price of a Master Data article
+        with quantity breaks, or one priced from a break, takes the break the new quantity reaches
+        at today's catalog price, else the price stays); new lines are priced from the catalog like
+        quotation lines; lines not named are removed. The document discount stays and the totals are
         computed again. The revision increases by one. On a confirmed order the change and a
         pending `sales.event.order.changed.v1` event with every line are stored atomically.
         Repeating the same command ID with the same body as the same actor returns the saved
@@ -1249,7 +1251,7 @@ components:
           pattern: '^[A-Za-z0-9._-]{1,32}(?![\s\S])'
         quantity: { $ref: '#/components/schemas/LineQuantity' }
         unit_price:
-          description: Overrides the catalog sales price for this line. Omitted, the line uses the sales price of the product revision or Master Data article when the draft is saved.
+          description: Overrides the catalog sales price for this line (the line is marked manual_price). Omitted, the line uses the sales price of the product revision or Master Data article when the draft is saved, or the Master Data quantity break the line quantity reaches.
           $ref: '#/components/schemas/QuotationUnitPrice'
         discount_percent: { $ref: '#/components/schemas/DiscountPercent' }
     QuotationOfferInput:
@@ -1291,6 +1293,12 @@ components:
         net:
           description: 'quantity × unit_price / per × (1 − discount_percent / 100), computed exactly and rounded once, half-up (ties away from zero), to the currency''s minor digits. Saved quotations and orders keep their amounts.'
           $ref: '#/components/schemas/Money'
+        price_break_from:
+          description: The catalog price came from the article's quantity break starting at this quantity (#803). Absent for the single price, a manual price and older lines.
+          $ref: '#/components/schemas/LineQuantity'
+        manual_price:
+          description: The price was entered for this line instead of taken from the catalog. Absent means false.
+          type: boolean
     QuotationOffer:
       description: 'One customer, one currency and 1 to 50 priced lines. Each line net is rounded once (half-up, ties away from zero). subtotal is the exact sum of the line nets. A document discount amount is subtotal × percent / 100, rounded once (half-up); total = subtotal − discount.amount. Quotations stored with a single line read in this shape with subtotal = total.'
       type: object
@@ -1727,6 +1735,12 @@ components:
         shipment_terms:
           const: ship-complete
           description: Explicit terms saved for this preview line, from the frozen snapshot after confirmation. Omitted on lines without reviewed terms.
+        price_break_from:
+          description: The catalog price came from the article's quantity break starting at this quantity (#803). Absent for the single price, a manual price and older lines.
+          $ref: '#/components/schemas/LineQuantity'
+        manual_price:
+          description: The price was entered for this line instead of taken from the catalog. Absent means false.
+          type: boolean
     CommercialSnapshot:
       description: 'One customer, one currency and 1 to 50 priced lines, computed like a quotation offer. Orders stored with one line read in this shape with subtotal = total.'
       type: object

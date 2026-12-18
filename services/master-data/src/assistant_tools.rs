@@ -2,7 +2,7 @@
 //! Article costs at which supplier. Registry discovers them at `GET /v1/assistant/tools`; each
 //! runs with the caller's own credentials and permission.
 use crate::{
-    article_commercial::Kind,
+    article_commercial::{Kind, PriceBreak, price_at},
     article_search::Query,
     domain::{Article, Scope},
     http::{problem, unavailable},
@@ -20,7 +20,7 @@ use erp4us_assistant_tools::{
     CATALOG_PATH, Catalog, Column, ColumnType, Param, ParamType, Spec, Table,
 };
 use erp4us_identity::{Auth, Denial};
-use erp4us_values::UnitPrice;
+use erp4us_values::{Decimal, UnitPrice};
 use mongodb::bson::{Document, doc};
 use num_bigint::BigInt;
 use serde_json::{Map, Value, json};
@@ -86,19 +86,47 @@ fn article_prices() -> Spec {
     Spec {
         name: "article_prices".into(),
         description: "What an article costs: its sales price and the purchase price, lead time \
-                      and article number at its preferred supplier."
+                      and article number at its preferred supplier, with quantity breaks \
+                      (Staffelpreise). Give quantity for the price that applies to it."
             .into(),
         permission: ARTICLE_READ.into(),
         kind: "article".into(),
         parameters: vec![
             Param::new("sku", ParamType::Text, "The SKU of one article"),
             Param::new("skus", ParamType::Texts, "The SKUs of several articles").maximum(50),
+            Param::new(
+                "quantity",
+                ParamType::Integer,
+                "Quantity in the price's unit, for the price its quantity break gives",
+            )
+            .maximum(1_000_000),
         ],
         columns: vec![
             Column::new("sku", "SKU", ColumnType::Text),
             Column::new("name", "Name", ColumnType::Text),
             Column::new("sales_price", "Sales price", ColumnType::Money),
             Column::new("purchase_price", "Purchase price", ColumnType::Money),
+            Column::new(
+                "sales_price_breaks",
+                "Sales quantity breaks",
+                ColumnType::Text,
+            ),
+            Column::new(
+                "purchase_price_breaks",
+                "Purchase quantity breaks",
+                ColumnType::Text,
+            ),
+            Column::new("quantity", "Quantity", ColumnType::Number),
+            Column::new(
+                "sales_price_at_quantity",
+                "Sales price at quantity",
+                ColumnType::Money,
+            ),
+            Column::new(
+                "purchase_price_at_quantity",
+                "Purchase price at quantity",
+                ColumnType::Money,
+            ),
             Column::new("supplier", "Supplier", ColumnType::Text),
             Column::new(
                 "supplier_article_number",
@@ -217,6 +245,29 @@ fn texts(arguments: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
 
 fn price(price: Option<&UnitPrice>) -> Option<Value> {
     price.and_then(|price| serde_json::to_value(price).ok())
+}
+
+/// `from 10 EA: 10.50 EUR; from 50 EA: 9.80 EUR`, with the basis when it is not one unit.
+fn breaks_text(breaks: &[PriceBreak]) -> Option<String> {
+    if breaks.is_empty() {
+        return None;
+    }
+    let text: Vec<String> = breaks
+        .iter()
+        .map(|step| {
+            let per = &step.price.per;
+            let basis = if per.value.units() == 1 && per.value.scale() == 0 {
+                String::new()
+            } else {
+                format!(" per {per}")
+            };
+            format!(
+                "from {}: {} {}{basis}",
+                step.from, step.price.amount, step.price.currency
+            )
+        })
+        .collect();
+    Some(text.join("; "))
 }
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -407,16 +458,33 @@ async fn prices(
     } else {
         BTreeMap::new()
     };
+    let quantity = arguments
+        .get("quantity")
+        .and_then(Value::as_u64)
+        .and_then(|n| Decimal::new(i128::from(n), 0).ok());
     let rows: Vec<_> = articles
         .iter()
         .map(|article| {
             let facts = article.commercial.as_ref().map(|c| &c.facts);
             let supplier = facts.and_then(|f| f.preferred_supplier.as_ref());
+            let at = |base: Option<&UnitPrice>, steps: &[PriceBreak]| {
+                let quantity = quantity.as_ref()?;
+                price(Some(price_at(base?, steps, quantity)))
+            };
+            let sales_breaks = facts.map_or(&[][..], |f| &f.sales_price_breaks);
+            let purchase_breaks = facts.map_or(&[][..], |f| &f.purchase_price_breaks);
+            let sales_price = facts.and_then(|f| f.sales_price.as_ref());
+            let purchase_price = facts.and_then(|f| f.purchase_price.as_ref());
             row(json!({
                 "sku": article.sku,
                 "name": article.name,
-                "sales_price": price(facts.and_then(|f| f.sales_price.as_ref())),
-                "purchase_price": price(facts.and_then(|f| f.purchase_price.as_ref())),
+                "sales_price": price(sales_price),
+                "purchase_price": price(purchase_price),
+                "sales_price_breaks": breaks_text(sales_breaks),
+                "purchase_price_breaks": breaks_text(purchase_breaks),
+                "quantity": arguments.get("quantity"),
+                "sales_price_at_quantity": at(sales_price, sales_breaks),
+                "purchase_price_at_quantity": at(purchase_price, purchase_breaks),
                 "supplier": supplier.and_then(|s| names.get(&s.partner_id)),
                 "supplier_article_number": supplier.and_then(|s| s.supplier_article_number.as_ref()),
                 "lead_time_days": supplier.map(|s| s.lead_time_days),

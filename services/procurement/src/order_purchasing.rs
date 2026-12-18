@@ -252,8 +252,65 @@ pub(super) struct ArticleFacts {
     /// where Master Data does not name one yet.
     pub version: Option<ArticleVersion>,
     pub purchase_price: Option<UnitPrice>,
+    /// Quantity breaks of the purchase price, ascending; only those Procurement can use.
+    pub purchase_price_breaks: Vec<PriceBreak>,
     pub preferred_supplier: Option<PreferredSupplier>,
     pub minimum_stock: Option<Pieces>,
+}
+
+/// From `from` on (pieces in the price's unit), `price` applies (#803).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub(super) struct PriceBreak {
+    pub from: Quantity,
+    pub price: UnitPrice,
+}
+
+/// A higher quantity break that makes the line cheaper overall: buying `from` at `unit_price`
+/// costs `net`, less than the line as proposed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct CheaperBreak {
+    pub from: Quantity,
+    pub unit_price: UnitPrice,
+    pub net: Money,
+}
+
+impl ArticleFacts {
+    /// The purchase price for `quantity`: that of the highest break it reaches, with the
+    /// break's start, else the single price.
+    fn price_for(&self, quantity: &Quantity) -> Option<(UnitPrice, Option<Quantity>)> {
+        let single = self.purchase_price.clone()?;
+        Some(
+            self.purchase_price_breaks
+                .iter()
+                .rev()
+                .find(|step| {
+                    step.from.unit == quantity.unit && step.from.value.cmp(&quantity.value).is_le()
+                })
+                .map_or((single, None), |step| {
+                    (step.price.clone(), Some(step.from.clone()))
+                }),
+        )
+    }
+
+    /// The higher break that costs least overall when bought at its quantity, if that is less
+    /// than `net` for `quantity`.
+    fn cheaper_break(&self, quantity: &Quantity, net: &Money) -> Option<CheaperBreak> {
+        self.purchase_price_breaks
+            .iter()
+            .filter(|step| {
+                step.from.unit == quantity.unit && step.from.value.cmp(&quantity.value).is_gt()
+            })
+            .filter_map(|step| {
+                let total = line_net(&step.from, &step.price, Rounding::COMMERCIAL).ok()?;
+                (total.currency() == net.currency() && total.minor_units() < net.minor_units())
+                    .then(|| CheaperBreak {
+                        from: step.from.clone(),
+                        unit_price: step.price.clone(),
+                        net: total,
+                    })
+            })
+            .min_by_key(|cheaper| cheaper.net.minor_units())
+    }
 }
 
 /// The exact article version a purchase order line orders (#753), with the label it prints.
@@ -331,6 +388,12 @@ pub(super) struct ProposedLine {
     /// from before versions existed have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub article_version: Option<ArticleVersion>,
+    /// Where the price came from the article's quantity break: the quantity it starts at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_break_from: Option<Quantity>,
+    /// A higher quantity break that would make this line cheaper overall, as a hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cheaper_break: Option<CheaperBreak>,
 }
 
 #[cfg(test)]
@@ -450,15 +513,16 @@ fn group<'a>(
             skip(Unresolved::SupplierUnavailable);
             continue;
         };
-        let Some(price) = article.purchase_price.clone() else {
+        let quantity = missing.quantity().map_err(|_| Inconsistent)?;
+        let Some((price, price_break_from)) = article.price_for(&quantity) else {
             skip(Unresolved::NoPurchasePrice);
             continue;
         };
-        let quantity = missing.quantity().map_err(|_| Inconsistent)?;
         let Ok(net) = line_net(&quantity, &price, Rounding::COMMERCIAL) else {
             skip(Unresolved::PriceUnitMismatch);
             continue;
         };
+        let cheaper_break = article.cheaper_break(&quantity, &net);
         groups
             .entry((supplier.code.clone(), supplier.id, price.currency))
             .or_default()
@@ -471,6 +535,8 @@ fn group<'a>(
                 lead_time_days: preferred.lead_time_days,
                 supplier_article_number: preferred.supplier_article_number.clone(),
                 article_version: article.version.clone(),
+                price_break_from,
+                cheaper_break,
             });
     }
     let mut purchase_orders = Vec::with_capacity(groups.len());
@@ -631,6 +697,7 @@ pub(super) fn stated(
 ) -> Result<ProposedOrder, Refused> {
     let mut lines = Vec::with_capacity(wanted.len());
     for line in wanted {
+        let mut breaks: Option<&ArticleFacts> = None;
         let (part, name, quantity, price, (lead, number), version) = match line {
             Wanted::Article {
                 part,
@@ -648,17 +715,21 @@ pub(super) fn stated(
                     .clone()
                     .or_else(|| article.purchase_price.clone())
                     .ok_or_else(|| Refused::NoPurchasePrice(part.sku.clone()))?;
-                // Lead time and article number belong to the preferred supplier only.
-                let lead = article
+                // Lead time, article number and quantity breaks belong to the preferred
+                // supplier only; a stated price has no break.
+                let preferred = article
                     .preferred_supplier
                     .as_ref()
-                    .filter(|preferred| preferred.partner_id == supplier.id)
-                    .map_or((0, None), |preferred| {
-                        (
-                            preferred.lead_time_days,
-                            preferred.supplier_article_number.clone(),
-                        )
-                    });
+                    .filter(|preferred| preferred.partner_id == supplier.id);
+                if preferred.is_some() && unit_price.is_none() {
+                    breaks = Some(article);
+                }
+                let lead = preferred.map_or((0, None), |preferred| {
+                    (
+                        preferred.lead_time_days,
+                        preferred.supplier_article_number.clone(),
+                    )
+                });
                 (
                     Some(part.clone()),
                     article.name.clone(),
@@ -681,11 +752,15 @@ pub(super) fn stated(
                 None,
             ),
         };
-        let net = quantity
-            .quantity()
-            .ok()
-            .and_then(|quantity| line_net(&quantity, &price, Rounding::COMMERCIAL).ok())
-            .ok_or(Refused::PriceUnit)?;
+        let counted = quantity.quantity().map_err(|_| Refused::PriceUnit)?;
+        let (price, price_break_from) = match breaks.and_then(|article| article.price_for(&counted))
+        {
+            Some((price, from)) => (price, from),
+            None => (price, None),
+        };
+        let net =
+            line_net(&counted, &price, Rounding::COMMERCIAL).map_err(|_| Refused::PriceUnit)?;
+        let cheaper_break = breaks.and_then(|article| article.cheaper_break(&counted, &net));
         lines.push(ProposedLine {
             part,
             name,
@@ -695,6 +770,8 @@ pub(super) fn stated(
             lead_time_days: lead,
             supplier_article_number: number,
             article_version: version,
+            price_break_from,
+            cheaper_break,
         });
     }
     let currency = lines
@@ -775,6 +852,7 @@ pub(super) mod tests {
             discontinued: false,
             version: None,
             purchase_price: price,
+            purchase_price_breaks: Vec::new(),
             preferred_supplier: supplier.map(|(n, days)| PreferredSupplier {
                 partner_id: Uuid::from_u128(n),
                 lead_time_days: days,
@@ -810,6 +888,62 @@ pub(super) mod tests {
             stated(supplier(1, "SUP-A"), &[line], &known, today),
             Err(Refused::Discontinued("MB-GUIDE".into()))
         );
+    }
+
+    #[test]
+    fn the_preferred_supplier_s_quantity_break_prices_the_line_with_a_cheaper_hint() {
+        let mut article = facts(Some(price("11.2", "1")), Some((1, 5))).unwrap();
+        article.purchase_price_breaks = vec![PriceBreak {
+            from: Pieces(50).quantity().unwrap(),
+            price: price("9.8", "1"),
+        }];
+        let known = HashMap::from([("MB-SENSOR".to_owned(), Some(article))]);
+        let suppliers = HashMap::from([(Uuid::from_u128(1), supplier(1, "SUP-A"))]);
+        let today = Date::constant(2026, 12, 20);
+        let part = part("MB-SENSOR");
+        let proposed = |pieces| {
+            let (orders, _) = group(
+                Purpose::Stock,
+                std::iter::once((&part, Pieces(pieces))),
+                &known,
+                &suppliers,
+                today,
+            )
+            .unwrap();
+            serde_json::to_value(&orders[0].lines[0]).unwrap()
+        };
+        // 40 × 11.20 = 448.00 is less than 50 × 9.80 = 490.00: no hint.
+        let forty = proposed(40);
+        assert_eq!(forty["unit_price"]["amount"], "11.2");
+        assert!(forty.get("price_break_from").is_none() && forty.get("cheaper_break").is_none());
+        // 45 × 11.20 = 504.00: buying 50 at 9.80 is cheaper overall.
+        let hint = &proposed(45)["cheaper_break"];
+        assert_eq!(hint["from"], json!({"value": "50", "unit": "EA"}));
+        assert_eq!(hint["net"]["amount"], "490.00");
+        let sixty = proposed(60);
+        assert_eq!(sixty["unit_price"]["amount"], "9.8");
+        assert_eq!(sixty["price_break_from"]["value"], "50");
+        // A stated price, or another supplier, keeps the single price without breaks.
+        let stated_line = |unit_price, supplier_id| {
+            let wanted = [Wanted::Article {
+                part: part.clone(),
+                quantity: Pieces(60),
+                unit_price,
+            }];
+            stated(supplier(supplier_id, "SUP"), &wanted, &known, today)
+                .unwrap()
+                .lines[0]
+                .clone()
+        };
+        assert_eq!(
+            stated_line(None, 1).price_break_from,
+            Some(Pieces(50).quantity().unwrap())
+        );
+        assert_eq!(
+            stated_line(Some(price("10", "1")), 1).unit_price,
+            price("10", "1")
+        );
+        assert_eq!(stated_line(None, 2).unit_price, price("11.2", "1"));
     }
 
     #[test]
