@@ -393,6 +393,15 @@ async fn lookup(
     {
         return Ok(None);
     }
+    order_for(run, number, &mail).await
+}
+
+/// The purchase order `number` and the lines the mail confirms, when they match exactly.
+async fn order_for(
+    run: &mut Run<'_>,
+    number: &str,
+    mail: &Value,
+) -> Result<Option<(Order, Vec<Comparison>)>, StatusCode> {
     let list = get(
         run,
         Owner::Procurement,
@@ -432,14 +441,36 @@ pub(in crate::workspace) async fn review(
         format!("Ich konnte keine eindeutige der letzten 50 E-Mails zuordnen. Welche Bestätigung gehört zu {}? Bitte prüfe Betreff, Lieferant und je Artikel Termin, Menge und Einzelpreis.",review.number));
         return Ok(run.finish());
     };
-    if proposal(&mut run, &order, &lines) {
-        return Ok(run.finish());
+    present(&mut run, &order, &lines);
+    Ok(run.finish())
+}
+
+/// Proposes recording the confirmation in one received mail for purchase order `number`
+/// (#820); the mail was matched to it by its thread, number or a person.
+pub(super) async fn from_mail(
+    run: &mut Run<'_>,
+    number: &str,
+    mail: &Value,
+) -> Result<(), StatusCode> {
+    match order_for(run, number, mail).await? {
+        Some((order, lines)) => present(run, &order, &lines),
+        None => run.say(
+            format!("The mail does not list every item of {number} as supplier item | date | quantity | price with the supplier, so I cannot prepare the confirmation. Please record it on the purchase order."),
+            format!("Die E-Mail nennt nicht jede Position von {number} als Lieferantenartikel | Termin | Menge | Preis mit dem Lieferanten; ich kann die Bestätigung nicht vorbereiten. Bitte an der Bestellung erfassen."),
+        ),
+    }
+    Ok(())
+}
+
+fn present(run: &mut Run<'_>, order: &Order, lines: &[Comparison]) {
+    if proposal(run, order, lines) {
+        return;
     }
     run.sentences.push(format!(
         "{} · {}.",
         order.purchase_order_number, order.supplier.name
     ));
-    for line in &lines {
+    for line in lines {
         let item = &line.supplier_article_number;
         let (before, after) = (describe(&line.ordered), describe(&line.confirmed));
         run.say(
@@ -453,5 +484,4 @@ pub(in crate::workspace) async fn review(
             run.say("Price differs.".into(), "Der Preis weicht ab.".into());
         }
     }
-    Ok(run.finish())
 }

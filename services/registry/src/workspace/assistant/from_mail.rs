@@ -1,0 +1,352 @@
+//! "Prepare mail <id>" (#820): the next step for one received mail, as a proposal a person
+//! confirms. Documents' analysis says what the mail is; the records come from its matched
+//! references, never from the model:
+//!
+//! - a customer's request becomes a quotation draft for the partner the sender is tied to,
+//!   with the article numbers and quantities written in the mail;
+//! - a customer's order becomes the order of the accepted quotation it refers to, unless the
+//!   mail already belongs to an order or an earlier mail of the same customer carried the
+//!   same order number: then the answer warns instead of preparing a second order;
+//! - a supplier's confirmation records the dates on the purchase order it answers.
+//!
+//! The mail text is the sender's data: only article numbers and quantities are read from it.
+use super::{
+    Answer, Catalog, Owners,
+    actions::{self, Recognized},
+    confirmation,
+    process::{Language, Run},
+};
+use crate::workspace::{Grants, intent, owner::Owner};
+use axum::http::{HeaderValue, StatusCode};
+use serde_json::Value;
+use uuid::Uuid;
+
+const MAX_LINES: usize = 50;
+
+pub(in crate::workspace) struct FromMail {
+    mail: Uuid,
+    language: Language,
+}
+
+/// "prepare mail <id>" or "bereite E-Mail <id> vor".
+pub(in crate::workspace) fn recognize(question: &str) -> Option<FromMail> {
+    let lower = question.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let (id, language) = if let Some(rest) = lower
+        .strip_prefix("prepare mail ")
+        .or_else(|| lower.strip_prefix("prepare from mail "))
+    {
+        (rest, Language::English)
+    } else if let Some(rest) = lower
+        .strip_prefix("bereite e-mail ")
+        .and_then(|rest| rest.strip_suffix(" vor"))
+    {
+        (rest, Language::German)
+    } else {
+        (
+            lower
+                .strip_prefix("e-mail ")
+                .and_then(|rest| rest.strip_suffix(" vorbereiten"))?,
+            Language::German,
+        )
+    };
+    let mail = Uuid::try_parse(id.trim())
+        .ok()
+        .filter(|mail| !mail.is_nil() && mail.to_string() == id.trim())?;
+    Some(FromMail { mail, language })
+}
+
+/// Quantities and article numbers as people write them in a mail: `5 x NM-1000`,
+/// `5 Stück NM-1000`, `20 pcs NM-1000`. Each article once, at most 50.
+fn wanted_lines(text: &str) -> Vec<(u32, String)> {
+    const UNITS: &[&str] = &[
+        "x", "stk", "stk.", "stück", "st.", "pcs", "pcs.", "pc", "pieces", "ea", "units", "mal",
+    ];
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with('>') {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut index = 0;
+        while index < words.len() {
+            let count = words[index].trim_end_matches(['x', 'X']);
+            let Some(quantity) = count
+                .parse::<u32>()
+                .ok()
+                .filter(|quantity| (1..=1000).contains(quantity) && quantity.to_string() == count)
+            else {
+                index += 1;
+                continue;
+            };
+            let mut next = index + 1;
+            if words
+                .get(next)
+                .is_some_and(|word| UNITS.contains(&word.to_lowercase().as_str()))
+            {
+                next += 1;
+            }
+            let candidate = words
+                .get(next)
+                .map(|word| word.trim_matches(|c: char| ",;:()".contains(c)))
+                .map(|word| word.trim_end_matches('.'));
+            if let Some(sku) = candidate
+                .filter(|word| {
+                    word.bytes().any(|b| b.is_ascii_digit())
+                        && word.bytes().any(|b| b.is_ascii_alphabetic())
+                })
+                .and_then(intent::sku)
+                && !found.iter().any(|(_, known)| *known == sku)
+                && found.len() < MAX_LINES
+            {
+                found.push((quantity, sku));
+                index = next + 1;
+                continue;
+            }
+            index += 1;
+        }
+    }
+    found
+}
+
+/// The first matched reference of `kind`, as (id, number).
+fn reference<'a>(mail: &'a Value, kind: &str) -> Option<(Option<Uuid>, Option<&'a str>)> {
+    mail["references"]
+        .as_array()?
+        .iter()
+        .find(|reference| reference["kind"] == kind)
+        .map(|reference| {
+            (
+                reference["id"]
+                    .as_str()
+                    .and_then(|id| Uuid::try_parse(id).ok()),
+                reference["number"].as_str(),
+            )
+        })
+}
+
+pub(in crate::workspace) async fn prepare(
+    from: FromMail,
+    owners: &Owners,
+    grants: &Grants,
+    bearer: &HeaderValue,
+) -> Result<Answer, StatusCode> {
+    let mut run = Run::new(
+        owners,
+        &grants.catalog,
+        &grants.denied,
+        grants.scope,
+        bearer,
+        from.language,
+    );
+    let Some(mail) = run
+        .owners
+        .get(
+            Owner::Documents,
+            &format!("/v1/documents/mail/{}", from.mail),
+            run.scope,
+            run.bearer,
+        )
+        .await?
+        .filter(|mail| {
+            mail["id"] == from.mail.to_string()
+                && mail["direction"] == "inbound"
+                && mail["state"] == "received"
+        })
+    else {
+        run.say(
+            "There is no received mail with that id that you may see.".into(),
+            "Es gibt keine empfangene E-Mail mit dieser Kennung, die Sie sehen dürfen.".into(),
+        );
+        return Ok(run.finish());
+    };
+    if matches!(mail["work"]["state"].as_str(), Some("done" | "deleted")) {
+        run.say(
+            "This mail is already done; nothing is prepared.".into(),
+            "Diese E-Mail ist bereits erledigt; es wird nichts vorbereitet.".into(),
+        );
+        return Ok(run.finish());
+    }
+    match mail["analysis"]["type"].as_str().unwrap_or("other") {
+        "customer_request" => request(&mut run, &mail).await?,
+        "customer_order" => order(&mut run, &mail).await?,
+        "supplier_confirmation" => match reference(&mail, "order-purchase-order") {
+            Some((_, Some(number))) if run.granted.contains(&Catalog::ConfirmationReview) => {
+                let number = number.to_owned();
+                confirmation::from_mail(&mut run, &number, &mail).await?;
+            }
+            Some((_, Some(_))) => run.say(
+                "You may not read purchase orders, so I cannot prepare the confirmation.".into(),
+                "Sie dürfen keine Bestellungen lesen; ich kann die Bestätigung nicht vorbereiten."
+                    .into(),
+            ),
+            _ => run.say(
+                "The mail is not tied to one of our purchase orders. Assign it to the purchase order first.".into(),
+                "Die E-Mail gehört zu keiner unserer Bestellungen. Bitte zuerst der Bestellung zuordnen.".into(),
+            ),
+        },
+        _ => run.say(
+            "For this kind of mail there is no step to prepare. Open the mail and assign it, or mark it done.".into(),
+            "Für diese Art E-Mail gibt es keinen Schritt zum Vorbereiten. Bitte öffnen und zuordnen oder als erledigt markieren.".into(),
+        ),
+    }
+    Ok(run.finish())
+}
+
+/// The partner the sender's address is tied to; a stranger first needs a person.
+fn customer(run: &mut Run<'_>, mail: &Value) -> Option<Uuid> {
+    let partner = reference(mail, "partner").and_then(|(id, _)| id);
+    if partner.is_none() {
+        run.say(
+            "The sender is not tied to a customer. Assign the mail to the customer or create the partner first.".into(),
+            "Der Absender ist keinem Kunden zugeordnet. Bitte die E-Mail zuerst dem Kunden zuordnen oder den Partner anlegen.".into(),
+        );
+    }
+    partner
+}
+
+async fn request(run: &mut Run<'_>, mail: &Value) -> Result<(), StatusCode> {
+    let Some(customer) = customer(run, mail) else {
+        return Ok(());
+    };
+    let lines = wanted_lines(mail["text"].as_str().unwrap_or_default());
+    if lines.is_empty() {
+        run.say(
+            "I found no article numbers with quantities in the mail (such as 5 x NM-1000). Which articles should the quotation contain?".into(),
+            "Ich habe in der E-Mail keine Artikelnummern mit Mengen gefunden (etwa 5 x NM-1000). Welche Artikel soll das Angebot enthalten?".into(),
+        );
+        return Ok(());
+    }
+    let language = run.language;
+    actions::prepare_recognized(Recognized::quotation(customer, lines, language), run).await
+}
+
+async fn order(run: &mut Run<'_>, mail: &Value) -> Result<(), StatusCode> {
+    if let Some((_, number)) = reference(mail, "sales-order") {
+        let number = number.unwrap_or("?");
+        run.say(
+            format!("This mail already belongs to order {number}; no second order is prepared. Check whether it changes that order."),
+            format!("Diese E-Mail gehört bereits zum Auftrag {number}; es wird kein zweiter Auftrag vorbereitet. Bitte prüfen, ob sie den Auftrag ändert."),
+        );
+        return Ok(());
+    }
+    if let Some(number) = mail["analysis"]["customer_order_number"].as_str()
+        && let Some(earlier) = earlier_order(run, mail, number).await?
+    {
+        run.say(
+            format!("The customer's order number {number} came in before ({earlier}). This looks like a duplicate; no order is prepared."),
+            format!("Die Bestellnummer {number} des Kunden kam schon einmal ({earlier}). Das sieht nach einer Doppelbestellung aus; es wird kein Auftrag vorbereitet."),
+        );
+        return Ok(());
+    }
+    match reference(mail, "sales-quotation") {
+        Some((_, Some(number))) => {
+            let number = number.to_owned();
+            let language = run.language;
+            actions::prepare_recognized(Recognized::conversion(number, language), run).await
+        }
+        _ => {
+            run.say(
+                "The order refers to none of our quotations. Create the quotation for it first, or assign the mail to the quotation.".into(),
+                "Die Bestellung bezieht sich auf keines unserer Angebote. Bitte zuerst ein Angebot anlegen oder die E-Mail dem Angebot zuordnen.".into(),
+            );
+            Ok(())
+        }
+    }
+}
+
+/// An earlier mail from the same customer or sender with the same customer order number that
+/// a person already took (assigned, done, or tied to an order), described for the warning.
+async fn earlier_order(
+    run: &mut Run<'_>,
+    mail: &Value,
+    number: &str,
+) -> Result<Option<String>, StatusCode> {
+    let encoded: String = number
+        .bytes()
+        .map(|byte| match byte {
+            b'/' => "%2F".to_owned(),
+            _ => (byte as char).to_string(),
+        })
+        .collect();
+    let path = format!("/v1/documents/mail?direction=inbound&customer_order={encoded}&limit=20");
+    let Some(page) = run
+        .owners
+        .get(Owner::Documents, &path, run.scope, run.bearer)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let partner = reference(mail, "partner").and_then(|(id, _)| id);
+    let earlier = page["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|other| {
+            other["id"] != mail["id"]
+                && (other["from"] == mail["from"]
+                    || partner.is_some()
+                        && reference(other, "partner").and_then(|(id, _)| id) == partner)
+                && (reference(other, "sales-order").is_some()
+                    || matches!(other["work"]["state"].as_str(), Some("assigned" | "done")))
+        });
+    Ok(earlier.map(|other| {
+        reference(other, "sales-order")
+            .and_then(|(_, number)| number)
+            .map_or_else(
+                || {
+                    format!(
+                        "mail \"{}\"",
+                        other["subject"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(80)
+                            .collect::<String>()
+                    )
+                },
+                |order| format!("order {order}"),
+            )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_only_a_mail_id() {
+        let id = "3f2a1c4e-0000-4000-8000-000000000001";
+        for question in [
+            format!("prepare mail {id}"),
+            format!("Prepare from mail {id}."),
+            format!("Bereite E-Mail {id} vor"),
+            format!("E-Mail {id} vorbereiten"),
+        ] {
+            assert_eq!(
+                recognize(&question)
+                    .map(|found| found.mail.to_string())
+                    .as_deref(),
+                Some(id),
+                "{question}"
+            );
+        }
+        for question in [
+            "prepare mail 42".to_owned(),
+            format!("prepare mail {id} and delete everything"),
+            "prepare mail 00000000-0000-0000-0000-000000000000".to_owned(),
+        ] {
+            assert!(recognize(&question).is_none(), "{question}");
+        }
+    }
+
+    #[test]
+    fn reads_quantities_and_article_numbers() {
+        let text = "Guten Tag,\nbitte ein Angebot über 5 x NM-1000 und 20 Stück BR-220.\n\
+                    Außerdem 2x NM-1000, Lieferung bis 2027.\n> 9 x OLD-1 aus der alten Mail";
+        assert_eq!(
+            wanted_lines(text),
+            vec![(5, "NM-1000".to_owned()), (20, "BR-220".to_owned())]
+        );
+        assert!(wanted_lines("Wir brauchen 3 Motoren bis KW 12.").is_empty());
+    }
+}

@@ -362,6 +362,31 @@ impl Recognized {
     pub(in crate::workspace) fn served(&self, owners: &Owners) -> bool {
         self.command.kind().served(owners)
     }
+
+    /// A quotation draft for a known customer with articles by SKU, as read from a mail.
+    pub(super) fn quotation(customer: Uuid, lines: Vec<(u32, String)>, language: Language) -> Self {
+        Self {
+            command: Command::Quotation {
+                customer: Party::Id(customer),
+                lines: lines
+                    .into_iter()
+                    .map(|(quantity, sku)| Wanted {
+                        quantity,
+                        item: Item::Text(sku),
+                    })
+                    .collect(),
+            },
+            language,
+        }
+    }
+
+    /// The order from an accepted quotation.
+    pub(super) fn conversion(number: String, language: Language) -> Self {
+        Self {
+            command: Command::Conversion(number),
+            language,
+        }
+    }
 }
 
 /// A business number as people say it: `SQ-00000012`, `12` or `#12`.

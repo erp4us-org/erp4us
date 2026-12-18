@@ -24,6 +24,7 @@ mod actions;
 mod confirmation;
 mod documents;
 mod events;
+mod from_mail;
 mod process;
 mod retrieval;
 mod shared_budget;
