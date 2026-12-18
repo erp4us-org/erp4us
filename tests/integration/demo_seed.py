@@ -40,7 +40,7 @@ def main():
     history = summary["history"]
     for key, least in (("sales_orders", 7), ("quotations", 12), ("purchase_orders", 18), ("goods_receipts", 11),
                        ("shipments", 5), ("delivered_units", 3), ("invoices", 3), ("payments", 2),
-                       ("service_entries", 1), ("bins", 6), ("versions_released", 2),
+                       ("service_entries", 3), ("bins", 6), ("versions_released", 2),
                        ("price_history_articles", 6)):
         assert history.get(key, 0) >= least, (key, history)
     attention = read(PROCUREMENT, "/v1/procurement/order-purchase-orders/attention-today")

@@ -29,6 +29,8 @@ def prove_instances(inventory, env, mongo, db):
     machine, legacy = str(uuid4()), str(uuid4())
     article, version, customer = str(uuid4()), str(uuid4()), str(uuid4())
     shipment, order = str(uuid4()), str(uuid4())
+    cabinet, drive, drive_v1, drive_v2 = (str(uuid4()) for _ in range(4))
+    one = {"value": "1", "unit": "EA"}
 
     def unit(sku, organization=identity.ORGANIZATION, **fields):
         key = dict(tenantId=identity.TENANT, organizationId=organization, sku=sku,
@@ -39,9 +41,14 @@ def prove_instances(inventory, env, mongo, db):
         mongo(db + f"dbi.shipped_serial_numbers.insertOne(Object.assign({json.dumps(document)},"
                    f"{{shippedAt:{stamp}}}));")
 
+    # The machine holds a numbered cabinet with a drive v1 inside; the spindle holds drive v2 directly.
     unit("NM-MACHINE", instanceId=machine, customerId=customer,
-         articleVersion=dict(articleId=article, versionId=version, label="v1.1"))
-    unit("NM-SPINDLE", instanceId=legacy)
+         articleVersion=dict(articleId=article, versionId=version, label="v1.1"),
+         components=[dict(article_id=cabinet, version_id=cabinet, quantity=one, serial_number="CAB-1",
+                          components=[dict(article_id=drive, version_id=drive_v1, quantity=one,
+                                           serial_number="DRV-17")])])
+    unit("NM-SPINDLE", instanceId=legacy,
+         components=[dict(article_id=drive, version_id=drive_v2, quantity=one)])
     unit("NM-OLD")  # Shipped before delivery records: no unit to show.
     unit("NM-MACHINE", organization=identity.OTHER_ORGANIZATION, instanceId=str(uuid4()))
 
@@ -72,6 +79,20 @@ def prove_instances(inventory, env, mongo, db):
                           {"serial_number": "x" * 65}, {"serial_number": "SN", "sku": "lower"},
                           {"serial_number": "SN", "limit": "5"}):
                 find(port, 400, query)
+            # Where-used: directly and inside a numbered part, by article and by version.
+            def used(**query):
+                body = find(port, 200, query)
+                assert body["total"] == len(body["items"]), body
+                return [item["instance_id"] for item in body["items"]]
+            assert used(contains_article_id=drive) == [machine, legacy]
+            assert used(contains_article_id=drive, contains_version_id=drive_v1) == [machine]
+            assert used(contains_version_id=drive_v2, current="true") == [legacy]
+            assert used(contains_article_id=cabinet, sku="NM-SPINDLE") == []
+            assert used(contains_article_id=str(uuid4())) == []
+            for query in ({"serial_number": "SN-2026-001", "contains_article_id": drive},
+                          {"serial_number": "SN-2026-001", "current": "true"},
+                          {"contains_article_id": drive.upper()}, {"contains_article_id": drive, "current": "1x"}):
+                find(port, 400, query)
             find(port, 403, {"serial_number": "SN-2026-001"}, subject="synthetic-planning-reader")
             find(port, 403, {"serial_number": "SN-2026-001"}, organization=identity.OTHER_ORGANIZATION)
-    print("Delivered unit lookup by exact serial number, SKU, scope and missing evidence passed")
+    print("Delivered unit lookup by serial number, where-used, SKU, scope and missing evidence passed")

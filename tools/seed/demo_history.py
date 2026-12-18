@@ -343,7 +343,7 @@ class History:
     def shippable(self, order_id):
         return self.inventory.call("GET", f"/v1/inventory/sales-orders/{order_id}/shipments")[1]
 
-    def ship(self, order, key, skus, serials=None):
+    def ship(self, order, key, skus, serials=None, units=None):
         """Ship all of the named articles once they are ready; serial numbers for serial-numbered lines."""
         by_sku = {line["sku"]: line["id"] for line in order["lines"]}
         wanted = {by_sku[sku]: quantity for sku, quantity in skus.items()}
@@ -358,12 +358,15 @@ class History:
             line = {"line_id": by_sku[sku], "quantity": each(quantity)}
             if serials and sku in serials:
                 line["serial_numbers"] = serials[sku]
+            if units and sku in units:
+                line["serials"] = units[sku]
             lines.append(line)
         shipment_id = self.uuid("shipment", key)
         _, shipment = self.inventory.call("POST", f"/v1/inventory/sales-orders/{order['id']}/shipments",
                                           {"command_id": shipment_id, "lines": lines}, expect=(201,))
         self.count("shipments")
-        self.count("delivered_units", sum(len(numbers) for numbers in (serials or {}).values()))
+        self.count("delivered_units", sum(len(numbers) for numbers in [*(serials or {}).values(),
+                                                                       *(units or {}).values()]))
         return shipment_id
 
     def invoice(self, order, key, shipment_ids, payment_days=30):
@@ -433,8 +436,12 @@ class History:
         self.ship(created["partly-shipped"], "partly-shipped", {sp[1]: 4, pt[0]: 50})
         self.ship(created["shipped"], "shipped", {sp[2]: 3, pt[1]: 20})
         paid = self.ship(created["paid"], "paid", {m[0]: 1, sp[0]: 2}, {m[0]: [serial(1)]})
-        partly = self.ship(created["partly-paid"], "partly-paid", {m[4]: 2, pt[2]: 100},
-                           {m[4]: [serial(2), serial(3)]})
+        # Each of these two machines has a numbered drive cabinet with a numbered drive inside.
+        machine = self.article(m[4])["current_version"]["id"]
+        units = [{"serial_number": serial(n), "version_id": machine,
+                  "components": [self.part(sp[3], f"DC-{year}-{n:04d}", [self.part(sp[4], f"DR-{year}-{n:04d}")])]}
+                 for n in (2, 3)]
+        partly = self.ship(created["partly-paid"], "partly-paid", {m[4]: 2, pt[2]: 100}, units={m[4]: units})
         first = self.ship(created["billed-in-part"], "billed-in-part", {sp[5]: 6})
 
         invoice = self.invoice(created["paid"], "paid", [paid], payment_days=14)
@@ -450,6 +457,7 @@ class History:
         service = next(line for line in created["paid"]["lines"] if line["sku"] == srv[1])
         self.sales.call("POST", f"/v1/sales/orders/{created['paid']['id']}/service-lines/{service['id']}/done", {})
         self.retrofit(serial(1), sp[0])
+        self.service(serial(2), sp[3], sp[4])
         return created
 
     def retrofit(self, serial_number, sku):
@@ -458,12 +466,39 @@ class History:
         if len(table["rows"]) != 1:
             raise HistoryError(f"delivered unit {serial_number} not found")
         instance = table["rows"][0]["instance_id"]
+        self.inventory.call("POST", f"/v1/inventory/instances/{instance}/changes", {
+            "command_id": self.uuid("service", serial_number), "expected_revision": 0, "kind": "retrofit",
+            "reason": "Service visit: second drive belt fitted", "installed": [self.part(sku)]}, expect=(201,))
+        self.count("service_entries")
+
+    def part(self, sku, serial_number=None, inside=()):
         article = self.article(sku)
         part = {"article_id": article["id"], "version_id": article["current_version"]["id"], "quantity": each(1)}
-        self.inventory.call("POST", f"/v1/inventory/instances/{instance}/changes", {
-            "command_id": self.uuid("service", serial_number), "expected_revision": 0,
-            "reason": "Service visit: second drive belt fitted", "installed": [part]}, expect=(201,))
-        self.count("service_entries")
+        if serial_number:
+            part["serial_number"] = serial_number
+        if inside:
+            part["components"] = list(inside)
+        return part
+
+    def service(self, serial_number, cabinet_sku, drive_sku):
+        """An inspection, then the drive inside the cabinet is replaced by one with a new number."""
+        _, table = self.inventory.call("POST", "/v1/assistant/tools/delivered_instances",
+                                       {"serial_number": serial_number})
+        changes = f"/v1/inventory/instances/{table['rows'][0]['instance_id']}/changes"
+        year = self.today.year
+        number = serial_number.rsplit("-", 1)[1]
+        cabinet = self.part(cabinet_sku, f"DC-{year}-{number}")
+        self.inventory.call("POST", changes, {
+            "command_id": self.uuid("service", f"{serial_number}-inspection"), "expected_revision": 0,
+            "kind": "inspection", "performed_on": self.day(0), "reason": "Annual inspection, no findings"},
+            expect=(201,))
+        fresh = {**cabinet, "components": [self.part(drive_sku, f"DR-{year}-9{number[1:]}")]}
+        self.inventory.call("POST", changes, {
+            "command_id": self.uuid("service", f"{serial_number}-drive"), "expected_revision": 1,
+            "kind": "part_replaced", "performed_on": self.day(0),
+            "reason": "Drive bearing noise; drive replaced", "removed": [cabinet], "installed": [fresh]},
+            expect=(201,))
+        self.count("service_entries", 2)
 
     # -- documents -------------------------------------------------------------------------------
     def upload(self, key, title, name, data, references):
