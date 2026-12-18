@@ -96,16 +96,18 @@ async fn ship_the_received_release_against_an_older_offer() {
         received["allocations"][0]["sales_order_id"],
         order.order_id.to_string()
     );
+    shipment::indexes(&db).await.unwrap();
     let ship = shipment::Command {
         scope,
         order_id: order.order_id,
         shipment_id: Uuid::new_v4(),
         actor_name: None,
-        serial_numbered: Default::default(),
+        serial_numbered: [line.sku.clone()].into(),
         lines: vec![shipment::ShippedQuantity {
             line_id: line.line_id,
             quantity: 1,
-            serial_numbers: vec![],
+            serial_numbers: vec!["SN-1".into()],
+            version_ids: vec![],
         }],
     };
     let (view, created) = shipment::ship(&db, &ship).await.unwrap();
@@ -120,6 +122,25 @@ async fn ship_the_received_release_against_an_older_offer() {
         delivered.version_id.to_string()
     );
     assert_eq!(pick["quantity"]["value"], "1");
+    use shipment::instances::{search, spec};
+    let tool = spec();
+    let delivered_to = |scope| search(&db, scope, &tool, serde_json::Map::new());
+    let records = delivered_to(scope).await.unwrap();
+    assert_eq!(records.total, 1);
+    assert_eq!(
+        records.rows[0]["version_id"],
+        delivered.version_id.to_string()
+    );
+    assert_eq!(records.rows[0]["shipped_at"], view["shipped_at"]);
+    assert_eq!(
+        records.rows[0]["customer_id"],
+        order.customer_id.unwrap().to_string()
+    );
+    let foreign = erp4us_identity::Scope {
+        organization: Uuid::new_v4(),
+        ..scope
+    };
+    assert_eq!(delivered_to(foreign).await.unwrap().total, 0);
     let balance = db
         .collection::<Document>("balances")
         .find_one(doc! {"_id": wh.stock_key(&line.sku, None)})
@@ -212,7 +233,28 @@ async fn ship_the_received_release_against_an_older_offer() {
     ship.order_id = waiting.order_id;
     ship.shipment_id = Uuid::new_v4();
     ship.lines[0].quantity = 2;
+    ship.lines[0].serial_numbers = vec!["SN-2".into(), "SN-3".into()];
+    assert!(shipment::ship(&db, &ship).await.is_err());
+    ship.lines[0].version_ids = vec![delivered.version_id.to_string(); 2];
+    assert!(shipment::ship(&db, &ship).await.is_err());
+    ship.lines[0].version_ids[1] = offered.version_id.to_string();
+    ship.lines[0].serial_numbers[1] = "SN-1".into();
+    assert!(shipment::ship(&db, &ship).await.is_err());
+    assert_eq!(delivered_to(scope).await.unwrap(), records);
+    ship.lines[0].serial_numbers[1] = "SN-3".into();
     let view = serde_json::to_value(shipment::ship(&db, &ship).await.unwrap().0).unwrap();
+    ship.lines[0].version_ids.reverse();
+    assert!(shipment::ship(&db, &ship).await.is_err());
+    for (serial, version) in [("SN-2", &delivered), ("SN-3", offered)] {
+        let args = tool
+            .arguments(
+                &serde_json::json!({"serial_number":serial, "customer_id":order.customer_id}),
+            )
+            .unwrap();
+        let table = search(&db, scope, &tool, args).await.unwrap();
+        assert_eq!(table.total, 1);
+        assert_eq!(table.rows[0]["version_id"], version.version_id.to_string());
+    }
     let picks = view["lines"][0]["versions"].as_array().unwrap();
     assert_eq!(picks.len(), 2);
     assert_eq!(picks[0]["article_version"]["label"], "v1.2");
