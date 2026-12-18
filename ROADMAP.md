@@ -8,6 +8,11 @@ mostly by talking to the assistant:
 
 **quotation → order → purchase → goods receipt → shipment**
 
+**No own accounting.** erp4us issues invoices, checks supplier invoices against order and receipt,
+and shows which invoices are open, due or paid. Bookkeeping stays with the company's tax advisor:
+erp4us exports invoices in both directions with their documents in the advisor's import format.
+It keeps no ledger, chart of accounts, postings or period close.
+
 | Step | What the user can do | State | Issues |
 |---|---|---|---|
 | 0. Foundation | Exact quantities and money, consistent errors and service boundaries | in progress | [#633](https://github.com/erp4us-org/erp4us/issues/633) [#634](https://github.com/erp4us-org/erp4us/issues/634) |
