@@ -394,12 +394,13 @@ def main():
     status, _, first = ship(order["id"], [(machine_line, 1), (spare_line, 8), (screw_line, 250)],
                             shipment_id=first_id, serials={machine_line: [f" {first_serial} "]})
     assert status == 201 and first["delivery_note_number"].startswith("DN-"), (status, first)
-    assert first["lines"][0]["serials"] == [{"serial_number": first_serial}], first
+    assert [unit["serial_number"] for unit in first["lines"][0]["serials"]] == [first_serial], first
     instances = "/v1/assistant/tools/delivered_instances"
     assert inventory(instances, {"serial_number": first_serial})[0] == 403
     status, _, table = inventory(instances, {"serial_number": first_serial}, subject=SHIPPER)
     assert status == 200 and table["total"] == 1, (status, table)
     unit = table["rows"][0]
+    assert unit["instance_id"] == first["lines"][0]["serials"][0]["instance_id"], (unit, first)
     assert unit["customer_id"] == customer["id"] and unit["shipment_id"] == first_id
     assert unit["version_id"] == first["lines"][0]["versions"][0]["article_version"]["version_id"]
     assert unit["shipped_at"] == first["shipped_at"]
