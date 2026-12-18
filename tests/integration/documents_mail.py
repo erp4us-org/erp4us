@@ -382,6 +382,9 @@ def exercise_thread(call, ports):
     assert received["mailbox_id"] == "default" and received["sender_known"] is True
     assert received["attachments"][0]["kind"] == "pdf"
     assert [entry["action"] for entry in received["history"]] == ["received", "matched"]
+    analysis = received["analysis"]
+    assert (analysis["type"], analysis["step"], analysis["role"], analysis["source"], analysis["model_state"]) == (
+        "supplier_confirmation", "purchase-orders", "purchasing", "rules", "disabled"), analysis
     # The number finds the same conversation.
     by_number = call.ok(200, "GET", "/v1/documents/mail?number=PO-00000007")["items"]
     assert {item["id"] for item in by_number} == {sent["id"], received["id"]}
@@ -404,6 +407,7 @@ def exercise_thread(call, ports):
         return items[0] if items else None
     eventually(asked, "the mail with an unknown number")
     item = asked()
+    assert item["analysis"]["type"] == "customer_request" and item["work"]["purpose"] == "general", item
     assert item["references"] == [] and item["candidates"] == [
         {"kind": "sales-order", "id": None, "number": "SO-00000099", "source": "number", "confidence": "low"}], item
 

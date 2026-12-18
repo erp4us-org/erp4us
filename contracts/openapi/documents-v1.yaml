@@ -574,6 +574,7 @@ paths:
         - { name: about, in: query, description: 'Sent mail about one record, as kind:id', schema: { type: string } }
         - { name: reference, in: query, description: 'Mail in both directions belonging to one record, as kind:id: the conversation at the record', schema: { type: string } }
         - { name: number, in: query, description: 'Mail naming one of our record numbers, e.g. PO-00000007, also before it is tied to a record; with reference, either', schema: { type: string } }
+        - { name: customer_order, in: query, description: 'Received mail whose analysis found this customer order number (case-insensitive), to see whether an order came in before', schema: { type: string, minLength: 3, maxLength: 40 } }
         - { name: before, in: query, description: 'Only mail stored before this time; pass the last item''s created_at for the next page', schema: { type: string, format: date-time } }
         - { name: include_deleted, in: query, description: Also mail deleted in erp4us, schema: { type: boolean, default: false } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
@@ -857,6 +858,22 @@ components:
         priority: { type: string, enum: [high, normal, low] }
         purpose: { $ref: '#/components/schemas/MailPurpose' }
         role: { type: string, description: 'The predefined role that works this purpose: sales, purchasing or administrator' }
+    MailAnalysis:
+      type: object
+      description: 'What a received mail is and where it belongs. Rules decide at intake; a configured model refines it in the background within its monthly token budget. E-invoices, bulk mail and mails that were not taken are decided by rules only. The model only sorts: it never changes records, and a type it found routes the mail only when no record or e-invoice decided it and no person acted on it.'
+      required: [type, step, purpose, role, priority, summary, customer_order_number, source, model_state, analysed_at]
+      additionalProperties: false
+      properties:
+        type: { type: string, enum: [customer_request, customer_order, order_change, supplier_confirmation, delivery_note, supplier_invoice, payment_reminder, complaint, newsletter, other] }
+        step: { oneOf: [{ type: string, enum: [quotations, sales-orders, sales-invoices, purchase-orders, goods-receipts, supplier-invoices, service] }, { type: 'null' }], description: 'The process step whose list shows the mail; null: only the full list for administrators' }
+        purpose: { oneOf: [{ $ref: '#/components/schemas/MailPurpose' }, { type: 'null' }], description: The purpose this type belongs to }
+        role: { oneOf: [{ type: string }, { type: 'null' }], description: The predefined role of that purpose }
+        priority: { type: string, enum: [high, normal, low], description: Suggested priority }
+        summary: { oneOf: [{ type: string, maxLength: 240 }, { type: 'null' }], description: 'One plain sentence in the mail''s language, from the model only; the sender''s data, shown as text' }
+        customer_order_number: { oneOf: [{ type: string }, { type: 'null' }], description: 'For customer orders and order changes: the customer''s own order number as written in the mail' }
+        source: { type: string, enum: [rules, model] }
+        model_state: { type: string, enum: [pending, done, disabled, skipped, budget, unavailable, invalid], description: 'pending: waits for the model; disabled: no model configured; skipped: decided by rules; budget: the monthly token budget is used up; unavailable or invalid: the model failed, the rules decided' }
+        analysed_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }
     MailHistoryEntry:
       type: object
       required: [at, actor_id, action]
@@ -985,6 +1002,7 @@ components:
         candidates: { type: array, items: { $ref: '#/components/schemas/MailReference' }, description: 'Weak signals (a number not tied to a record, a serial number); never attached without a person' }
         sender_known: { type: boolean, description: 'Received mail: false when the sender is neither tied to a partner nor someone the company wrote to' }
         work: { $ref: '#/components/schemas/MailWork' }
+        analysis: { $ref: '#/components/schemas/MailAnalysis' }
         history: { type: array, items: { $ref: '#/components/schemas/MailHistoryEntry' } }
         trash:
           type: object

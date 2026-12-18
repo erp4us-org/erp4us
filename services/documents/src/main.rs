@@ -4,6 +4,7 @@ mod documents;
 mod downloads;
 mod http;
 mod mail;
+mod mail_analysis;
 mod mail_api;
 mod mail_events;
 mod mail_evidence;
@@ -99,6 +100,7 @@ async fn serve() -> io::Result<()> {
         .await
         .map_err(|_| io::Error::other("Cannot initialize the Documents mail store"))?;
     mail.intake = mail_work::Intake::from_env()?.map(Arc::new);
+    mail.analyzer = mail_analysis::Analyzer::from_env()?.map(Arc::new);
     let app = http::App {
         store,
         storage: Arc::new(storage::Storage::from_env(max_bytes)?),
