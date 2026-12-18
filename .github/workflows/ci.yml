@@ -502,7 +502,9 @@ jobs:
       - name: Walk the machine builder from quotation to shipment
         run: python3 tests/integration/machine_builder.py
       - name: Run two companies side by side through the same owners, relays and workers
-        run: python3 tests/integration/two_tenants.py
+        run: |
+          python3 tests/integration/two_tenants.py
+          python3 tests/integration/demo_seed.py
       - name: Save trusted npm download cache
         if: github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

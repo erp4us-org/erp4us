@@ -61,6 +61,21 @@ SEED_PRINCIPALS = {"synthetic-seed-machine-builder": ("5b0c1e6a-0d47-4f0e-9c3a-6
                    "synthetic-seed-small-shop": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b702", OTHER_TENANT, ORGANIZATION),
                    "synthetic-seed-second-builder": ("5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b703", SECOND_TENANT,
                                                      ORGANIZATION)}
+# The demo company of tools/seed with its months of history: its own tenant and one principal that
+# holds the grants of everyone whose work the history replays.
+DEMO_TENANT = "4d2a8c61-9e35-4b17-a0f8-6c1e5b7d9a24"
+DEMO_SEED_SUBJECT = "synthetic-seed-demo"
+DEMO_SEED_PERMISSIONS = SEED_PERMISSIONS + [
+    "master-data.article-lifecycle.write", "master-data.article-version.confirm",
+    *(f"inventory.{grant}" for grant in (
+        "stock-correction.write", "warehouse.read", "warehouse.write", "warehouse-stock.place",
+        "reservation.read", "purchase-receipt.write", "shipment.write", "instance.read", "instance.change")),
+    *(f"sales.{grant}" for grant in (
+        "quotation.read", "quotation.draft.write", "quotation.issue", "quotation.record-decision",
+        "quotation.convert", "order.read", "order.draft.create", "order.confirm", "order.service-done",
+        "invoice.issue", "invoice.read", "payment.record")),
+    *(f"procurement.purchase-order.{grant}" for grant in ("read", "draft.write", "issue", "confirmation.write")),
+]
 # The machine builder's people (tests/integration/machine_builder.py), again in the second tenant.
 MACHINE_BUILDER_SUBJECTS = ("synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer",
                             "synthetic-goods-receiver", "synthetic-shipper")
@@ -542,6 +557,8 @@ def initialize():
         **{subject: {"actor_id": actor, "grants": [
             {"tenant_id": tenant, "organization_id": organization, "permissions": SEED_PERMISSIONS}]}
            for subject, (actor, tenant, organization) in SEED_PRINCIPALS.items()},
+        DEMO_SEED_SUBJECT: {"actor_id": "5b0c1e6a-0d47-4f0e-9c3a-61f2d8a4b704", "grants": [
+            {"tenant_id": DEMO_TENANT, "organization_id": ORGANIZATION, "permissions": DEMO_SEED_PERMISSIONS}]},
         "synthetic-platform": {"actor_id": "263494cf-c105-473e-9843-38dd023d8a39",
                                "grants": [], "platform_permissions": ["platform.health.read"]},
         "synthetic-nats-operator": {"actor_id": "384d104a-f2cd-4ac7-a2d5-0d8e162da57c",
