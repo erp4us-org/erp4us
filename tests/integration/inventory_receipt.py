@@ -34,6 +34,8 @@ def main():
         'stock_admission::tests::mongo_refuses_pre_guard_stock_evidence',
         'material_plan::exact::saved::receiving::tests::mongo_posts_exact_receipts_with_frozen_deltas_and_atomic_replay',
         'material_plan::exact::saved::receiving::tests::mongo_exact_confirmation_competes_with_legacy_zero_allocation',
+        'order_receipt::version_tests::stock_from_before_versions_is_received_allocated_and_shipped_as_the_first_release',
+        'stock_correction::http::migrate::tests::migrate_existing_stock_in_pages',
         acl,
     )
     cargo = ['cargo', 'test', '--locked', '-p', 'inventory']

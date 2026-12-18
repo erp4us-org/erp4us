@@ -102,7 +102,10 @@ def author_second_company():
     for revision, expected in (("A", "24"), ("B", "12")):
         status, preview = scoped(PLAN, {"sku": "FIELD-KIT", "revision": revision, "pieces": "3"})
         assert status == 200
-        assert preview["materials"] == [{"sku": "FIELD-CLIP", "name": "Clip", "pieces": expected, "unit": "EA"}]
+        materials = preview["materials"]
+        for material in materials:  # Totals keep the component's release requirement.
+            material.pop("requirement", None)
+        assert materials == [{"sku": "FIELD-CLIP", "name": "Clip", "pieces": expected, "unit": "EA"}], preview
     assert scoped(PRODUCTS) == (200, [])  # Authored revisions do not set Sales prices.
     assert request(BOMS, credential=planner, data=json.dumps(
         dict(kit, sku="NM-1100"),

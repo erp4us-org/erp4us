@@ -3,8 +3,9 @@
 use super::{ArticleVersion, Rejected, reject};
 use crate::legacy_stock;
 use mongodb::{
-    bson::{self, Document},
-    error::Result,
+    ClientSession, Database,
+    bson::{self, Document, doc},
+    error::{Error, Result},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -21,6 +22,9 @@ pub(crate) struct Layer {
 }
 
 pub(crate) struct Pool(Vec<Layer>);
+
+/// The label of an article's first release.
+pub(crate) const INITIAL: &str = "v1.0";
 
 impl Pool {
     pub(crate) fn read(row: &Document) -> Result<Self> {
@@ -134,11 +138,43 @@ impl Pool {
         self.sum(|layer| ArticleVersion::satisfies(layer.version.as_ref(), offered))
     }
 
+    /// Stock kept before article versions holds pieces of no recorded release.
+    pub(crate) fn unversioned(&self) -> bool {
+        matches!(self.0.as_slice(), [Layer { version: None, on_hand, .. }] if *on_hand != Some(0))
+    }
+
+    /// Unversioned stock is the article's first release. The explicit migration and the
+    /// first versioned movement both assign it; afterwards this does nothing.
+    pub(crate) fn adopt(&mut self, initial: &ArticleVersion) -> bool {
+        if !self.unversioned() || initial.label != INITIAL || !initial.valid() {
+            return false;
+        }
+        self.0[0].version = Some(initial.clone());
+        true
+    }
+
+    /// Whether receiving `version` needs the article's first release from Master Data.
+    pub(crate) fn needs_initial(&self, version: Option<&ArticleVersion>) -> bool {
+        match version {
+            Some(version) => version.label != INITIAL && self.unversioned(),
+            None => {
+                self.0.iter().any(|layer| layer.version.is_some())
+                    && !self
+                        .0
+                        .iter()
+                        .any(|layer| layer.version.as_ref().is_some_and(|v| v.label == INITIAL))
+            }
+        }
+    }
+
+    /// Books a receipt. `initial` is the article's first release when the caller had to
+    /// look it up. Returns the booked version and the release unversioned stock became.
     pub(super) fn receive(
         &mut self,
         ordered: Option<&ArticleVersion>,
         quantity: i32,
-    ) -> Result<Option<ArticleVersion>> {
+        initial: Option<&ArticleVersion>,
+    ) -> Result<(Option<ArticleVersion>, Option<ArticleVersion>)> {
         let conflict = || reject(Rejected::Conflict);
         let (physical, free) = self.totals();
         if quantity <= 0
@@ -147,25 +183,50 @@ impl Pool {
         {
             return Err(reject(Rejected::OverReceipt));
         }
+        let mut adopted = None;
+        if let Some(version) = ordered
+            && self.unversioned()
+        {
+            let first = [Some(version), initial]
+                .into_iter()
+                .flatten()
+                .find(|v| v.label == INITIAL && v.article_id == version.article_id)
+                .ok_or_else(conflict)?
+                .clone();
+            if self.adopt(&first) {
+                adopted = Some(first);
+            }
+        }
         let first = self.0.first_mut().ok_or_else(conflict)?;
         let version = match (&first.version, ordered) {
             (None, None) => None,
             (None, Some(version)) => {
-                // Never infer an existing balance from the latest purchase.
-                if physical != Some(0) {
-                    return Err(conflict());
-                }
+                // Only an empty pool takes the release of its first receipt.
                 first.version = Some(version.clone());
                 first.version.clone()
             }
-            (Some(_), None) => Some(
-                self.0
-                    .iter()
-                    .filter_map(|layer| layer.version.as_ref())
-                    .find(|version| version.label == "v1.0")
-                    .ok_or_else(conflict)?
-                    .clone(),
-            ),
+            (Some(existing), None) => {
+                let article = existing.article_id;
+                Some(
+                    self.0
+                        .iter()
+                        .filter_map(|layer| layer.version.as_ref())
+                        .find(|version| version.label == INITIAL)
+                        .or(initial.filter(|v| {
+                            v.label == INITIAL
+                                && v.valid()
+                                && v.article_id == article
+                                && !self.0.iter().any(|layer| {
+                                    layer
+                                        .version
+                                        .as_ref()
+                                        .is_some_and(|l| l.version_id == v.version_id)
+                                })
+                        }))
+                        .ok_or_else(conflict)?
+                        .clone(),
+                )
+            }
             (Some(existing), Some(version)) => {
                 if existing.article_id != version.article_id
                     || self
@@ -193,8 +254,30 @@ impl Pool {
             self.0
                 .sort_by_key(|layer| layer.version.as_ref().and_then(ArticleVersion::numbers));
         }
-        Ok(version)
+        Ok((version, adopted))
     }
+}
+
+/// Open demand holding pieces of adopted stock holds the first release, too.
+pub(crate) async fn adopt_holds(
+    db: &Database,
+    stock: &Document,
+    initial: &Document,
+    session: &mut ClientSession,
+) -> Result<u64> {
+    let active = doc! {
+        "stock": stock,
+        "_id.tenantId": stock.get_str("tenantId").map_err(Error::custom)?,
+        "_id.organizationId": stock.get_str("organizationId").map_err(Error::custom)?,
+        "cancellation": {"$exists": false}, "requested": {"$gt": 0},
+        "articleVersion": {"$exists": false},
+    };
+    let set = doc! {"$set": {"articleVersion": initial}};
+    Ok(crate::preview::reservations(db)
+        .update_many(active, set)
+        .session(session)
+        .await?
+        .modified_count)
 }
 
 #[cfg(test)]
@@ -212,22 +295,80 @@ mod tests {
     }
 
     #[test]
-    fn receipts_keep_unidentified_stock_and_conflicting_releases_separate() {
+    fn receipts_keep_conflicting_releases_separate() {
         let v1 = ArticleVersion::read(&layer(2, "v1.0", 0), "version")
             .unwrap()
             .unwrap();
-        let mut unknown = Pool::read(&doc! {"available": 0, "onHand": 1}).unwrap();
-        assert!(unknown.receive(Some(&v1), 2).is_err());
         let mut pool = Pool::read(&doc! {"available": 0, "onHand": 0}).unwrap();
-        pool.receive(Some(&v1), 2).unwrap();
+        assert_eq!(
+            pool.receive(Some(&v1), 2, None).unwrap(),
+            (Some(v1.clone()), None)
+        );
         let mut other = v1.clone();
         other.label = "v2.0".into();
-        assert!(pool.receive(Some(&other), 3).is_err());
+        assert!(pool.receive(Some(&other), 3, None).is_err());
         other.version_id = Uuid::from_u128(3);
-        pool.receive(Some(&other), 3).unwrap();
-        assert_eq!(pool.receive(None, 1).unwrap(), Some(v1));
+        pool.receive(Some(&other), 3, None).unwrap();
+        assert_eq!(pool.receive(None, 1, None).unwrap().0, Some(v1));
         assert_eq!(pool.totals(), (Some(6), 6));
         assert_eq!(pool.compatible(None), (Some(3), 3));
+    }
+
+    #[test]
+    fn stock_from_before_versions_is_the_first_release() {
+        let v1 = ArticleVersion::read(&layer(2, "v1.0", 0), "version")
+            .unwrap()
+            .unwrap();
+        let mut v11 = v1.clone();
+        (v11.version_id, v11.label) = (Uuid::from_u128(3), "v1.1".into());
+        // The purchase line names the first release: the kept pieces are that release.
+        let legacy = doc! {"available": 1, "onHand": 4};
+        let mut pool = Pool::read(&legacy).unwrap();
+        assert_eq!(
+            pool.receive(Some(&v1), 2, None).unwrap(),
+            (Some(v1.clone()), Some(v1.clone()))
+        );
+        assert_eq!(pool.layers().len(), 1);
+        assert_eq!(pool.totals(), (Some(6), 3));
+        // A later release needs the first one looked up; it never guesses.
+        let mut pool = Pool::read(&legacy).unwrap();
+        assert!(pool.needs_initial(Some(&v11)));
+        assert!(pool.receive(Some(&v11), 2, None).is_err());
+        assert!(pool.receive(Some(&v11), 2, Some(&v11)).is_err());
+        assert_eq!(
+            pool.receive(Some(&v11), 2, Some(&v1)).unwrap(),
+            (Some(v11.clone()), Some(v1.clone()))
+        );
+        assert_eq!(
+            pool.layers()
+                .iter()
+                .map(|l| (l.version.clone(), l.available))
+                .collect::<Vec<_>>(),
+            [(Some(v1.clone()), 1), (Some(v11.clone()), 2)]
+        );
+        // The hold from before versions now holds the first release.
+        let hold = pool.held(&doc! {"reserved": 3, "requested": 3}).unwrap();
+        assert_eq!(hold.quantity(Some(&v1)), 3);
+        assert!(pool.held(&doc! {"reserved": 4, "requested": 4}).is_err());
+        // An old unversioned purchase line books the first release, even into newer stock.
+        let mut pool = Pool::read(&doc! {"available": 0, "onHand": 0}).unwrap();
+        pool.receive(Some(&v11), 1, None).unwrap();
+        assert!(pool.needs_initial(None));
+        assert!(pool.receive(None, 1, None).is_err());
+        assert_eq!(
+            pool.receive(None, 1, Some(&v1)).unwrap().0,
+            Some(v1.clone())
+        );
+        assert!(!pool.needs_initial(None));
+        // Adoption happens once and only for stock that holds pieces.
+        assert!(!pool.adopt(&v1));
+        assert!(
+            !Pool::read(&doc! {"available": 0, "onHand": 0})
+                .unwrap()
+                .adopt(&v1)
+        );
+        assert!(!Pool::read(&legacy).unwrap().adopt(&v11));
+        assert!(Pool::read(&doc! {"available": 2}).unwrap().adopt(&v1));
     }
 
     #[test]

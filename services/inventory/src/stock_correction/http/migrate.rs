@@ -1,15 +1,16 @@
 //! A confirmed batch assigns the original version to legacy whole-piece stock.
 //! Owner reads precede the transaction. A retry of a committed page replays its result.
 use super::{CORRECT, Inventory, Warehouses, authorize, bounded, command_id, warehouse};
-use crate::{owner_http, preview::Warehouse, stock_admission, values::count_unit};
+use crate::{
+    order_receipt::{releases::initial, stock::adopt_holds},
+    preview::Warehouse,
+    stock_admission,
+    values::count_unit,
+};
 use axum::{
     Extension, Json,
     extract::{State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header},
-};
-use erp4us_owner_http::{
-    Method, Request, Scope,
-    hyper_transport::{JsonResponseError, check_no_store_json_response},
+    http::{HeaderMap, StatusCode},
 };
 use futures_util::{FutureExt, TryStreamExt};
 use mongodb::{
@@ -40,81 +41,6 @@ pub(super) struct Outcome {
     reservations: u64,
     unresolved: Vec<String>,
     next_after_sku: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Versions {
-    tenant_id: Uuid,
-    organization_id: Uuid,
-    items: Vec<Initial>,
-}
-
-#[derive(Deserialize)]
-struct Initial {
-    sku: String,
-    article_id: Uuid,
-    version_id: Uuid,
-}
-
-impl Versions {
-    fn checked(
-        self,
-        warehouse: Warehouse,
-        skus: &[String],
-    ) -> Result<BTreeMap<String, Document>, StatusCode> {
-        let mut versions = BTreeMap::new();
-        let mut articles = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        if (self.tenant_id, self.organization_id) != (warehouse.tenant, warehouse.organization) {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        for item in self.items {
-            if !skus.contains(&item.sku)
-                || versions.contains_key(&item.sku)
-                || item.article_id.is_nil()
-                || item.version_id.is_nil()
-                || !articles.insert(item.article_id)
-                || !ids.insert(item.version_id)
-            {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            versions.insert(item.sku, doc! {
-                "articleId": item.article_id.to_string(), "versionId": item.version_id.to_string(), "label": "v1.0"
-            });
-        }
-        Ok(versions)
-    }
-}
-
-async fn resolve(
-    headers: &HeaderMap,
-    warehouse: Warehouse,
-    skus: &[String],
-) -> Result<BTreeMap<String, Document>, StatusCode> {
-    if skus.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let scope = Scope {
-        tenant_id: warehouse.tenant,
-        organization_id: warehouse.organization,
-    };
-    let request = Request {
-        method: Method::Get,
-        path: "/v1/articles:initial-versions".into(),
-        query: Some(serde_json::json!({"skus": skus.join(",")})),
-        body: None,
-    };
-    let peer = owner_http::peer("master-data:8080", "master-data")?;
-    let reply = peer.send(bearer, scope, request, 16384, &[200]).await;
-    match check_no_store_json_response::<Versions>(reply, 16384, &[200]) {
-        Ok(versions) => versions.checked(warehouse, skus),
-        Err(JsonResponseError::Status(401)) => Err(StatusCode::UNAUTHORIZED),
-        Err(JsonResponseError::Status(403)) => Err(StatusCode::FORBIDDEN),
-        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
-    }
 }
 
 struct Page {
@@ -254,17 +180,7 @@ impl Page {
                 .session(&mut *session)
                 .await?
                 .modified_count;
-            let active = doc! {
-                "stock": stock, "_id.tenantId": self.warehouse.tenant.to_string(),
-                "_id.organizationId": self.warehouse.organization.to_string(),
-                "cancellation": {"$exists": false}, "requested": {"$gt": 0},
-                "articleVersion": {"$exists": false},
-            };
-            result.reservations += crate::preview::reservations(db)
-                .update_many(active, set)
-                .session(&mut *session)
-                .await?
-                .modified_count;
+            result.reservations += adopt_holds(db, stock, version, session).await?;
         }
         let mut record = bson::to_document(&result).map_err(Error::custom)?;
         record.extend(doc! {
@@ -321,7 +237,8 @@ pub(super) async fn run(
             .map_err(|error| super::status(&error));
     }
     let skus = bounded(page.candidates(db)).await?;
-    let versions = resolve(&headers, page.warehouse, &skus[..skus.len().min(BATCH)]).await?;
+    let owner = (page.warehouse.tenant, page.warehouse.organization);
+    let versions = initial(&headers, owner, &skus[..skus.len().min(BATCH)]).await?;
     bounded(stock_admission::transaction(
         db,
         (db, page, skus, versions),

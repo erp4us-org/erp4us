@@ -1,4 +1,5 @@
 use super::*;
+use crate::order_receipt::releases::{Initial, Initials as Versions};
 use crate::preview::scoped;
 
 fn warehouse() -> Warehouse {
@@ -7,6 +8,10 @@ fn warehouse() -> Warehouse {
         organization: Uuid::new_v4(),
         id: Uuid::new_v4(),
     }
+}
+
+fn owner(wh: Warehouse) -> (Uuid, Uuid) {
+    (wh.tenant, wh.organization)
 }
 
 fn batch(warehouse: Warehouse, skus: &[String]) -> Versions {
@@ -28,14 +33,14 @@ fn batch(warehouse: Warehouse, skus: &[String]) -> Versions {
 fn owner_must_match_the_scope_and_each_requested_sku_at_most_once() {
     let wh = warehouse();
     let skus = ["A".into(), "B".into()];
-    assert!(batch(wh, &skus).checked(warehouse(), &skus).is_err());
-    assert!(batch(wh, &skus).checked(wh, &skus[..1]).is_err());
+    assert!(batch(wh, &skus).checked(owner(warehouse()), &skus).is_err());
+    assert!(batch(wh, &skus).checked(owner(wh), &skus[..1]).is_err());
     let mut repeated = batch(wh, &skus);
     repeated.items[1].sku = "A".into();
-    assert!(repeated.checked(wh, &skus).is_err());
+    assert!(repeated.checked(owner(wh), &skus).is_err());
     let mut legacy = batch(wh, &skus);
     legacy.items[0].version_id = legacy.items[0].article_id;
-    assert!(legacy.checked(wh, &skus).is_ok());
+    assert!(legacy.checked(owner(wh), &skus).is_ok());
 }
 
 #[tokio::test]
@@ -93,7 +98,9 @@ async fn migrate_existing_stock_in_pages() {
         .await
         .unwrap();
     let skus = page.candidates(&db).await.unwrap();
-    let versions = batch(wh, &skus[1..BATCH]).checked(wh, &skus).unwrap();
+    let versions = batch(wh, &skus[1..BATCH])
+        .checked(owner(wh), &skus)
+        .unwrap();
     let apply = || {
         stock_admission::transaction(
             &db,

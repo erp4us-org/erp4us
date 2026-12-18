@@ -131,9 +131,14 @@ async fn allocate(
     let mut reserved = 0;
     if let Some(balance) = balance {
         let mut pool = order_receipt::stock::Pool::read(&balance)?;
+        let adopted = offered.is_some_and(|version| pool.adopt(version));
+        if let Some(version) = offered.filter(|_| adopted) {
+            let initial = version.document();
+            order_receipt::stock::adopt_holds(db, stock_key, &initial, session).await?;
+        }
         let hold = pool.resize(&record, requested)?;
         reserved = hold.reserved;
-        if reserved > 0 {
+        if reserved > 0 || adopted {
             pool.save(session, db, &balance).await?;
             hold.write(&mut record)?;
         }
