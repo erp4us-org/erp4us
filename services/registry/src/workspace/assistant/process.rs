@@ -25,12 +25,31 @@ pub(super) const NO_CONTEXT: Context = Context {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Language {
+pub(in crate::workspace) enum Language {
     English,
     German,
 }
 
 impl Language {
+    /// The language to talk to the person in: the first German or English language the
+    /// client asks for, else the language of the question.
+    pub(in crate::workspace) fn preferred(accept: Option<&HeaderValue>, question: &str) -> Self {
+        let asked = accept
+            .and_then(|value| value.to_str().ok())
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .map(|tag| {
+                let tag = tag.split(';').next().unwrap_or("").trim();
+                tag.split('-').next().unwrap_or("").to_ascii_lowercase()
+            })
+            .find_map(|primary| match primary.as_str() {
+                "de" => Some(Self::German),
+                "en" => Some(Self::English),
+                _ => None,
+            });
+        asked.unwrap_or_else(|| Self::guess(question))
+    }
+
     /// The language of free phrasing, for the sentences the gateway writes itself.
     pub(super) fn guess(text: &str) -> Self {
         let lower = text.to_lowercase();
@@ -161,6 +180,13 @@ const ARTICLE_STOCK: &[(&str, Language)] = &[
     ("bestand von teil", Language::German),
     ("bestand von artikel", Language::German),
     ("bestand von", Language::German),
+    ("wie viel bestand hat", Language::German),
+    ("wieviel bestand hat", Language::German),
+    ("wie viel bestand haben wir von", Language::German),
+    ("wieviel bestand haben wir von", Language::German),
+    ("welchen bestand hat", Language::German),
+    ("wie hoch ist der bestand von", Language::German),
+    ("how much stock is there of", Language::English),
 ];
 
 /// The text after the longest matching prefix, in the caller's own spelling.
@@ -936,6 +962,10 @@ mod tests {
             (
                 "Lagerbestand von Artikel A610-DE",
                 Article::Sku("A610-DE".into()),
+            ),
+            (
+                "Wie viel Bestand hat NM-1000?",
+                Article::Sku("NM-1000".into()),
             ),
         ] {
             assert_eq!(

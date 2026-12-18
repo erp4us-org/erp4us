@@ -443,6 +443,44 @@ async fn exact_identifiers_and_recognized_functions_never_reach_the_model() {
 }
 
 #[tokio::test]
+async fn an_empty_search_says_what_was_searched_in_the_persons_language() {
+    let owner = owner(vec![(
+        "/v1/articles:search",
+        200,
+        json!({"matches": [], "truncated": false}),
+    )])
+    .await;
+    let model = scripted(vec![]).await;
+    let gateway = Gateway::start(&Setup::new(), Some(&model), &owner).await;
+    let (tenant, organization) = (TENANT.to_string(), ORGANIZATION.to_string());
+    let goal = json!({"text": "antriebe", "mode": "assistant_v1", "allow_model": true});
+    let (status, body) = post(
+        gateway.addr,
+        &[
+            ("authorization", BEARER),
+            ("x-erp4us-tenant", &tenant),
+            ("x-erp4us-organization", &organization),
+            ("accept-language", "de-DE,de;q=0.9,en;q=0.8"),
+        ],
+        &goal,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], "assistant_answer", "{body}");
+    assert_eq!(body["source"], "deterministic");
+    assert!(
+        body["answer"]
+            .as_str()
+            .unwrap()
+            .starts_with("Keine Artikel zu „antriebe“ gefunden."),
+        "{body}"
+    );
+    assert_eq!(body["steps"][0]["outcome"], "no_match");
+    assert_eq!(body["steps"][0]["evidence"], "/v1/articles:search");
+    assert_eq!(model.count(), 0);
+}
+
+#[tokio::test]
 async fn deterministic_search_stays_usable_when_ai_is_disabled_or_not_permitted() {
     let owner = default_owner().await;
     let model = scripted(vec![]).await;
@@ -654,7 +692,7 @@ async fn correction_uses_the_original_request_budget_and_never_repeats_a_read() 
         let ((_, body), model, owner) = run(
             Setup::new().limits(limits),
             vec![
-                completion("{}", Some((10, 10))),
+                completion("{}", Some((3000, 10))),
                 tool("article_search", &json!({"query":"motor"})),
             ],
             default_owner().await,
@@ -979,7 +1017,7 @@ async fn a_prompt_the_adapter_would_reject_locally_consumes_no_budget() {
         .map(|index| {
             json!({
                 "article_id": Uuid::from_u128(0x100 + index).to_string(),
-                "sku": format!("A-{index}"), "name": long
+                "sku": format!("A-{index}"), "name": long, "description": long
             })
         })
         .collect();
@@ -989,7 +1027,8 @@ async fn a_prompt_the_adapter_would_reject_locally_consumes_no_budget() {
         json!({"matches": matches, "truncated": false}),
     )])
     .await;
-    // Each request makes one priced call; the follow-up prompt no longer fits and is not charged.
+    // Each request makes one priced call; the follow-up prompt does not fit even with the
+    // results cut to one match each, and is not charged.
     let model = scripted(
         (0..5)
             .map(|_| tool("article_search", &json!({"query": "m"})))
@@ -1092,10 +1131,14 @@ async fn cancelling_the_request_releases_the_slot_and_keeps_the_charge() {
 
 #[tokio::test]
 async fn request_and_session_token_limits_are_enforced() {
-    // 4096 input + 512 output tokens per call; the second call of a request exceeds 5000.
+    // The first call used 3020 tokens; the second call's bound (its prompt bytes plus 512
+    // output tokens) does not fit the 5000 left.
     let ((_, body), model, _) = run(
         Setup::new().limits(json!({"max_request_tokens": 5000})),
-        vec![tool("article_search", &json!({"query": "motor"}))],
+        vec![completion(
+            &action("article_search", &json!({"query": "motor"})),
+            Some((3000, 20)),
+        )],
         default_owner().await,
     )
     .await;
@@ -1105,7 +1148,8 @@ async fn request_and_session_token_limits_are_enforced() {
     // A session may not exceed its token limit; another session is unaffected.
     let model = scripted(vec![unsupported(None), unsupported(None)]).await;
     let owner = default_owner().await;
-    let setup = Setup::new().limits(json!({"session_token_limit": 5000}));
+    // Unreported usage keeps each call's whole reservation: about 2000 tokens.
+    let setup = Setup::new().limits(json!({"session_token_limit": 3000}));
     let gateway = Gateway::start(&setup, Some(&model), &owner).await;
     let session = |id: &str| json!({"text": QUESTION, "mode": "assistant_v1", "allow_model": true, "session_id": id});
     let one = Uuid::from_u128(5).to_string();

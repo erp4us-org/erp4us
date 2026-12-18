@@ -197,7 +197,7 @@ async fn open_quotations_use_sales_even_when_purchasing_has_an_empty_list() {
         assert_eq!(request.path, "/v1/assistant/tools/open_quotations");
         Reply::json(
             200,
-            &json!({"kind":"quotation","columns":spec["columns"],"total":2,
+            &json!({"kind":"quotation","columns":spec["columns"],"total":37,
             "query":{"tool":"open_quotations", "arguments":{}},
             "rows":[{"quotation_number":"SQ-00000001"},{"quotation_number":"SQ-00000002"}]}),
         )
@@ -215,22 +215,34 @@ async fn open_quotations_use_sales_even_when_purchasing_has_an_empty_list() {
     cfg["sales"] = json!(sales.addr);
     let gateway =
         Gateway::start_with_config(&["sales.quotation.read", BUYER[0]], cfg.clone(), None).await;
-    for text in [
-        "Welche Angebote sind noch offen?",
-        "Liste alle offenen Verkaufsangebote auf.",
-        "Open sales quotations",
+    for (text, answer) in [
+        (
+            "Welche Angebote sind noch offen?",
+            "Offene Verkaufsangebote: 37. Neueste: SQ-00000001; SQ-00000002; und 35 weitere.",
+        ),
+        (
+            "Gibt es offene Angebote?",
+            "Offene Verkaufsangebote: 37. Neueste: SQ-00000001; SQ-00000002; und 35 weitere.",
+        ),
+        (
+            "Liste alle offenen Verkaufsangebote auf.",
+            "Offene Verkaufsangebote: 37. Neueste: SQ-00000001; SQ-00000002; und 35 weitere.",
+        ),
+        (
+            "Open sales quotations",
+            "Open sales quotations: 37. Newest: SQ-00000001; SQ-00000002; and 35 more.",
+        ),
     ] {
         let (status, body) = gateway.ask(text).await;
         assert_eq!(status, 200);
         assert_eq!(body["result"]["query"]["service"], "sales", "{body}");
         assert_eq!(body["result"]["rows"].as_array().unwrap().len(), 2);
-        assert!(body["answer"].as_str().unwrap().contains('2'));
-        assert!(body["answer"].as_str().unwrap().contains("SQ-00000001"));
+        assert_eq!(body["answer"], answer, "{body}");
     }
     let buyer = Gateway::start_with_config(&BUYER, cfg, None).await;
     let (_, body) = buyer.ask("Welche Angebote sind noch offen?").await;
     assert_eq!(body["kind"], "clarification");
-    assert_eq!((sales.count(), purchasing.count()), (3, 0));
+    assert_eq!((sales.count(), purchasing.count()), (4, 0));
 }
 
 #[tokio::test]
@@ -560,13 +572,34 @@ async fn the_done_when_questions_are_answered_and_followed_up_without_a_model() 
     let lost = ask(&gateway, "nur die mit Bestand", None).await;
     assert_eq!(lost["kind"], "clarification", "{lost}");
     assert_eq!(lost["reason"], "follow_up");
-    assert!(
-        lost["examples"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("Welche Artikel enthalten NM-1000?")),
+    assert_eq!(
+        lost["examples"],
+        json!(["Welche Artikel enthalten NM-1000?"]),
         "{lost}"
     );
+}
+
+#[tokio::test]
+async fn a_reached_limit_still_answers_with_the_last_owner_table() {
+    let owner = owners().await;
+    let read = || tool("bom_where_used", &json!({"sku": "NM2-AUT-00003"}));
+    let model = scripted(vec![read(), read()]).await;
+    let setup = Setup::new().limits(json!({"max_tool_calls": 1}));
+    let mut config = config(&owner);
+    config["model"] = setup.model(model.addr);
+    let gateway = Gateway::start_with_config(&PERMISSIONS, config, None).await;
+    let (status, body) = gateway
+        .ask("In which machines do we use the automation part NM2-AUT-00003?")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], "assistant_answer", "{body}");
+    assert_eq!(
+        body["answer"],
+        "I could not finish answering the question. The last result I read has 3 entries; \
+         they are in the table."
+    );
+    assert_eq!(body["result"]["query"]["tool"], "bom_where_used");
+    assert_eq!((model.count(), owner.count()), (2, 1));
 }
 
 #[tokio::test]

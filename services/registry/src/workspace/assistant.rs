@@ -54,9 +54,80 @@ pub(in crate::workspace) use local::Local;
 pub(in crate::workspace) use lookup::{
     answer as answer_lookup, examples as lookup_examples, recognize as recognize_lookup,
 };
-pub(in crate::workspace) use process::{answer as answer_exactly, recognize};
+pub(in crate::workspace) use process::{Language, answer as answer_exactly, recognize};
 pub(in crate::workspace) use tools::ShortageSelection;
 pub(in crate::workspace) use typed::{Capability, Memory, Offered, capabilities, discover};
+
+/// What a plain search in the assistant looked through.
+#[derive(Clone, Copy)]
+pub(in crate::workspace) enum Searched {
+    Articles,
+    Customers,
+    Suppliers,
+}
+
+/// An empty search, said plainly: what was searched for, where, and what to try next.
+pub(in crate::workspace) fn nothing_found(
+    searched: Searched,
+    text: &str,
+    evidence: String,
+    language: Language,
+) -> Answer {
+    let english = language == Language::English;
+    let answer = match (searched, english) {
+        (Searched::Articles, false) => format!(
+            "Keine Artikel zu „{text}“ gefunden. Gesucht wurde in Artikelnummern und \
+             Bezeichnungen. Versuche einen kürzeren oder anderen Begriff, die Einzahl, die \
+             Artikelnummer oder die Bezeichnung in der Sprache der Stammdaten."
+        ),
+        (Searched::Articles, true) => format!(
+            "No articles found for “{text}”. Article numbers and names were searched. Try a \
+             shorter or different term, the singular, the article number, or the name in the \
+             language of the master data."
+        ),
+        (Searched::Customers, false) => format!(
+            "Keine Kunden zu „{text}“ gefunden. Gesucht wurde in Kundennummern und Namen. \
+             Versuche einen Namensteil oder die Kundennummer."
+        ),
+        (Searched::Customers, true) => format!(
+            "No customers found for “{text}”. Customer codes and names were searched. Try \
+             part of the name or the customer code."
+        ),
+        (Searched::Suppliers, false) => format!(
+            "Keine Lieferanten zu „{text}“ gefunden. Gesucht wurde in Lieferantennummern und \
+             Namen. Versuche einen Namensteil oder die Lieferantennummer."
+        ),
+        (Searched::Suppliers, true) => format!(
+            "No suppliers found for “{text}”. Supplier codes and names were searched. Try \
+             part of the name or the supplier code."
+        ),
+    };
+    let tool = match searched {
+        Searched::Articles => Tool::ArticleSearch,
+        Searched::Customers | Searched::Suppliers => Tool::PartnerSearch,
+    };
+    Answer {
+        answer: Some(answer),
+        grounding: Grounding::Verified,
+        steps: vec![Step {
+            step: 1,
+            tool: tool.name().to_owned(),
+            arguments: json!({"query": text}),
+            evidence,
+            outcome: Outcome::NoMatch,
+            data: Value::Null,
+            data_truncated: false,
+            sources: Vec::new(),
+        }],
+        sources: Vec::new(),
+        missing_permissions: Vec::new(),
+        candidates: Vec::new(),
+        proposal: None,
+        prepared: None,
+        result: None,
+        usage: Usage::default(),
+    }
+}
 
 /// Prepare a recognized command from owner facts, without a model. Nothing is written.
 pub(in crate::workspace) async fn prepare_exactly(
@@ -92,19 +163,19 @@ const MAX_ANSWER_BYTES: usize = 2000;
 const TEMPLATE_TOKENS: u32 = 64;
 
 fn default_model_calls() -> u8 {
-    4
+    6
 }
 fn default_tool_calls() -> u8 {
-    3
+    4
 }
 fn default_deadline_ms() -> u64 {
-    20_000
+    25_000
 }
 fn default_request_tokens() -> u32 {
-    16_384
+    65_536
 }
 fn default_session_tokens() -> u64 {
-    65_536
+    524_288
 }
 fn default_concurrent() -> u32 {
     2
@@ -113,7 +184,7 @@ fn default_per_minute() -> u16 {
     30
 }
 fn default_input_bytes() -> usize {
-    24 * 1024
+    32 * 1024
 }
 fn default_output_tokens() -> u32 {
     512
@@ -208,8 +279,16 @@ impl<P> Lane<P> {
         })
     }
 
-    fn tokens(&self) -> u64 {
-        u64::from(self.budget.max_input_tokens) + u64::from(self.budget.max_output_tokens)
+    /// The most tokens one call with `input_bytes` of prompt can use. A token is at least one
+    /// byte, so the prompt's bytes and the template overhead bound its input tokens; reserving
+    /// the provider's whole declared context instead would let a long-context model make only
+    /// one call per request.
+    fn tokens(&self, input_bytes: usize) -> u64 {
+        let input = u64::try_from(input_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::from(TEMPLATE_TOKENS))
+            .min(u64::from(self.budget.max_input_tokens));
+        input + u64::from(self.budget.max_output_tokens)
     }
 }
 
@@ -242,6 +321,8 @@ pub(super) struct Admission {
 pub(super) struct Request<'a> {
     pub(super) progress: &'a super::events::Progress,
     pub(super) question: &'a str,
+    /// The person's language, for sentences the gateway writes itself.
+    pub(super) language: Language,
     pub(super) scope: Scope,
     pub(super) session: Uuid,
     pub(super) effort: Effort,
@@ -417,7 +498,7 @@ fn parse_reply(text: &str) -> Option<Reply> {
     serde_json::from_str(text).ok()
 }
 
-fn system_prompt(offered: &[Tool], typed: &[Offered], commands: &[Kind]) -> String {
+fn system_prompt(offered: &[Tool], typed: &[Offered], commands: &[Kind], brief: bool) -> String {
     let mut prompt = String::from(
         "You are the ERP4US assistant. Use only tool evidence. Return one JSON object:\n\
          {\"action\":\"call_tool\",\"tool\":\"<tool name>\",\"arguments\":{...}}\n\
@@ -461,7 +542,7 @@ fn system_prompt(offered: &[Tool], typed: &[Offered], commands: &[Kind]) -> Stri
     }
     for tool in typed {
         prompt.push_str("- ");
-        prompt.push_str(&typed::describe(tool));
+        prompt.push_str(&typed::describe(tool, brief));
         prompt.push('\n');
     }
     if !typed.is_empty() {
@@ -499,6 +580,88 @@ fn user_message(question: &str, steps: &[Step], previous: Option<&Table>) -> Opt
         message["previous_result"] = data;
     }
     serde_json::to_string(&message).ok()
+}
+
+/// The user message within `room` bytes: when the tool results do not fit as they are, each
+/// result is cut to fewer list items, marked as truncated, before the request is given up.
+fn fitted_message(
+    question: &str,
+    steps: &[Step],
+    previous: Option<&Table>,
+    room: usize,
+) -> Option<String> {
+    let message = user_message(question, steps, previous)?;
+    if message.len() <= room || steps.is_empty() {
+        return Some(message);
+    }
+    for items in [6, 3, 1] {
+        let narrowed: Vec<Step> = steps
+            .iter()
+            .map(|step| {
+                let (data, cut) = tools::narrow(&step.data, items);
+                Step {
+                    step: step.step,
+                    tool: step.tool.clone(),
+                    arguments: step.arguments.clone(),
+                    evidence: String::new(),
+                    outcome: step.outcome,
+                    data,
+                    data_truncated: step.data_truncated || cut,
+                    sources: Vec::new(),
+                }
+            })
+            .collect();
+        let message = user_message(question, &narrowed, previous)?;
+        if message.len() <= room || items == 1 {
+            return Some(message);
+        }
+    }
+    None
+}
+
+/// When the assistant runs out of model calls, tool calls or input room, the last owner table
+/// it read is still a correct answer to part of the question: return it, saying how much of it
+/// there is, instead of failing. Without one the person is told the limit was reached.
+fn partial(
+    tables: Vec<(u8, Table)>,
+    steps: Vec<Step>,
+    usage: Usage,
+    language: Language,
+) -> Result<Answer, Stop> {
+    let Some((_, table)) = tables.into_iter().last() else {
+        return Err(Stop::Clarify(Clarification::AssistantLimit));
+    };
+    let (total, shown) = (table.total, table.rows.len());
+    let answer = match (language, u64::try_from(shown).ok() == Some(total)) {
+        (Language::German, true) => format!(
+            "Die Frage ließ sich nicht vollständig auswerten. Das zuletzt gelesene Ergebnis hat \
+             {total} Einträge; sie stehen in der Tabelle."
+        ),
+        (Language::German, false) => format!(
+            "Die Frage ließ sich nicht vollständig auswerten. Das zuletzt gelesene Ergebnis hat \
+             {total} Einträge; die ersten {shown} stehen in der Tabelle."
+        ),
+        (Language::English, true) => format!(
+            "I could not finish answering the question. The last result I read has {total} \
+             entries; they are in the table."
+        ),
+        (Language::English, false) => format!(
+            "I could not finish answering the question. The last result I read has {total} \
+             entries; the first {shown} are in the table."
+        ),
+    };
+    Ok(Answer {
+        answer: Some(answer),
+        grounding: Grounding::Verified,
+        sources: cite(&steps),
+        steps,
+        missing_permissions: Vec::new(),
+        candidates: Vec::new(),
+        proposal: None,
+        prepared: None,
+        result: Some(table),
+        usage,
+    })
 }
 
 /// Whether a step holds document text: untrusted quotes, never instructions or ids to act on.
@@ -660,7 +823,12 @@ impl<P: ModelProvider> Assistant<P> {
             .try_acquire()
             .map_err(|_| Stop::Clarify(Clarification::ModelBudget))?;
         let deadline = Instant::now() + Duration::from_millis(admission.limits.deadline_ms);
-        let system = system_prompt(&offered, &typed, &commands);
+        // A model with a small context still gets every tool, described briefly, with room
+        // left for the question and its results.
+        let mut system = system_prompt(&offered, &typed, &commands, false);
+        if system.len() > lane.budget.max_input_bytes / 2 {
+            system = system_prompt(&offered, &typed, &commands, true);
+        }
         let mut correction = None;
         let mut corrected = false;
         let mut tables: Vec<(u8, Table)> = Vec::new();
@@ -668,24 +836,25 @@ impl<P: ModelProvider> Assistant<P> {
         let mut seen = SeenIds::default();
         let mut usage = Usage::default();
         for _ in 0..admission.limits.max_model_calls {
-            let user = user_message(request.question, &steps, request.previous)
-                .ok_or(Stop::Clarify(ModelInvalid))?;
             let retry = correction.take().map(|hint: String| {
                 format!(
                     "{system}\nCorrect your last response: {hint} Return one valid JSON object."
                 )
             });
-            let text = self
-                .call(
-                    lane,
-                    retry.as_deref().unwrap_or(&system),
-                    &user,
-                    &request,
-                    deadline,
-                    &mut usage,
-                )
+            let prompt = retry.as_deref().unwrap_or(&system);
+            let room = lane.budget.max_input_bytes.saturating_sub(prompt.len());
+            let user = fitted_message(request.question, &steps, request.previous, room)
+                .ok_or(Stop::Clarify(ModelInvalid))?;
+            let text = match self
+                .call(lane, prompt, &user, &request, deadline, &mut usage)
                 .await
-                .map_err(Stop::Clarify)?;
+            {
+                Ok(text) => text,
+                Err(AssistantLimit) => {
+                    return partial(tables, steps, usage, request.language);
+                }
+                Err(reason) => return Err(Stop::Clarify(reason)),
+            };
             let checked = reply::check(&text, &offered, &typed, &seen, steps.len());
             let checked = match checked {
                 Ok(checked) => checked,
@@ -706,7 +875,7 @@ impl<P: ModelProvider> Assistant<P> {
             if matches!(checked, reply::Checked::Typed(..) | reply::Checked::Read(_))
                 && steps.len() >= usize::from(admission.limits.max_tool_calls)
             {
-                return Err(Stop::Clarify(AssistantLimit));
+                return partial(tables, steps, usage, request.language);
             }
             match checked {
                 reply::Checked::Unsupported => {
@@ -843,7 +1012,7 @@ impl<P: ModelProvider> Assistant<P> {
                 }
             }
         }
-        Err(Stop::Clarify(AssistantLimit))
+        partial(tables, steps, usage, request.language)
     }
 
     /// Admit and run one model call. Session and rate limits are reserved at their worst
@@ -859,13 +1028,14 @@ impl<P: ModelProvider> Assistant<P> {
         usage: &mut Usage,
     ) -> Result<String, Clarification> {
         use Clarification::{ModelBudget, ModelDisabled, ModelInvalid, ModelTimedOut};
-        let tokens = lane.tokens();
+        let input = system.len().saturating_add(user.len());
+        // A prompt the adapter would reject locally must not consume any budget.
+        if input > lane.budget.max_input_bytes {
+            return Err(Clarification::AssistantLimit);
+        }
+        let tokens = lane.tokens(input);
         if usage.request_tokens + tokens > u64::from(self.admission.limits.max_request_tokens) {
             return Err(ModelBudget);
-        }
-        // A prompt the adapter would reject locally must not consume any budget.
-        if system.len().saturating_add(user.len()) > lane.budget.max_input_bytes {
-            return Err(Clarification::AssistantLimit);
         }
         self.admit_rate()?;
         let actor = request.scope.actor;
@@ -917,6 +1087,8 @@ impl<P: ModelProvider> Assistant<P> {
                         usage.output_tokens += u64::from(used.output_tokens);
                         billed = cost.min(billed);
                         let spent = u64::from(used.input_tokens) + u64::from(used.output_tokens);
+                        // The request limit counts what was used once it is known.
+                        usage.request_tokens = usage.request_tokens - tokens + spent;
                         self.admission.sessions.refund(
                             actor,
                             request.session,
