@@ -16,6 +16,8 @@ from decimal import Decimal
 from urllib.parse import urlencode
 from uuid import NAMESPACE_URL, uuid5
 
+from demo_history import canonical
+
 TEXTS = {
     "en": {
         "cable": "Control cable LiYY 7x0.75, by the metre", "profile": "Aluminium profile 40x40, by the metre",
@@ -102,8 +104,7 @@ class Structure:
 
     def commercial(self, sku, cost, unit, supplier):
         article = self.article(sku)
-        price = lambda value: {"amount": format(value.quantize(Decimal("0.01")), "f"), "currency": "EUR",
-                               "per": {"value": "1", "unit": unit}}
+        price = lambda value: {"amount": canonical(value), "currency": "EUR", "per": {"value": "1", "unit": unit}}
         self.master.call("POST", f"/v1/articles/{article['id']}/set-commercial", {
             "expected_revision": article["revision"], "kind": "bought_in_part", "purchase_price": price(cost),
             "sales_price": price(cost * Decimal("1.4")),
