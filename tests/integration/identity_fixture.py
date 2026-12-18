@@ -179,8 +179,12 @@ def initialize():
                 "inventory.reservation.read", "inventory.purchase-receipt.write", "master-data.article.read",
             ]},
         ]},
-        # Ships confirmed orders from their reserved stock and prints the delivery note; reads
-        # which articles need serial numbers.
+        "synthetic-service-technician": {"actor_id": "67ca92f0-6987-4e2c-8a7a-f903c0321123", "grants": [
+            {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
+                "inventory.instance.read", "inventory.instance.change", "master-data.article.read",
+            ]},
+        ]},
+        # Ships confirmed orders and reads which articles need serial numbers.
         "synthetic-shipper": {"actor_id": "4d8e2f6a-1c3b-4e5d-9a7f-0b2c4d6e8f10", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
                 "inventory.reservation.read", "inventory.shipment.write", "sales.order.read",

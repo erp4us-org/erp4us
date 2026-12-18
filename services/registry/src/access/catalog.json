@@ -63,6 +63,7 @@
     {"id": "inventory.purchase-receipt.post", "area": "warehouse", "label": "Post goods receipts"},
     {"id": "inventory.shipment.write", "area": "warehouse", "label": "Ship goods to customers"},
     {"id": "inventory.instance.read", "area": "warehouse", "label": "View delivered units and their serial numbers"},
+    {"id": "inventory.instance.change", "area": "warehouse", "label": "Record service work and retrofits"},
     {"id": "inventory.kanban.read", "area": "warehouse", "label": "View kanban bins"},
     {"id": "inventory.kanban.setup", "area": "warehouse", "label": "Set up kanban bins"},
     {"id": "inventory.kanban.signal", "area": "warehouse", "label": "Signal empty kanban bins"},

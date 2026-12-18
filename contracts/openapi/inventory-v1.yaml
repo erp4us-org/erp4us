@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.16.0
+  version: 1.17.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1361,6 +1361,68 @@ paths:
         '404': { description: No such import in the authorized scope }
         '409': { description: The company has no warehouse }
         '503': { description: Inventory storage unavailable; applying again continues }
+  /v1/inventory/instances/{instance_id}/changes:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: instance_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: readInstanceChanges
+      description: >
+        Requires inventory.instance.read. Returns the immutable delivery components,
+        the current recorded components and up to 25 service entries in revision order.
+      parameters:
+        - { in: query, name: after_revision, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: The original and current records, with a page of changes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision, delivered_components, current_components, items, next_after_revision]
+                properties:
+                  revision: { type: integer, minimum: 0 }
+                  delivered_components: { $ref: '#/components/schemas/InstanceParts' }
+                  current_components: { $ref: '#/components/schemas/InstanceParts' }
+                  items: { type: array, maxItems: 25, items: { $ref: '#/components/schemas/InstanceChange' } }
+                  next_after_revision: { type: [integer, 'null'], minimum: 1 }
+        '400': { description: 'Invalid scope, ID or cursor' }
+        '401': { description: Authentication required }
+        '403': { description: Missing read permission }
+        '404': { description: No such instance in this company }
+        '503': { description: Storage unavailable }
+    post:
+      operationId: recordInstanceChange
+      description: >
+        Requires inventory.instance.read and inventory.instance.change. Append a confirmed
+        service or retrofit entry with up to 50 removed and installed parts combined.
+        The first expected revision is zero. A reason alone records service without
+        a component change. New unnumbered parts require master-data.article.read.
+        No inventory movement is implied. The delivered unit retains its original version.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RecordInstanceChange' }
+      responses:
+        '201':
+          description: Recorded the change.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InstanceChange' }
+        '200':
+          description: Same actor, instance, command ID and request; returns the original change.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InstanceChange' }
+        '400': { description: 'Invalid scope, ID or request' }
+        '401': { description: Authentication required }
+        '403': { description: Missing permission }
+        '404': { description: No such instance in this company }
+        '409': { description: 'Stale revision, conflicting retry or component mismatch' }
+        '422': { description: Invalid change }
+        '503': { description: Storage or version evidence unavailable }
   /v1/inventory/sales-orders/{order_id}/shipments:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
@@ -1994,7 +2056,8 @@ paths:
         customer_id and shipped_at. Missing legacy evidence is omitted.
         contains_article_id and contains_version_id filter by the same installed part at delivery.
         instance_components requires inventory.instance.read and instance_id; it returns recorded
-        parts at delivery. An empty list means no recorded components, not proof of absence.
+        parts at delivery or, with current=true, after service changes.
+        An empty list means no recorded components, not proof of absence.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -2557,6 +2620,28 @@ components:
                       type: array
                       maxItems: 50
                       items: { $ref: '#/components/schemas/InstalledComponent' }
+    InstanceParts:
+      type: array
+      maxItems: 50
+      items: { $ref: '#/components/schemas/InstalledComponent' }
+    RecordInstanceChange:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, reason]
+      properties:
+        command_id: { $ref: '#/components/schemas/CanonicalId' }
+        expected_revision: { type: integer, minimum: 0 }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+        removed: { $ref: '#/components/schemas/InstanceParts' }
+        installed: { $ref: '#/components/schemas/InstanceParts' }
+    InstanceChange:
+      type: object
+      required: [revision, changed_by, changed_at, command]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        changed_by: { $ref: '#/components/schemas/CanonicalId' }
+        changed_at: { type: string, format: date-time }
+        command: { $ref: '#/components/schemas/RecordInstanceChange' }
     InstalledComponent:
       type: object
       additionalProperties: false

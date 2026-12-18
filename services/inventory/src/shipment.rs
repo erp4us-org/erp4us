@@ -16,6 +16,7 @@
 //! stays equal to it; the line ordered `requested + shipped`. A line held by other warehouse
 //! work (admission, material plan, fulfillment) does not ship here.
 mod articles;
+pub(crate) mod changes;
 pub(crate) mod components;
 pub(crate) mod events;
 pub(crate) mod http;
@@ -174,9 +175,10 @@ fn shipments(db: &Database) -> Collection<Shipment> {
     db.collection(SHIPMENTS)
 }
 
-/// Indexes for an order's shipments and for the relay.
+/// Indexes for an order's shipments, its delivered units and their service changes, and for the relay.
 pub(crate) async fn indexes(db: &Database) -> Result<()> {
     instances::indexes(db).await?;
+    changes::indexes(db).await?;
     shipments(db)
         .create_indexes([
             IndexModel::builder()
