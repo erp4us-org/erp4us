@@ -253,7 +253,11 @@ fn embedding_settings_validate_independently_of_chat_admission() {
             json!("chat-model"),
             "invalid_embedding_settings",
         ),
-        ("/openai/max_input_tokens", json!(8192), "adapter_unavailable"),
+        (
+            "/openai/max_input_tokens",
+            json!(8192),
+            "adapter_unavailable",
+        ),
         ("/openai/max_input_tokens", json!(32769), "invalid_provider"),
         (
             "/openai/endpoint",
