@@ -82,6 +82,7 @@ async fn ship_the_received_release_against_an_older_offer() {
         receipt_id: Uuid::new_v4(),
         actor_name: None,
         verified: Default::default(),
+        initial: Default::default(),
         lines: vec![ReceivedQuantity {
             line_id,
             version_id: None,
@@ -268,4 +269,195 @@ async fn ship_the_received_release_against_an_older_offer() {
         .unwrap()
         .unwrap();
     assert_eq!(stock::Pool::read(&row).unwrap().totals(), (Some(1), 0));
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable MongoDB replica set"]
+async fn stock_from_before_versions_is_received_allocated_and_shipped_as_the_first_release() {
+    let db =
+        mongodb::Client::with_uri_str(std::env::var("INVENTORY_RECEIPT_TEST_MONGO_URI").unwrap())
+            .await
+            .unwrap()
+            .default_database()
+            .unwrap();
+    let warehouse = || preview::Warehouse {
+        tenant: Uuid::new_v4(),
+        organization: Uuid::new_v4(),
+        id: Uuid::new_v4(),
+    };
+    let scope_of = |wh: preview::Warehouse| erp4us_identity::Scope {
+        tenant: wh.tenant,
+        organization: wh.organization,
+        actor: Uuid::new_v4(),
+    };
+    let mut order = SalesEvent::Confirmed(
+        serde_json::from_str(include_str!(
+            "../../../../contracts/examples/nats/sales-order-confirmed-v2.1.json"
+        ))
+        .unwrap(),
+    )
+    .fact()
+    .unwrap();
+    let sku = order.lines[0].sku.clone();
+    let article = order.lines[0]
+        .article_version
+        .as_ref()
+        .unwrap()
+        .article_id
+        .as_u128();
+    let (v1, v11) = (release(article, 20, "v1.0"), release(article, 21, "v1.1"));
+    order.lines[0].article_version = Some(v1.clone());
+    let balances = db.collection::<Document>("balances");
+    let pool = |wh: preview::Warehouse| {
+        let balances = balances.clone();
+        let sku = sku.clone();
+        async move {
+            let row = balances
+                .find_one(doc! {"_id": wh.stock_key(&sku, None)})
+                .await
+                .unwrap()
+                .unwrap();
+            stock::Pool::read(&row)
+                .unwrap()
+                .layers()
+                .iter()
+                .map(|l| {
+                    (
+                        l.version.as_ref().map(|v| v.label.clone()),
+                        l.available,
+                        l.on_hand,
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let purchase = |wh, version: Option<&ArticleVersion>, ordered| {
+        let purchase_order_id = Uuid::new_v4();
+        let line_id = Uuid::new_v4();
+        let fact = PurchaseFact::Issued {
+            amended: false,
+            purchase_order_id,
+            revision: 2,
+            number: "PO-00000002".into(),
+            expected_date: "2027-01-01".into(),
+            sales_order_id: None,
+            lines: vec![OrderedLine {
+                line_id,
+                sku: sku.clone(),
+                product_revision: None,
+                article_version: version.cloned(),
+                ordered,
+            }],
+        };
+        let receipt = Command {
+            scope: scope_of(wh),
+            purchase_order_id,
+            receipt_id: Uuid::new_v4(),
+            actor_name: None,
+            verified: Default::default(),
+            initial: Default::default(),
+            lines: vec![ReceivedQuantity {
+                line_id,
+                version_id: None,
+                quantity: ordered,
+            }],
+        };
+        (fact, receipt)
+    };
+
+    // Five pieces from before the update, three of them held by an order line of that time.
+    let wh = warehouse();
+    let stock = wh.stock_key(&sku, None);
+    balances
+        .insert_one(doc! {"_id": &stock, "available": 2, "onHand": 5, "schemaVersion": 1})
+        .await
+        .unwrap();
+    let held = crate::line_key(
+        &preview::scoped(wh.tenant, wh.organization),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let reservations = preview::reservations(&db);
+    reservations
+        .insert_one(
+            doc! {"_id": &held, "stock": &stock, "reserved": 3, "requested": 3, "outstanding": 0},
+        )
+        .await
+        .unwrap();
+    // A later release is received once the first one is known; it is never guessed.
+    let (fact, mut receipt) = purchase(wh, Some(&v11), 2);
+    apply(&db, wh, Uuid::new_v4(), &fact).await.unwrap();
+    let refused = receive(&db, &receipt).await.unwrap_err();
+    assert_eq!(refused.get_custom::<Rejected>(), Some(&Rejected::Conflict));
+    receipt.initial.insert(sku.clone(), v1.clone());
+    assert!(receive(&db, &receipt).await.unwrap().1);
+    assert_eq!(
+        pool(wh).await,
+        [
+            (Some("v1.0".into()), 2, Some(5)),
+            (Some("v1.1".into()), 2, Some(2))
+        ]
+    );
+    let row = reservations
+        .find_one(doc! {"_id": &held})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_document("articleVersion"), Ok(&v1.document()));
+    // A purchase of the first release joins the kept pieces.
+    let (fact, receipt) = purchase(wh, Some(&v1), 1);
+    apply(&db, wh, Uuid::new_v4(), &fact).await.unwrap();
+    receive(&db, &receipt).await.unwrap();
+    assert_eq!(pool(wh).await[0], (Some("v1.0".into()), 3, Some(6)));
+
+    // An order for the first release reserves unversioned stock and ships it.
+    let wh = warehouse();
+    let scope = scope_of(wh);
+    balances
+        .insert_one(
+            doc! {"_id": wh.stock_key(&sku, None), "available": 4, "onHand": 4, "schemaVersion": 1},
+        )
+        .await
+        .unwrap();
+    sales_order::apply(&db, wh, &order).await.unwrap();
+    assert_eq!(pool(wh).await, [(Some("v1.0".into()), 2, Some(4))]);
+    shipment::indexes(&db).await.unwrap();
+    let ship = shipment::Command {
+        scope,
+        order_id: order.order_id,
+        shipment_id: Uuid::new_v4(),
+        actor_name: None,
+        serial_numbered: Default::default(),
+        lines: vec![shipment::ShippedQuantity {
+            line_id: order.lines[0].line_id,
+            quantity: 1,
+            serial_numbers: vec![],
+            version_ids: vec![],
+            components: vec![],
+        }],
+    };
+    let view = serde_json::to_value(shipment::ship(&db, &ship).await.unwrap().0).unwrap();
+    assert_eq!(
+        view["lines"][0]["versions"][0]["article_version"]["label"],
+        "v1.0"
+    );
+    assert_eq!(pool(wh).await, [(Some("v1.0".into()), 2, Some(3))]);
+
+    // An open purchase from before versions refills unversioned stock for a waiting order.
+    let wh = warehouse();
+    balances
+        .insert_one(
+            doc! {"_id": wh.stock_key(&sku, None), "available": 0, "onHand": 0, "schemaVersion": 1},
+        )
+        .await
+        .unwrap();
+    order.order_id = Uuid::new_v4();
+    order.message_id = Uuid::new_v4();
+    sales_order::apply(&db, wh, &order).await.unwrap();
+    let (fact, receipt) = purchase(wh, None, 3);
+    apply(&db, wh, Uuid::new_v4(), &fact).await.unwrap();
+    let (received, _) = receive(&db, &receipt).await.unwrap();
+    let received = serde_json::to_value(received).unwrap();
+    assert_eq!(received["allocations"][0]["quantity"]["value"], "2");
+    assert_eq!(pool(wh).await, [(Some("v1.0".into()), 1, Some(3))]);
 }

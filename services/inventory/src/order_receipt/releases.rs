@@ -1,6 +1,6 @@
 //! Verify delivery deviations before the transaction. The purchase line, never the
 //! caller, identifies the article whose released versions can be received.
-use super::{ArticleVersion, Command, order_key, orders, receipt_key, receipts};
+use super::{ArticleVersion, Command, order_key, orders, receipt_key, receipts, stock::INITIAL};
 use crate::owner_http;
 use axum::http::{HeaderMap, StatusCode, header};
 use erp4us_owner_http::{
@@ -8,7 +8,10 @@ use erp4us_owner_http::{
     hyper_transport::{JsonResponseError, check_no_store_json_response},
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
-use mongodb::{Database, bson::doc};
+use mongodb::{
+    Database,
+    bson::{self, Document, doc},
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -168,6 +171,142 @@ pub(crate) async fn resolve(
         }
     }
     Ok(verified)
+}
+
+/// Stock kept before article versions counts as the first release. When neither the
+/// purchase line nor the delivered release is that release, look it up beforehand.
+pub(super) async fn initials(
+    db: &Database,
+    headers: &HeaderMap,
+    command: &mut Command,
+) -> Result<(), StatusCode> {
+    let key = receipt_key(command).map_err(|_| UNAVAILABLE)?;
+    if receipts(db)
+        .find_one(doc! {"_id": key})
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let (tenant, organization) = (command.scope.tenant, command.scope.organization);
+    let key =
+        order_key(tenant, organization, command.purchase_order_id).map_err(|_| UNAVAILABLE)?;
+    let Some(order) = orders(db)
+        .find_one(doc! {"_id": key})
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    else {
+        return Ok(());
+    };
+    let mut skus = BTreeSet::new();
+    for received in &command.lines {
+        let Some(line) = order.lines.iter().find(|l| l.line_id == received.line_id) else {
+            continue;
+        };
+        let actual = match received.version_id {
+            Some(id) => command.verified.get(&id),
+            None => line.article_version.as_ref(),
+        };
+        let Some(balance) = db
+            .collection::<Document>("balances")
+            .find_one(doc! {"_id": &line.stock})
+            .await
+            .map_err(|_| UNAVAILABLE)?
+        else {
+            continue;
+        };
+        let pool = super::stock::Pool::read(&balance).map_err(|_| UNAVAILABLE)?;
+        if pool.needs_initial(actual) {
+            skus.insert(line.sku.clone());
+        }
+    }
+    let skus: Vec<String> = skus.into_iter().collect();
+    for (sku, version) in initial(headers, (tenant, organization), &skus).await? {
+        let version = bson::from_document(version).map_err(|_| UNAVAILABLE)?;
+        command.initial.insert(sku, version);
+    }
+    Ok(())
+}
+
+/// The first release of each article, as the explicit stock migration assigns it.
+#[derive(Deserialize)]
+pub(crate) struct Initials {
+    pub(crate) tenant_id: Uuid,
+    pub(crate) organization_id: Uuid,
+    pub(crate) items: Vec<Initial>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Initial {
+    pub(crate) sku: String,
+    pub(crate) article_id: Uuid,
+    pub(crate) version_id: Uuid,
+}
+
+impl Initials {
+    pub(crate) fn checked(
+        self,
+        (tenant, organization): (Uuid, Uuid),
+        skus: &[String],
+    ) -> Result<BTreeMap<String, Document>, StatusCode> {
+        let mut versions = BTreeMap::new();
+        let mut articles = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        if (self.tenant_id, self.organization_id) != (tenant, organization) {
+            return Err(UNAVAILABLE);
+        }
+        for item in self.items {
+            if !skus.contains(&item.sku)
+                || versions.contains_key(&item.sku)
+                || item.article_id.is_nil()
+                || item.version_id.is_nil()
+                || !articles.insert(item.article_id)
+                || !ids.insert(item.version_id)
+            {
+                return Err(UNAVAILABLE);
+            }
+            let version = ArticleVersion {
+                article_id: item.article_id,
+                version_id: item.version_id,
+                label: INITIAL.into(),
+            };
+            versions.insert(item.sku, version.document());
+        }
+        Ok(versions)
+    }
+}
+
+/// Look up the first release of each SKU with the caller's grants.
+pub(crate) async fn initial(
+    headers: &HeaderMap,
+    (tenant, organization): (Uuid, Uuid),
+    skus: &[String],
+) -> Result<BTreeMap<String, Document>, StatusCode> {
+    if skus.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let scope = Scope {
+        tenant_id: tenant,
+        organization_id: organization,
+    };
+    let request = Request {
+        method: Method::Get,
+        path: "/v1/articles:initial-versions".into(),
+        query: Some(serde_json::json!({"skus": skus.join(",")})),
+        body: None,
+    };
+    let peer = owner_http::peer("master-data:8080", "master-data")?;
+    let reply = peer.send(bearer, scope, request, 16384, &[200]).await;
+    match check_no_store_json_response::<Initials>(reply, 16384, &[200]) {
+        Ok(versions) => versions.checked((tenant, organization), skus),
+        Err(JsonResponseError::Status(401)) => Err(StatusCode::UNAUTHORIZED),
+        Err(JsonResponseError::Status(403)) => Err(StatusCode::FORBIDDEN),
+        Err(_) => Err(UNAVAILABLE),
+    }
 }
 
 #[cfg(test)]

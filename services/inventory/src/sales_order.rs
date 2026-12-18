@@ -10,7 +10,10 @@ use crate::{
     allocate,
     consumer::{FactLine, Intent, OrderFact},
     line_key,
-    order_receipt::stock::{Hold, Pool},
+    order_receipt::{
+        ArticleVersion,
+        stock::{Hold, Pool, adopt_holds},
+    },
     preview::{Rule, Warehouse, reservations, scoped},
     stock_admission,
 };
@@ -540,6 +543,12 @@ async fn rebalance(
         .await?
         .ok_or_else(|| Error::custom("missing stock balance"))?;
     let mut pool = Pool::read(&balance)?;
+    if requested > 0
+        && let Some(offered) = ArticleVersion::read(row, "offeredVersion")?
+        && pool.adopt(&offered)
+    {
+        adopt_holds(db, stock, &offered.document(), session).await?;
+    }
     let hold = pool.resize(row, requested)?;
     pool.save(session, db, &balance).await?;
     Ok(hold)

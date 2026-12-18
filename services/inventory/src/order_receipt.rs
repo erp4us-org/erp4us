@@ -804,6 +804,7 @@ async fn book(
     scope: erp4us_identity::Scope,
     line: &ExpectedLine,
     actual: Option<&ArticleVersion>,
+    initial: Option<&ArticleVersion>,
     quantity: i32,
 ) -> Result<(Option<ArticleVersion>, Vec<Allocation>)> {
     let stock = &line.stock;
@@ -838,7 +839,10 @@ async fn book(
         }
     };
     let mut pool = stock::Pool::read(&balance)?;
-    let version = pool.receive(actual, quantity)?;
+    let (version, adopted) = pool.receive(actual, quantity, initial)?;
+    if let Some(initial) = adopted {
+        stock::adopt_holds(db, stock, &initial.document(), session).await?;
+    }
     let served = serve(
         session,
         db,
@@ -884,6 +888,20 @@ pub(crate) async fn serve(
     let stock = balance
         .get_document("_id")
         .map_err(|_| reject(Rejected::Inconsistent))?;
+    if pool.unversioned() {
+        let mut first = waiting_filter(stock, true);
+        first.insert("offeredVersion.label", stock::INITIAL);
+        let waiting = preview::reservations(db)
+            .find_one(first)
+            .session(&mut *session)
+            .await?;
+        if let Some(row) = waiting
+            && let Some(offered) = ArticleVersion::read(&row, "offeredVersion")?
+            && pool.adopt(&offered)
+        {
+            stock::adopt_holds(db, stock, &offered.document(), session).await?;
+        }
+    }
     let rows: Vec<Document> = preview::reservations(db)
         .find(waiting_filter(stock, true))
         .limit(MAX_WAITING)
@@ -965,6 +983,8 @@ pub(crate) struct Command {
     pub receipt_id: Uuid,
     pub lines: Vec<ReceivedQuantity>,
     verified: HashMap<Uuid, ArticleVersion>,
+    /// The first release of articles whose stock predates versions, looked up beforehand.
+    initial: HashMap<String, ArticleVersion>,
     /// The actor's display name from the token, recorded with the receipt.
     pub actor_name: Option<String>,
 }
@@ -1061,8 +1081,9 @@ async fn receive_once(
                 Some(verified)
             }
         };
+        let initial = command.initial.get(&line.sku);
         let (article_version, served) =
-            book(session, db, scope, line, actual, received.quantity).await?;
+            book(session, db, scope, line, actual, initial, received.quantity).await?;
         allocations.extend(served);
         line.received = total;
         lines.push(ReceiptLine {

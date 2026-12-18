@@ -132,7 +132,22 @@ impl Hold {
 
 impl Pool {
     pub(crate) fn held(&self, row: &Document) -> Result<Hold> {
-        let hold = Hold::read(row)?;
+        let mut hold = Hold::read(row)?;
+        // A hold from before versions holds pieces of the adopted first release.
+        if hold.reserved > 0
+            && hold.picks.is_empty()
+            && !row.contains_key("offeredVersion")
+            && let Some(initial) = self
+                .0
+                .iter()
+                .filter_map(|layer| layer.version.as_ref())
+                .find(|version| version.label == super::INITIAL)
+        {
+            hold.picks.push(Pick {
+                article_version: initial.clone(),
+                quantity: hold.reserved,
+            });
+        }
         if hold.reserved > 0
             && hold.picks.is_empty()
             && (row.contains_key("offeredVersion")

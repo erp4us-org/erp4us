@@ -234,6 +234,7 @@ async fn receive(
         receipt_id: id(&request.command_id)?,
         lines: request.lines()?,
         verified: Default::default(),
+        initial: Default::default(),
         actor_name,
     };
     if command.lines.iter().any(|line| line.version_id.is_some()) {
@@ -244,6 +245,12 @@ async fn receive(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     }
+    tokio::time::timeout(
+        DB_TIME,
+        super::releases::initials(&state.db, &headers, &mut command),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     let (receipt, created) = bounded(super::receive(&state.db, &command)).await?;
     let status = if created {
         StatusCode::CREATED
