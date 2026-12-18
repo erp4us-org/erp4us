@@ -17,6 +17,8 @@
 !crates/erp4us-booking-batch/src/**
 !crates/erp4us-assistant-tools/Cargo.toml
 !crates/erp4us-assistant-tools/src/**
+!crates/erp4us-record-file/Cargo.toml
+!crates/erp4us-record-file/src/**
 !crates/erp4us-model-adapter/Cargo.toml
 !crates/erp4us-model-adapter/src/**
 !crates/erpctl/Cargo.toml
