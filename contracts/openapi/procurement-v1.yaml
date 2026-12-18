@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.22.0
+  version: 1.23.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1682,6 +1682,138 @@ paths:
         '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '422': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoices/open-items:
+    parameters: *supplierInvoiceScope
+    get:
+      operationId: listSupplierInvoiceOpenItems
+      description: >
+        Requires procurement.supplier-invoice.read. Payables: approved supplier invoices not marked
+        paid, earliest due date first and those without one last, at most 500 (truncated says there
+        are more). Same item shape as Sales' receivables at /v1/sales/invoices/open-items, so a view
+        can merge both. Credit notes have negative amounts. No ledger is kept.
+      parameters:
+        - { in: query, name: overdue, description: Only overdue items., schema: { type: boolean, default: false } }
+        - { in: query, name: due_until, description: Only items due on or before this date (overdue ones included)., schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: Open payables.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierOpenItems' }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoice-exports:
+    parameters: *supplierInvoiceScope
+    get:
+      operationId: listSupplierInvoiceExports
+      description: Requires procurement.supplier-invoice.export and procurement.supplier-invoice.read. The export log, newest first.
+      parameters:
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+      responses:
+        '200':
+          description: Export runs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/SupplierInvoiceExport' } }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+    post:
+      operationId: startSupplierInvoiceExport
+      description: >
+        Requires procurement.supplier-invoice.export and procurement.supplier-invoice.read. Logs an
+        export of the approved and paid supplier invoices and credit notes dated in a period, in EUR,
+        for the tax advisor; no posting is stored. Invoices still waiting for a decision are counted
+        in undecided, disputed ones are left out, others are listed in not_in_eur. The booking batch
+        and the archive are then generated on demand from the run. If an earlier export overlaps the
+        period, the request is a 409 problem naming it unless overlap is skip_exported (only invoices
+        no earlier export holds) or repeat. An identical retry by the same person returns the run.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command_id, from, to]
+              properties:
+                command_id: { $ref: '#/components/schemas/CanonicalId' }
+                from: { type: string, format: date }
+                to: { type: string, format: date, description: 'In the calendar year of from, and not after today (UTC).' }
+                settings: { $ref: '#/components/schemas/SupplierBookingBatchSettings' }
+                overlap: { type: string, enum: [skip_exported, repeat] }
+      responses:
+        '201': &supplierExportRun
+          description: The logged export.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SupplierInvoiceExport' }
+        '200': *supplierExportRun
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '409': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '413': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '422': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoice-exports/{id}:
+    parameters: &supplierExportParameters
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getSupplierInvoiceExport
+      description: Requires procurement.supplier-invoice.export and procurement.supplier-invoice.read.
+      responses:
+        '200': *supplierExportRun
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoice-exports/{id}/booking-batch:
+    parameters: *supplierExportParameters
+    get:
+      operationId: downloadSupplierBookingBatch
+      description: >
+        Requires procurement.supplier-invoice.export and procurement.supplier-invoice.read. The run's
+        booking-batch CSV (format 700, category 21, version 13; semicolons, Windows-1252, CRLF): one
+        row per invoice and VAT breakdown with the gross amount, H (credit; S for a credit note), EUR,
+        the configured supplier account and expense account, the tax key, the invoice date (DDMM),
+        the supplier's invoice number (document field 1), the due date (DDMMYY, document field 2) and
+        the supplier's name.
+      responses:
+        '200':
+          description: Booking batch.
+          content:
+            text/csv: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/supplier-invoice-exports/{id}/archive:
+    parameters: *supplierExportParameters
+    get:
+      operationId: downloadSupplierInvoiceArchive
+      description: >
+        Requires procurement.supplier-invoice.export and procurement.supplier-invoice.read. A ZIP
+        with the booking batch and each invoice's original file, unchanged, as
+        documents/<invoice number>.pdf or .xml (a repeated number gets _2, _3, …).
+      responses:
+        '200':
+          description: Archive.
+          content:
+            application/zip: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '404': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/supplier-invoices/attention-today:
     parameters: *supplierInvoiceScope
     get:
@@ -1913,6 +2045,83 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/IssuedPurchaseBatch' }
   schemas:
+    SupplierAmount:
+      type: object
+      required: [amount, currency]
+      properties:
+        amount: { type: string, pattern: '^-?[0-9]+\.[0-9]{2}$' }
+        currency: { type: string }
+    SupplierOpenItems:
+      type: object
+      required: [as_of, items, totals, truncated]
+      properties:
+        as_of: { type: string, format: date }
+        items:
+          type: array
+          items:
+            type: object
+            required: [invoice_id, direction, document_number, partner_name, invoice_date, due_date, overdue_days, total, open_amount, status, credit_note]
+            properties:
+              invoice_id: { $ref: '#/components/schemas/CanonicalId' }
+              direction: { const: payable }
+              document_number: { type: string, description: The supplier's invoice number. }
+              partner_name: { type: string }
+              invoice_date: { type: string, format: date }
+              due_date: { type: [string, 'null'], format: date }
+              overdue_days: { type: integer, minimum: 0 }
+              total: { $ref: '#/components/schemas/SupplierAmount' }
+              open_amount: { $ref: '#/components/schemas/SupplierAmount' }
+              status: { type: string, enum: [open, overdue] }
+              credit_note: { type: boolean }
+              cash_discount_until: { type: string, format: date }
+              purchase_order_number: { type: string }
+        totals:
+          type: array
+          items:
+            type: object
+            required: [currency, count, open, overdue_count, overdue]
+            properties:
+              currency: { type: string }
+              count: { type: integer, minimum: 0 }
+              open: { $ref: '#/components/schemas/SupplierAmount' }
+              overdue_count: { type: integer, minimum: 0 }
+              overdue: { $ref: '#/components/schemas/SupplierAmount' }
+        truncated: { type: boolean }
+    SupplierBookingBatchSettings:
+      type: object
+      additionalProperties: false
+      description: The same account mapping as Sales' BookingBatchSettings.
+      properties:
+        advisor_number: { type: string, pattern: '^[0-9]{4,7}$' }
+        client_number: { type: string, pattern: '^[0-9]{1,5}$' }
+        account_length: { type: integer, minimum: 4, maximum: 8, default: 4 }
+        partner_account: { type: string, pattern: '^[0-9]{1,9}$' }
+        accounts: { type: object, maxProperties: 10, additionalProperties: { type: string, pattern: '^[0-9]{1,9}$' } }
+        tax_keys: { type: object, maxProperties: 10, additionalProperties: { type: string, pattern: '^[0-9]{1,4}$' } }
+    SupplierExported:
+      type: object
+      required: [invoice_id, document_number, partner_name]
+      properties:
+        invoice_id: { $ref: '#/components/schemas/CanonicalId' }
+        document_number: { type: string }
+        partner_name: { type: string }
+    SupplierInvoiceExport:
+      type: object
+      required: [id, from, to, created_at, created_by, settings, earlier_exports, documents, invoice_count, undecided, not_in_eur]
+      properties:
+        id: { $ref: '#/components/schemas/CanonicalId' }
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        created_at: { type: string, format: date-time }
+        created_by: { $ref: '#/components/schemas/CanonicalId' }
+        created_by_name: { type: string }
+        settings: { $ref: '#/components/schemas/SupplierBookingBatchSettings' }
+        overlap: { type: string, enum: [skip_exported, repeat] }
+        earlier_exports: { type: array, items: { type: string, format: uuid } }
+        documents: { type: array, items: { $ref: '#/components/schemas/SupplierExported' } }
+        invoice_count: { type: integer, minimum: 1 }
+        undecided: { type: integer, minimum: 0, description: Invoices of the period still waiting for approval; not exported. }
+        not_in_eur: { type: array, items: { $ref: '#/components/schemas/SupplierExported' } }
     SupplierInvoiceStatus:
       type: string
       enum: [matched, exception, approved, disputed, paid]

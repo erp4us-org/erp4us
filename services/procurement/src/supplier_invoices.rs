@@ -9,6 +9,7 @@
 //! Every rule and tolerance is explicit below. Amounts may differ by at most one cent
 //! ([`AMOUNT_TOLERANCE_CENTS`]) for rounding; prices and quantities must be exact.
 pub(crate) mod einvoice;
+pub(crate) mod exports;
 pub(crate) mod store;
 
 use crate::{

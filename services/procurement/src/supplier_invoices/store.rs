@@ -405,3 +405,91 @@ impl Store {
 fn to_bson<T: Serialize>(value: &T) -> Result<bson::Bson, Failure> {
     bson::to_bson(value).map_err(|_| Failure::Unavailable)
 }
+
+impl Store {
+    async fn records(
+        &self,
+        filter: Document,
+        sort: Document,
+        limit: i64,
+    ) -> Result<Vec<Record>, Failure> {
+        self.0
+            .find(filter)
+            .projection(without_original())
+            .sort(sort)
+            .limit(limit)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_collect()
+            .await
+            .map_err(|_| Failure::Unavailable)
+    }
+
+    /// Approved, unpaid invoices by due date; at most `limit` + 1. `overdue` keeps those due
+    /// before `today`, `due_until` those due on or before that date.
+    pub(crate) async fn payable(
+        &self,
+        scope: Scope,
+        today: &str,
+        overdue: bool,
+        due_until: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Record>, Failure> {
+        let mut filter = scoped(scope);
+        filter.insert("status", "approved");
+        let mut due = Document::new();
+        if overdue {
+            due.insert("$lt", today);
+        }
+        if let Some(until) = due_until {
+            due.insert("$lte", until);
+        }
+        if !due.is_empty() {
+            filter.insert("invoice.due_date", due);
+        }
+        self.records(filter, doc! {"invoice.due_date": 1, "_id": 1}, limit + 1)
+            .await
+    }
+
+    /// Invoices dated from `from` to `to` in these states, oldest first; at most `limit` + 1.
+    pub(crate) async fn dated_between(
+        &self,
+        scope: Scope,
+        (from, to): (&str, &str),
+        statuses: &[Status],
+        limit: i64,
+    ) -> Result<Vec<Record>, Failure> {
+        let mut filter = scoped(scope);
+        filter.insert("invoice.issue_date", doc! {"$gte": from, "$lte": to});
+        filter.insert("status", doc! {"$in": to_bson(&statuses)?});
+        self.records(filter, doc! {"invoice.issue_date": 1, "_id": 1}, limit + 1)
+            .await
+    }
+
+    /// How many invoices dated from `from` to `to` are in these states.
+    pub(crate) async fn count_dated_between(
+        &self,
+        scope: Scope,
+        (from, to): (&str, &str),
+        statuses: &[Status],
+    ) -> Result<u64, Failure> {
+        let mut filter = scoped(scope);
+        filter.insert("invoice.issue_date", doc! {"$gte": from, "$lte": to});
+        filter.insert("status", doc! {"$in": to_bson(&statuses)?});
+        self.0
+            .count_documents(filter)
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)
+    }
+
+    /// The invoices with these IDs, in any order.
+    pub(crate) async fn by_ids(&self, scope: Scope, ids: &[Uuid]) -> Result<Vec<Record>, Failure> {
+        let mut filter = scoped(scope);
+        let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let limit = i64::try_from(ids.len()).map_err(|_| Failure::Unavailable)?;
+        filter.insert("_id", doc! {"$in": ids});
+        self.records(filter, doc! {"_id": 1}, limit).await
+    }
+}

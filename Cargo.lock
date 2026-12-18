@@ -1462,6 +1462,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp4us-booking-batch"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "erp4us-identity"
 version = "0.1.0"
 source = "git+https://github.com/erp4us-org/erp4us-sdk?rev=4c13a3f66c509452b201869044b81f863d115fe6#4c13a3f66c509452b201869044b81f863d115fe6"
@@ -3154,6 +3164,7 @@ dependencies = [
  "axum",
  "erp4us-article-code",
  "erp4us-assistant-tools",
+ "erp4us-booking-batch",
  "erp4us-identity",
  "erp4us-letter",
  "erp4us-messaging",
@@ -3487,6 +3498,7 @@ dependencies = [
  "axum",
  "erp4us-article-code",
  "erp4us-assistant-tools",
+ "erp4us-booking-batch",
  "erp4us-identity",
  "erp4us-letter",
  "erp4us-messaging",

@@ -1,0 +1,581 @@
+//! Receivables for the open-items view and the export of customer invoices for the tax
+//! advisor. erp4us keeps no ledger (ROADMAP): open items are read from the invoices and their
+//! recorded payments, and an export is a logged run whose files are generated on demand.
+use crate::{
+    Sales, command_rejection,
+    domain::{
+        Letterhead, einvoice, parse_date,
+        payment::{Item, Status},
+        render_invoice,
+    },
+    invoice::VIEW,
+    named_scope, scope, storage,
+    store::{
+        invoice::SavedInvoice,
+        invoice_export::{ExportRun, Exported, Overlap, Saved},
+    },
+};
+use axum::{
+    Json, Router,
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use erp4us_booking_batch::{
+    Archive, Batch, Created, Date as BatchDate, Direction, Document, Settings, document_path,
+    rate_key,
+};
+use erp4us_identity::{NamedScope, Scope};
+use erp4us_owner_http::problem::Problem;
+use erp4us_values::{Currency, Money};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+pub(crate) const EXPORT: &str = "sales.invoice.export";
+/// Most open items one answer lists.
+const MAX_OPEN: usize = 500;
+/// Most invoices one export holds; a longer period is split.
+const MAX_EXPORTED: usize = 1000;
+const LABEL: &str = "Ausgangsrechnungen";
+
+pub(crate) fn router() -> Router<Sales> {
+    Router::new()
+        .route("/v1/sales/invoices/open-items", get(open_items))
+        .route("/v1/sales/invoice-exports", get(exports).post(start))
+        .route("/v1/sales/invoice-exports/{id}", get(export))
+        .route("/v1/sales/invoice-exports/{id}/booking-batch", get(batch))
+        .route("/v1/sales/invoice-exports/{id}/archive", get(archive))
+}
+
+fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+    Problem::new(status).with_detail(detail).into_response()
+}
+
+// --- open items ------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenQuery {
+    #[serde(default)]
+    overdue: bool,
+    /// Only items due on or before this date (overdue ones included).
+    due_until: Option<String>,
+}
+
+/// One receivable, in the shape Procurement uses for payables so a view can merge both.
+#[derive(Serialize)]
+struct OpenItem {
+    invoice_id: Uuid,
+    direction: &'static str,
+    document_number: String,
+    partner_name: String,
+    invoice_date: String,
+    due_date: String,
+    /// Days past the due date; 0 when not overdue.
+    overdue_days: i64,
+    total: Money,
+    open_amount: Money,
+    status: Status,
+    order_id: Uuid,
+    order_number: String,
+}
+
+#[derive(Serialize)]
+struct Total {
+    currency: Currency,
+    count: u64,
+    open: Money,
+    overdue_count: u64,
+    overdue: Money,
+}
+
+#[derive(Serialize)]
+struct OpenItems {
+    as_of: String,
+    items: Vec<OpenItem>,
+    /// Per currency, over the listed items.
+    totals: Vec<Total>,
+    /// More items match than one answer lists; narrow with `due_until` or `overdue`.
+    truncated: bool,
+}
+
+fn overdue_days(due: &str, today: Date) -> i64 {
+    parse_date(due).map_or(0, |due| (today - due).whole_days().max(0))
+}
+
+fn open_item(item: Item, today: Date) -> OpenItem {
+    OpenItem {
+        invoice_id: item.invoice_id,
+        direction: "receivable",
+        overdue_days: if item.status == Status::Overdue {
+            overdue_days(&item.due_date, today)
+        } else {
+            0
+        },
+        document_number: item.invoice_number,
+        partner_name: item.customer,
+        invoice_date: item.issued_at.chars().take(10).collect(),
+        due_date: item.due_date,
+        total: item.total,
+        open_amount: item.remaining,
+        status: item.status,
+        order_id: item.order_id,
+        order_number: item.order_number,
+    }
+}
+
+fn totals(items: &[OpenItem]) -> Option<Vec<Total>> {
+    let mut totals = BTreeMap::<Currency, Total>::new();
+    for item in items {
+        let currency = item.open_amount.currency();
+        let total = match totals.get_mut(&currency) {
+            Some(total) => total,
+            None => totals.entry(currency).or_insert(Total {
+                currency,
+                count: 0,
+                open: Money::zero(currency).ok()?,
+                overdue_count: 0,
+                overdue: Money::zero(currency).ok()?,
+            }),
+        };
+        total.count += 1;
+        total.open = total.open.checked_add(&item.open_amount).ok()?;
+        if item.status == Status::Overdue {
+            total.overdue_count += 1;
+            total.overdue = total.overdue.checked_add(&item.open_amount).ok()?;
+        }
+    }
+    Some(totals.into_values().collect())
+}
+
+/// Customer invoices with a balance, earliest due date first.
+async fn open_items(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    query: Result<Query<OpenQuery>, QueryRejection>,
+) -> Result<Json<OpenItems>, StatusCode> {
+    let caller = scope(&app.auth, &headers, VIEW)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let due_until = query
+        .due_until
+        .as_deref()
+        .map(|text| parse_date(text).ok_or(StatusCode::BAD_REQUEST))
+        .transpose()?;
+    let today = OffsetDateTime::now_utc().date();
+    let mut saved = app
+        .orders
+        .open_invoices(caller, today, query.overdue, due_until, MAX_OPEN)
+        .await
+        .map_err(storage)?;
+    let truncated = saved.len() > MAX_OPEN;
+    saved.truncate(MAX_OPEN);
+    let items: Vec<OpenItem> = saved
+        .iter()
+        .map(|invoice| open_item(invoice.item(today), today))
+        .collect();
+    Ok(Json(OpenItems {
+        as_of: today.to_string(),
+        totals: totals(&items).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        items,
+        truncated,
+    }))
+}
+
+// --- exports ---------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartExport {
+    command_id: Uuid,
+    /// First invoice date of the period, `YYYY-MM-DD`.
+    from: String,
+    /// Last invoice date of the period; the same calendar year as `from`, not in the future.
+    to: String,
+    #[serde(default)]
+    settings: Settings,
+    /// Required when an earlier export overlaps the period.
+    overlap: Option<Overlap>,
+}
+
+#[derive(Serialize)]
+struct RunView {
+    #[serde(flatten)]
+    run: ExportRun,
+    invoice_count: usize,
+}
+
+fn run_view(status: StatusCode, run: ExportRun) -> Response {
+    let view = RunView {
+        invoice_count: run.documents.len(),
+        run,
+    };
+    (status, Json(view)).into_response()
+}
+
+/// Both export permissions: the export shows every invoice it holds.
+fn exporter(app: &Sales, headers: &HeaderMap) -> Result<NamedScope, StatusCode> {
+    scope(&app.auth, headers, VIEW)?;
+    named_scope(&app.auth, headers, EXPORT)
+}
+
+/// The period of an export: valid dates in one calendar year, `to` not after today.
+fn period(from: &str, to: &str, today: Date) -> Option<(Date, Date)> {
+    let (from, to) = (parse_date(from)?, parse_date(to)?);
+    (from <= to && from.year() == to.year() && to <= today).then_some((from, to))
+}
+
+/// Logs an export of the customer invoices issued in a period. The files are read from the
+/// run afterwards. An earlier export of an overlapping period is a conflict unless `overlap`
+/// says whether to skip or repeat what it holds.
+async fn start(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    body: Result<Json<StartExport>, JsonRejection>,
+) -> Result<Response, StatusCode> {
+    let NamedScope {
+        scope: caller,
+        actor_name,
+    } = exporter(&app, &headers)?;
+    let Json(input) = body.map_err(command_rejection)?;
+    let now = OffsetDateTime::now_utc();
+    if input.command_id.is_nil() || !input.settings.valid() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let Some((from, to)) = period(&input.from, &input.to, now.date()) else {
+        return Ok(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The period must be valid dates within one calendar year and must not end in the future",
+        ));
+    };
+    if let Some(old) = app
+        .orders
+        .export(caller, input.command_id)
+        .await
+        .map_err(storage)?
+    {
+        return replay(caller, old, &input);
+    }
+    let (from_text, to_text) = (from.to_string(), to.to_string());
+    let earlier = app
+        .orders
+        .overlapping_exports(caller, &from_text, &to_text)
+        .await
+        .map_err(storage)?;
+    if !earlier.is_empty() && input.overlap.is_none() {
+        let runs: Vec<String> = earlier
+            .iter()
+            .map(|run| {
+                format!(
+                    "{} to {} on {}{} (export {})",
+                    run.from,
+                    run.to,
+                    run.created_at.chars().take(10).collect::<String>(),
+                    run.created_by_name
+                        .as_deref()
+                        .map(|name| format!(" by {name}"))
+                        .unwrap_or_default(),
+                    run.id
+                )
+            })
+            .collect();
+        return Ok(problem(
+            StatusCode::CONFLICT,
+            format!(
+                "Customer invoices of this period were exported before: {}. Send overlap skip_exported to export only invoices not exported yet, or repeat to export all again",
+                runs.join("; ")
+            ),
+        ));
+    }
+    let mut invoices = app
+        .orders
+        .issued_between(caller, (from, to), MAX_EXPORTED)
+        .await
+        .map_err(storage)?;
+    if invoices.len() > MAX_EXPORTED {
+        return Ok(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("The period holds more than {MAX_EXPORTED} invoices; export a shorter one"),
+        ));
+    }
+    if input.overlap == Some(Overlap::SkipExported) {
+        let done: Vec<Uuid> = earlier
+            .iter()
+            .flat_map(|run| run.documents.iter().map(|document| document.invoice_id))
+            .collect();
+        invoices.retain(|saved| !done.contains(&saved.invoice.id));
+    }
+    if invoices.is_empty() {
+        return Ok(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "There are no customer invoices to export in this period",
+        ));
+    }
+    let run = ExportRun {
+        id: input.command_id,
+        from: from_text,
+        to: to_text,
+        created_at: crate::store::after_timestamp(now).map_err(storage)?,
+        created_by: caller.actor,
+        created_by_name: actor_name,
+        settings: input.settings,
+        overlap: input.overlap,
+        earlier_exports: earlier.iter().map(|run| run.id.to_string()).collect(),
+        documents: invoices
+            .iter()
+            .map(|saved| Exported {
+                invoice_id: saved.invoice.id,
+                document_number: saved.invoice.invoice_number.clone(),
+            })
+            .collect(),
+    };
+    match app
+        .orders
+        .save_export(caller, &run)
+        .await
+        .map_err(storage)?
+    {
+        Saved::Created => Ok(run_view(StatusCode::CREATED, run)),
+        Saved::Exists(old) => {
+            let request = StartExport {
+                settings: run.settings,
+                ..input
+            };
+            replay(caller, *old, &request)
+        }
+    }
+}
+
+/// The same command again by the same person answers the run it made.
+fn replay(caller: Scope, old: ExportRun, input: &StartExport) -> Result<Response, StatusCode> {
+    if old.created_by == caller.actor
+        && old.from == input.from
+        && old.to == input.to
+        && old.settings == input.settings
+        && old.overlap == input.overlap
+    {
+        Ok(run_view(StatusCode::OK, old))
+    } else {
+        Err(StatusCode::CONFLICT)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    limit: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct Runs {
+    items: Vec<RunView>,
+}
+
+/// The export log, newest first.
+async fn exports(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<Runs>, StatusCode> {
+    let NamedScope { scope: caller, .. } = exporter(&app, &headers)?;
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let limit = query.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let runs = app
+        .orders
+        .exports_page(caller, i64::from(limit))
+        .await
+        .map_err(storage)?;
+    Ok(Json(Runs {
+        items: runs
+            .into_iter()
+            .map(|run| RunView {
+                invoice_count: run.documents.len(),
+                run,
+            })
+            .collect(),
+    }))
+}
+
+async fn run(app: &Sales, headers: &HeaderMap, id: Uuid) -> Result<(Scope, ExportRun), StatusCode> {
+    let NamedScope { scope: caller, .. } = exporter(app, headers)?;
+    let run = app
+        .orders
+        .export(caller, id)
+        .await
+        .map_err(storage)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok((caller, run))
+}
+
+async fn export(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, StatusCode> {
+    let (_, run) = run(&app, &headers, id).await?;
+    Ok(run_view(StatusCode::OK, run))
+}
+
+/// The run's invoices, in the order the run lists them.
+async fn invoices(
+    app: &Sales,
+    caller: Scope,
+    run: &ExportRun,
+) -> Result<Vec<SavedInvoice>, StatusCode> {
+    let ids: Vec<Uuid> = run.documents.iter().map(|d| d.invoice_id).collect();
+    let mut found = app
+        .orders
+        .invoices_by_id(caller, &ids)
+        .await
+        .map_err(storage)?;
+    if found.len() != ids.len() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    found.sort_by_key(|saved| ids.iter().position(|id| *id == saved.invoice.id));
+    Ok(found)
+}
+
+fn batch_date(date: &str) -> Result<BatchDate, StatusCode> {
+    BatchDate::parse(date).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn documents(invoices: &[SavedInvoice]) -> Result<Vec<Document>, StatusCode> {
+    invoices
+        .iter()
+        .map(|saved| {
+            let invoice = &saved.invoice;
+            Ok(Document {
+                number: invoice.invoice_number.clone(),
+                date: batch_date(&invoice.issued_at)?,
+                due: Some(batch_date(&invoice.due_date)?),
+                partner: invoice.customer.name().to_owned(),
+                credit_note: false,
+                gross_by_rate: invoice
+                    .taxes
+                    .iter()
+                    .map(|tax| {
+                        (
+                            rate_key(&tax.percent.to_string()),
+                            tax.taxable.minor_units() + tax.amount.minor_units(),
+                        )
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// The booking batch and its file name.
+fn render(run: &ExportRun, invoices: &[SavedInvoice]) -> Result<(String, Vec<u8>), StatusCode> {
+    let batch = Batch {
+        direction: Direction::Outgoing,
+        created: Created::parse(&run.created_at).ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        exported_by: run.created_by_name.as_deref().unwrap_or_default(),
+        from: batch_date(&run.from)?,
+        to: batch_date(&run.to)?,
+        label: LABEL,
+        settings: &run.settings,
+    };
+    Ok((batch.file_name(LABEL), batch.render(&documents(invoices)?)))
+}
+
+fn download(media_type: &'static str, name: &str, bytes: Vec<u8>) -> Result<Response, StatusCode> {
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::try_from(format!("attachment; filename=\"{name}\""))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    );
+    Ok(response)
+}
+
+/// The run's booking-batch CSV (Windows-1252).
+async fn batch(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, StatusCode> {
+    let (caller, run) = run(&app, &headers, id).await?;
+    let invoices = invoices(&app, caller, &run).await?;
+    let (name, csv) = render(&run, &invoices)?;
+    download("text/csv; charset=windows-1252", &name, csv)
+}
+
+/// A ZIP with the booking batch and, per invoice, `documents/<number>.pdf` and, when the
+/// invoice has its seller's letterhead, `documents/<number>.xml` (EN 16931).
+async fn archive(
+    State(app): State<Sales>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, StatusCode> {
+    let (caller, run) = run(&app, &headers, id).await?;
+    let invoices = invoices(&app, caller, &run).await?;
+    let mut letterheads = HashMap::<u32, Letterhead>::new();
+    for revision in invoices
+        .iter()
+        .filter_map(|s| s.invoice.letterhead_revision)
+    {
+        if let std::collections::hash_map::Entry::Vacant(slot) = letterheads.entry(revision) {
+            slot.insert(
+                app.orders
+                    .printed_letterhead(caller, Some(revision))
+                    .await
+                    .map_err(storage)?
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+            );
+        }
+    }
+    let (name, csv) = render(&run, &invoices)?;
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        let mut archive = Archive::default();
+        archive.add(&name, &csv)?;
+        for saved in &invoices {
+            let invoice = &saved.invoice;
+            let letterhead = invoice
+                .letterhead_revision
+                .and_then(|revision| letterheads.get(&revision));
+            archive.add(
+                &document_path(&invoice.invoice_number, "pdf"),
+                &render_invoice(invoice, letterhead),
+            )?;
+            if let Some(xml) = letterhead.and_then(|seller| einvoice::render(invoice, seller)) {
+                archive.add(
+                    &document_path(&invoice.invoice_number, "xml"),
+                    xml.as_bytes(),
+                )?;
+            }
+        }
+        archive.finish()
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let file = format!("{LABEL}_{}_{}.zip", run.from, run.to);
+    download("application/zip", &file, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn periods_stay_in_one_year_and_not_in_the_future() {
+        let today = parse_date("2026-12-18").unwrap();
+        assert!(period("2026-11-01", "2026-11-30", today).is_some());
+        assert!(period("2026-11-30", "2026-11-01", today).is_none());
+        assert!(period("2025-12-01", "2026-01-31", today).is_none());
+        assert!(period("2026-12-01", "2026-12-19", today).is_none());
+        assert_eq!(overdue_days("2026-12-08", today), 10);
+        assert_eq!(overdue_days("2026-12-28", today), 0);
+    }
+}

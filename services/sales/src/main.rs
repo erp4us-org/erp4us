@@ -4,6 +4,7 @@ mod delivery;
 mod directory;
 mod domain;
 mod invoice;
+mod invoice_export;
 mod letterhead;
 mod order;
 #[cfg(feature = "preview-execution-proof")]
@@ -372,6 +373,7 @@ async fn serve() -> io::Result<()> {
         .route("/v1/sales/orders/{id}/confirmation", post(confirm))
         .merge(order::router())
         .merge(invoice::router())
+        .merge(invoice_export::router())
         .merge(assistant_tools::router())
         .merge(shipment::router())
         .route("/v1/sales/order-directory", get(directory::list))
