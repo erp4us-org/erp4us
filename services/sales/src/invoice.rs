@@ -1,9 +1,9 @@
 use crate::{
-    PageQuery, READ, Sales, command_rejection,
+    PageQuery, READ, Sales, catalog, command_rejection,
     domain::invoice::{Invoice, Issue},
     domain::payment::{Item, Payment, RecordPayment},
-    letterhead, scope, storage,
-    store::invoice::{PaymentResult, ResultOfIssue},
+    letterhead, named_scope, scope, storage,
+    store::invoice::{Balances, PaymentResult, ResultOfIssue},
 };
 use axum::{
     Json, Router,
@@ -14,6 +14,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
+use erp4us_identity::NamedScope;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -118,12 +119,19 @@ struct List {
     unpaid: bool,
     #[serde(default)]
     overdue: bool,
+    #[serde(default)]
+    paid: bool,
+    /// Answer only `count`, with no items.
+    #[serde(default)]
+    count_only: bool,
 }
 
 #[derive(Serialize)]
 struct Page {
     items: Vec<Item>,
     next_after: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<u64>,
 }
 
 async fn list(
@@ -133,24 +141,43 @@ async fn list(
 ) -> Result<Json<Page>, StatusCode> {
     let caller = scope(&app.auth, &headers, VIEW)?;
     let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let wanted = Balances {
+        unpaid: query.unpaid,
+        overdue: query.overdue,
+        paid: query.paid,
+    };
+    // Settled invoices have no balance, so a paid filter excludes the other two.
+    if wanted.paid && (wanted.unpaid || wanted.overdue) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let (after, limit) = PageQuery {
         after: query.after,
         limit: query.limit,
     }
     .bounds()?;
+    let today = OffsetDateTime::now_utc().date();
+    if query.count_only {
+        let count = app
+            .orders
+            .count_items(caller, today, wanted)
+            .await
+            .map_err(storage)?;
+        return Ok(Json(Page {
+            items: Vec::new(),
+            next_after: None,
+            count: Some(count),
+        }));
+    }
     let (items, next_after) = app
         .orders
-        .items(
-            caller,
-            after,
-            limit,
-            OffsetDateTime::now_utc().date(),
-            query.unpaid,
-            query.overdue,
-        )
+        .items(caller, after, limit, today, wanted)
         .await
         .map_err(storage)?;
-    Ok(Json(Page { items, next_after }))
+    Ok(Json(Page {
+        items,
+        next_after,
+        count: None,
+    }))
 }
 
 #[derive(Serialize)]
@@ -183,7 +210,10 @@ async fn record(
     Path(id): Path<Uuid>,
     body: Result<Json<RecordPayment>, JsonRejection>,
 ) -> Result<Json<Payment>, StatusCode> {
-    let caller = scope(&app.auth, &headers, "sales.payment.record")?;
+    let NamedScope {
+        scope: caller,
+        actor_name,
+    } = named_scope(&app.auth, &headers, "sales.payment.record")?;
     scope(&app.auth, &headers, VIEW)?;
     let Json(input) = body.map_err(command_rejection)?;
     if !input.valid(OffsetDateTime::now_utc().date()) {
@@ -191,7 +221,7 @@ async fn record(
     }
     match app
         .orders
-        .record_payment(caller, id, input)
+        .record_payment((caller, actor_name.as_deref()), id, input)
         .await
         .map_err(storage)?
     {
@@ -207,7 +237,10 @@ async fn issue(
     Path(order): Path<Uuid>,
     input: Result<Json<Issue>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Invoice>), StatusCode> {
-    let caller = scope(&app.auth, &headers, "sales.invoice.issue")?;
+    let NamedScope {
+        scope: caller,
+        actor_name,
+    } = named_scope(&app.auth, &headers, "sales.invoice.issue")?;
     scope(&app.auth, &headers, READ)?;
     let Json(input) = input.map_err(command_rejection)?;
     if order.is_nil() || !input.valid() {
@@ -222,8 +255,20 @@ async fn issue(
         old.replay(caller, order, &input)
     } else {
         let revision = letterhead::current(&headers, caller, &app.orders).await?;
+        // Lines the command leaves unrated take their article's VAT rate from Master Data.
+        let unrated = match app.orders.get(caller, order).await.map_err(storage)? {
+            Some(saved) => saved.unrated_articles(&input),
+            None => return Err(StatusCode::NOT_FOUND),
+        };
+        let article_vat = catalog::vat_rates(&headers, caller, &unrated).await?;
         app.orders
-            .issue(caller, order, &input, revision)
+            .issue(
+                (caller, actor_name.as_deref()),
+                order,
+                &input,
+                revision,
+                &article_vat,
+            )
             .await
             .map_err(storage)?
     };

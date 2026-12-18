@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Set Article commercial facts v1",
-  "description": "Replaces the commercial facts of an Article. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null clears it; an omitted serial_numbered is kept.",
+  "description": "Replaces the commercial facts of an Article. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null clears it; an omitted serial_numbered or vat_percent is kept and a null vat_percent resets it to 19.",
   "type": "object",
   "required": ["expected_revision", "kind"],
   "additionalProperties": false,
@@ -12,6 +12,7 @@
     "purchase_price": { "$ref": "article-commercial-v1.json#/$defs/Price" },
     "preferred_supplier": { "$ref": "article-commercial-v1.json#/properties/preferred_supplier" },
     "minimum_stock": { "oneOf": [{ "$ref": "article-commercial-v1.json#/$defs/MinimumStock" }, { "type": "null" }] },
-    "serial_numbered": { "description": "Omitted keeps the stored value.", "type": "boolean" }
+    "serial_numbered": { "description": "Omitted keeps the stored value.", "type": "boolean" },
+    "vat_percent": { "description": "Omitted keeps the stored rate; null resets it to 19.", "oneOf": [{ "$ref": "article-commercial-v1.json#/properties/vat_percent" }, { "type": "null" }] }
   }
 }

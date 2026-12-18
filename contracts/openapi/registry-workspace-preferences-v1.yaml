@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Personal Workspace list columns
-  version: 1.0.0
+  version: 1.1.0
   description: >
     Registry stores ordered optional column IDs per verified tenant, organization, actor and list.
     Both operations require membership in the selected scope and all permissions documented
@@ -88,6 +88,8 @@ components:
           description: sales.order.read and inventory.reservation.read
         - enum: [sales-quotations, sales-quotations.lines]
           description: sales.quotation.read
+        - enum: [sales-invoices]
+          description: sales.invoice.read
         - enum: [purchase-orders.issued, purchase-orders.sales-stock, purchase-orders.lines]
           description: procurement.purchase-order.read
         - enum: [goods-receipt, goods-receipt.lines]

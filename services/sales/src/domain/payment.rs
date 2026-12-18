@@ -39,6 +39,8 @@ pub(crate) struct Payment {
     pub payment: RecordPayment,
     #[serde(with = "uuid::serde::hyphenated")]
     pub recorded_by: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by_name: Option<String>,
     pub recorded_at: String,
     pub remaining: Money,
 }
@@ -56,6 +58,9 @@ pub(crate) enum Status {
 pub(crate) struct Item {
     pub invoice_id: Uuid,
     pub invoice_number: String,
+    pub order_id: Uuid,
+    pub order_number: String,
+    pub issued_at: String,
     pub customer: String,
     pub due_date: String,
     pub total: Money,
@@ -77,6 +82,9 @@ impl Invoice {
         Item {
             invoice_id: self.id,
             invoice_number: self.invoice_number.clone(),
+            order_id: self.order_id,
+            order_number: self.order_number.clone(),
+            issued_at: self.issued_at.clone(),
             customer: self.customer.name().to_owned(),
             due_date: self.due_date.clone(),
             total: self.total,

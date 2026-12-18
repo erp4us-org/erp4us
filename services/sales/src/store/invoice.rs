@@ -6,7 +6,7 @@ use crate::domain::{
     payment::{Item, Payment, RecordPayment},
 };
 use erp4us_identity::Scope;
-use erp4us_values::{Currency, Money};
+use erp4us_values::{Currency, Decimal, Money};
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{Document, doc},
@@ -14,6 +14,7 @@ use mongodb::{
     options::{CollectionOptions, IndexOptions, ReadConcern, ReturnDocument, WriteConcern},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
@@ -83,11 +84,11 @@ impl SavedInvoice {
 
 pub(super) async fn indexes(db: &Database) -> Result<(), Error> {
     db.collection::<SavedInvoice>("invoices")
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! {"tenant_id":1,"organization_id":1,"invoice.issued_at":1})
-                .build(),
-        )
+        .create_indexes(["invoice.issued_at", "invoice.order_id"].map(|field| {
+            let mut keys = doc! {"tenant_id": 1, "organization_id": 1};
+            keys.insert(field, 1);
+            IndexModel::builder().keys(keys).build()
+        }))
         .await?;
     db.collection::<SavedInvoice>("invoices")
         .create_indexes(
@@ -137,8 +138,32 @@ fn filter(scope: Scope, id: Uuid) -> Document {
     filter
 }
 
-fn balances(scope: Scope, today: Date, unpaid: bool, overdue: bool) -> Document {
+/// Which invoices a list shows: all, only those with a balance, only overdue ones, or only
+/// settled ones.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Balances {
+    pub unpaid: bool,
+    pub overdue: bool,
+    pub paid: bool,
+}
+
+fn balances(scope: Scope, today: Date, wanted: Balances) -> Document {
+    let Balances {
+        unpaid,
+        overdue,
+        paid,
+    } = wanted;
     let mut query = scoped(scope);
+    if paid {
+        // Only the last payment can leave nothing to pay.
+        query.insert(
+            "$or",
+            vec![
+                doc! {"invoice.total.amount":"0.00"},
+                doc! {"payments.entry.remaining.amount":"0.00"},
+            ],
+        );
+    }
     if unpaid || overdue {
         query.insert("invoice.total.amount", doc! {"$ne":"0.00"});
         query.insert("payments.entry.remaining.amount", doc! {"$ne":"0.00"});
@@ -188,10 +213,9 @@ impl Store {
         after: Option<Uuid>,
         limit: usize,
         today: Date,
-        unpaid: bool,
-        overdue: bool,
+        wanted: Balances,
     ) -> Result<(Vec<Item>, Option<Uuid>), Error> {
-        let mut query = balances(scope, today, unpaid, overdue);
+        let mut query = balances(scope, today, wanted);
         if let Some(after) = after {
             query.insert("invoice.id", doc! {"$gt":after.to_string()});
         }
@@ -212,13 +236,53 @@ impl Store {
         Ok((items, None))
     }
 
+    /// How many invoices a list with these filters holds, without reading them.
+    pub(crate) async fn count_items(
+        &self,
+        scope: Scope,
+        today: Date,
+        wanted: Balances,
+    ) -> Result<u64, Error> {
+        self.invoices()
+            .count_documents(balances(scope, today, wanted))
+            .await
+    }
+
+    /// The invoices of one order, oldest first. An order has at most one invoice per delivery
+    /// note, so the list stays short.
+    pub(crate) async fn order_invoices(
+        &self,
+        scope: Scope,
+        order: Uuid,
+        today: Date,
+    ) -> Result<Vec<Item>, Error> {
+        let mut query = scoped(scope);
+        query.insert("invoice.order_id", order.to_string());
+        let mut cursor = self
+            .invoices()
+            .find(query)
+            .sort(doc! {"invoice.issued_at":1,"invoice.id":1})
+            .limit(200)
+            .await?;
+        let mut items = Vec::new();
+        while cursor.advance().await? {
+            items.push(cursor.deserialize_current()?.item(today));
+        }
+        Ok(items)
+    }
+
     pub(crate) async fn outstanding(
         &self,
         scope: Scope,
         today: Date,
         overdue: bool,
     ) -> Result<(Vec<Item>, u64), Error> {
-        let query = balances(scope, today, true, overdue);
+        let wanted = Balances {
+            unpaid: true,
+            overdue,
+            paid: false,
+        };
+        let query = balances(scope, today, wanted);
         let invoices = self.invoices();
         let mut cursor = invoices
             .find(query.clone())
@@ -270,7 +334,7 @@ impl Store {
 
     pub(crate) async fn record_payment(
         &self,
-        scope: Scope,
+        (scope, name): (Scope, Option<&str>),
         id: Uuid,
         input: RecordPayment,
     ) -> Result<PaymentResult, Error> {
@@ -292,6 +356,7 @@ impl Store {
             entry: Payment {
                 payment: input,
                 recorded_by: scope.actor,
+                recorded_by_name: name.map(str::to_owned),
                 recorded_at: after_timestamp(now)?,
                 remaining,
             },
@@ -320,10 +385,11 @@ impl Store {
 
     pub(crate) async fn issue(
         &self,
-        scope: Scope,
+        (scope, name): (Scope, Option<&str>),
         order: Uuid,
         input: &Issue,
         profile: Option<u32>,
+        article_vat: &HashMap<String, Decimal>,
     ) -> Result<ResultOfIssue, Error> {
         let numbers = self.db.collection::<Sequence>("invoice_sequences");
         numbers
@@ -341,9 +407,16 @@ impl Store {
             .start_transaction()
             .read_concern(ReadConcern::snapshot())
             .write_concern(WriteConcern::majority())
-            .and_run((self, input, &numbers), |session, context| {
-                let (store, input, numbers) = *context;
-                Box::pin(store.issue_once(session, scope, order, input, profile, numbers))
+            .and_run((self, input, &numbers, article_vat), |session, context| {
+                let (store, input, numbers, article_vat) = *context;
+                Box::pin(store.issue_once(
+                    session,
+                    (scope, name),
+                    (order, input),
+                    profile,
+                    article_vat,
+                    numbers,
+                ))
             })
             .await;
         match result {
@@ -360,10 +433,10 @@ impl Store {
     async fn issue_once(
         &self,
         session: &mut ClientSession,
-        scope: Scope,
-        id: Uuid,
-        input: &Issue,
+        (scope, name): (Scope, Option<&str>),
+        (id, input): (Uuid, &Issue),
         profile: Option<u32>,
+        article_vat: &HashMap<String, Decimal>,
         numbers: &Collection<Sequence>,
     ) -> Result<ResultOfIssue, Error> {
         let invoices = self.invoices();
@@ -401,6 +474,7 @@ impl Store {
             offer: draft.offer(),
             shipments: &order.shipments,
             billed: &order.billed_shipments,
+            article_vat,
         };
         let Some(mut invoice) = billing.issue(
             input,
@@ -427,6 +501,7 @@ impl Store {
             .await?
             .ok_or_else(|| Error::custom("Invoice sequence unavailable"))?;
         invoice.invoice_number = format!("INV-{:08}", number.last);
+        invoice.issued_by_name = name.map(str::to_owned);
         let saved = SavedInvoice {
             tenant_id: scope.tenant.to_string(),
             organization_id: scope.organization.to_string(),
