@@ -233,6 +233,28 @@ def service_history(record, component, replacement):
     assert inventory(path, fit, subject=technician)[0] == 201
     assert matching(replacement, True) == [record] and matching(replacement, False) == []
     assert inventory(search, record, subject=technician)[2]["rows"][0]["instance_id"] == record["instance_id"]
+    # A numbered cabinet with a numbered drive inside replaces the loose part; later the drive is swapped.
+    drive = {**replacement, "serial_number": "DRV-0017"}
+    cabinet = {**component, "quantity": each(1), "serial_number": "CAB-0001", "components": [drive]}
+    fit = command(expected_revision=4, reason="Fit drive cabinet", kind="retrofit",
+                  removed=[replacement], installed=[cabinet])
+    assert inventory(path, fit, subject=technician)[0] == 201
+    shell = {key: value for key, value in cabinet.items() if key != "components"}
+    today = datetime.now(timezone.utc).date().isoformat()
+    swap = command(expected_revision=5, reason="Drive failed", kind="part_replaced", performed_on=today,
+                   removed=[shell], installed=[{**shell, "components": [{**drive, "serial_number": "DRV-0042"}]}])
+    assert inventory(path, {**swap, "installed": []}, subject=technician)[0] == 422
+    status, _, entry = inventory(path, swap, subject=technician)
+    assert status == 201 and entry["command"]["kind"] == "part_replaced", entry
+    assert entry["command"]["removed"] == [shell] and entry["command"]["performed_on"] == today, entry
+    rows = inventory(read, {**record, "current": True}, subject=SHIPPER)[2]["rows"]
+    assert rows == [shell, {**drive, "serial_number": "DRV-0042", "within_serial_number": "CAB-0001"}], rows
+    # Where-used finds the machine through the cabinet, in its current state only.
+    assert matching(replacement, True) == [record] and matching(replacement, False) == []
+    query = urlencode({"contains_article_id": replacement["article_id"], "current": "true"})
+    status, _, found = inventory(f"/v1/inventory/instances?{query}", subject=technician)
+    assert status == 200 and [unit["instance_id"] for unit in found["items"]] == [record["instance_id"]], found
+    assert found["total"] == 1, found
 
 
 def main():

@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
-use erp4us_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table};
+use erp4us_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table, canonical};
 use erp4us_identity::Scope;
 use mongodb::{
     Database, IndexModel,
@@ -39,6 +39,7 @@ pub(super) async fn indexes(db: &Database) -> Result<()> {
             by("articleVersion.versionId"),
             by("components.article_id"),
             by("components.version_id"),
+            by("components.components.article_id"),
             IndexModel::builder()
                 .keys(doc! {"instanceId": 1})
                 .options(IndexOptions::builder().unique(true).sparse(true).build())
@@ -166,7 +167,7 @@ pub(crate) fn spec() -> Spec {
             Param::new("instance_id", ParamType::Id, "Unit from an installed part"),
             Param::new("customer_id", ParamType::Id, "Customer"),
             Param::new("version_id", ParamType::Id, "Shipped version"),
-            Param::new("contains_article_id", ParamType::Id, "Installed article"),
+            Param::new("contains_article_id", ParamType::Id, "Installed article, also inside a numbered part"),
             Param::new("contains_version_id", ParamType::Id, "Installed version"),
             Param::new("current", ParamType::Boolean, "Match parts after service changes"),
             Param::new("limit", ParamType::Integer, "Newest deliveries first").maximum(50),
@@ -234,7 +235,14 @@ async fn find(
         filter = Document::new();
     }
     if !installed.is_empty() {
-        filter.insert("components", doc! {"$elemMatch": installed});
+        // Directly or inside a numbered part one level down.
+        filter.insert(
+            "$or",
+            vec![
+                doc! {"components": {"$elemMatch": installed.clone()}},
+                doc! {"components.components": {"$elemMatch": installed}},
+            ],
+        );
     }
     let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(25);
     // Count and page the same matches; never limit the candidate units before
@@ -335,30 +343,59 @@ pub(super) fn routes(router: Router<Inventory>) -> Router<Inventory> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lookup {
-    serial_number: String,
+    #[serde(default)]
+    serial_number: Option<String>,
     #[serde(default)]
     sku: Option<String>,
+    #[serde(default)]
+    contains_article_id: Option<String>,
+    #[serde(default)]
+    contains_version_id: Option<String>,
+    #[serde(default)]
+    current: Option<bool>,
 }
 
 #[derive(Serialize)]
 struct Found {
     items: Vec<Map<String, Value>>,
+    total: u64,
 }
 
-/// Delivered units with exactly this serial number, optionally of one SKU.
+/// Delivered units with exactly this serial number, or containing an article or
+/// version (where-used), optionally of one SKU.
 async fn lookup(
     State(state): State<Inventory>,
     headers: HeaderMap,
     Query(query): Query<Lookup>,
 ) -> std::result::Result<Json<Found>, StatusCode> {
     let scope = authorize(&state.auth, &headers, READ)?;
-    let serial = super::serial_number(&query.serial_number)
-        .filter(|serial| *serial == query.serial_number)
-        .ok_or(StatusCode::BAD_REQUEST)?;
-    let mut args = Map::from_iter([
-        ("serial_number".into(), serial.into()),
-        ("limit".into(), 50.into()),
-    ]);
+    let mut args = Map::from_iter([("limit".into(), 50.into())]);
+    let contained = [
+        ("contains_article_id", &query.contains_article_id),
+        ("contains_version_id", &query.contains_version_id),
+    ];
+    let used = contained.iter().any(|(_, id)| id.is_some());
+    match &query.serial_number {
+        Some(number) if !used => {
+            let serial = super::serial_number(number)
+                .filter(|serial| serial == number)
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            args.insert("serial_number".into(), serial.into());
+        }
+        None if used => {
+            for (param, id) in contained {
+                if let Some(id) = id {
+                    canonical(id).ok_or(StatusCode::BAD_REQUEST)?;
+                    args.insert(param.into(), id.clone().into());
+                }
+            }
+            args.insert("current".into(), query.current.unwrap_or(false).into());
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+    if query.current.is_some() && !used {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if let Some(sku) = query.sku {
         let valid = (1..=32).contains(&sku.len())
             && sku
@@ -369,9 +406,10 @@ async fn lookup(
         }
         args.insert("sku".into(), sku.into());
     }
-    let (items, _) = tokio::time::timeout(Duration::from_secs(8), find(&state.db, scope, &args))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(Found { items }))
+    let (items, total) =
+        tokio::time::timeout(Duration::from_secs(8), find(&state.db, scope, &args))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(Found { items, total }))
 }

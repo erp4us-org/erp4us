@@ -63,10 +63,53 @@ struct Command {
     command_id: String,
     expected_revision: u32,
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<Kind>,
+    /// The day the work was done, when it differs from the day it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    performed_on: Option<String>,
     #[serde(default)]
     removed: Vec<Component>,
     #[serde(default)]
     installed: Vec<Component>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Maintenance,
+    Repair,
+    PartReplaced,
+    Retrofit,
+    Inspection,
+}
+
+impl Command {
+    /// Checks that need no storage: text, date and the shape of a replacement.
+    fn valid(&self, instance: &str, today: time::Date) -> bool {
+        let replaced = !self.removed.is_empty() && !self.installed.is_empty();
+        canonical(&self.command_id).is_some()
+            && !self.reason.trim().is_empty()
+            && self.reason.chars().count() <= 500
+            && !self.reason.chars().any(char::is_control)
+            && self.removed.len() + self.installed.len() <= components::MAX
+            && (self.kind != Some(Kind::PartReplaced) || replaced)
+            && self.performed_on.as_deref().is_none_or(|day| {
+                crate::consumer::valid_date(day) && day <= iso(today.next_day()).as_str()
+            })
+            && !self
+                .installed
+                .iter()
+                .flat_map(|p| std::iter::once(p).chain(&p.components))
+                .any(|p| p.instance_id.as_deref() == Some(instance))
+    }
+}
+
+/// Tomorrow is accepted so a late entry from a timezone ahead of UTC still fits.
+fn iso(day: Option<time::Date>) -> String {
+    day.map_or_else(String::new, |d| {
+        format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -200,21 +243,14 @@ async fn history(
 }
 
 fn apply(mut parts: Vec<Component>, command: &Command) -> Result<Vec<Component>, StatusCode> {
-    let same = |a: &Component, b: &Component| {
-        a.article_id == b.article_id
-            && a.version_id == b.version_id
-            && a.instance_id == b.instance_id
-            && a.quantity.unit == b.quantity.unit
-    };
     for remove in &command.removed {
         if !remove.quantity.value.is_positive()
-            || (remove.instance_id.is_some()
-                && crate::values::counted(&remove.quantity, 1) != Some(1))
+            || (remove.numbered() && crate::values::counted(&remove.quantity, 1) != Some(1))
         {
             return Err(INVALID);
         }
         let mut left = remove.quantity.value;
-        for part in parts.iter_mut().filter(|part| same(part, remove)) {
+        for part in parts.iter_mut().filter(|part| part.same(remove)) {
             let take = left.min(part.quantity.value);
             left = left.checked_sub(&take).map_err(|_| INVALID)?;
             part.quantity.value = part
@@ -229,11 +265,20 @@ fn apply(mut parts: Vec<Component>, command: &Command) -> Result<Vec<Component>,
         parts.retain(|part| !part.quantity.value.is_zero());
     }
     for add in &command.installed {
-        if add.instance_id.is_some() && parts.iter().any(|part| part.instance_id == add.instance_id)
+        let taken = |part: &Component| {
+            (add.instance_id.is_some() && part.instance_id == add.instance_id)
+                || (add.serial_number.is_some()
+                    && part.serial_number == add.serial_number
+                    && part.article_id == add.article_id)
+        };
+        if parts
+            .iter()
+            .flat_map(|p| std::iter::once(p).chain(&p.components))
+            .any(taken)
         {
             return Err(CONFLICT);
         }
-        if let Some(part) = parts.iter_mut().find(|p| same(p, add)) {
+        if let Some(part) = parts.iter_mut().find(|p| p.same(add)) {
             part.quantity = part
                 .quantity
                 .checked_add(&add.quantity)
@@ -242,9 +287,7 @@ fn apply(mut parts: Vec<Component>, command: &Command) -> Result<Vec<Component>,
             parts.push(add.clone());
         }
     }
-    if parts.len() > components::MAX {
-        return Err(INVALID);
-    }
+    components::flatten(&parts.iter().collect::<Vec<_>>())?;
     Ok(parts)
 }
 
@@ -285,16 +328,7 @@ async fn record(
         return Err(StatusCode::FORBIDDEN);
     }
     let Json(command) = body.map_err(|e| e.status())?;
-    if canonical(&command.command_id).is_none()
-        || command.reason.trim().is_empty()
-        || command.reason.chars().count() > 500
-        || command.reason.chars().any(char::is_control)
-        || command.removed.len() + command.installed.len() > components::MAX
-        || command
-            .installed
-            .iter()
-            .any(|p| p.instance_id.as_ref() == Some(&id))
-    {
+    if !command.valid(&id, time::OffsetDateTime::now_utc().date()) {
         return Err(INVALID);
     }
     let db = &state.db;
@@ -340,4 +374,63 @@ async fn record(
     })
     .await
     .map_err(|_| UNAVAILABLE)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const A: &str = "0b5b7f39-8c1e-4f43-9a0e-3c2f1a6b9d01";
+    const V1: &str = "0b5b7f39-8c1e-4f43-9a0e-3c2f1a6b9d02";
+    const V2: &str = "0b5b7f39-8c1e-4f43-9a0e-3c2f1a6b9d03";
+
+    fn part(version: &str, serial: &str) -> serde_json::Value {
+        json!({"article_id": A, "version_id": version, "quantity": {"value": "1", "unit": "EA"},
+               "serial_number": serial})
+    }
+
+    fn command(fields: serde_json::Value) -> Command {
+        let mut body = json!({"command_id": A, "expected_revision": 0, "reason": "Visit"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn a_replacement_names_both_parts_and_a_past_day() {
+        let today = time::Date::from_calendar_date(2026, time::Month::December, 18).unwrap();
+        let swap = json!({"kind": "part_replaced", "removed": [part(V1, "D-17")],
+                          "installed": [part(V2, "D-42")]});
+        assert!(command(swap.clone()).valid(V1, today));
+        assert!(
+            !command(json!({"kind": "part_replaced", "removed": [part(V1, "D-17")]}))
+                .valid(V1, today)
+        );
+        assert!(
+            command(json!({"kind": "maintenance", "performed_on": "2026-12-19"})).valid(V1, today)
+        );
+        for day in ["2026-12-20", "2026-02-30", "18.12.2026"] {
+            assert!(
+                !command(json!({"performed_on": day})).valid(V1, today),
+                "{day}"
+            );
+        }
+        let cabinet = json!({"article_id": V2, "version_id": V2, "quantity": {"value": "1", "unit": "EA"},
+                             "serial_number": "C-1", "components": [part(V1, "D-17")]});
+        let delivered: Vec<Component> = serde_json::from_value(json!([cabinet])).unwrap();
+        // The drive inside the cabinet keeps its number: a second D-17 is a conflict.
+        let again = command(json!({"installed": [part(V1, "D-17")]}));
+        assert_eq!(apply(delivered.clone(), &again), Err(CONFLICT));
+        let mut fresh = cabinet.clone();
+        fresh["components"] = json!([part(V2, "D-42")]);
+        let rebuilt = command(json!({"removed": [{"article_id": V2, "version_id": V2,
+            "quantity": {"value": "1", "unit": "EA"}, "serial_number": "C-1"}], "installed": [fresh]}));
+        let now = apply(delivered, &rebuilt).unwrap();
+        assert_eq!(now[0].components[0].serial_number.as_deref(), Some("D-42"));
+        let deeper = json!({"installed": [{"article_id": A, "version_id": V1,
+            "quantity": {"value": "1", "unit": "EA"}, "serial_number": "X", "components": [now[0].clone()]}]});
+        assert_eq!(apply(vec![], &command(deeper)), Err(INVALID));
+    }
 }

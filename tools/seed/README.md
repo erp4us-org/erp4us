@@ -22,7 +22,8 @@ With Procurement as well (`demo_history.py`):
   shipped, shipped, invoiced and paid, invoiced and partly paid, invoiced in part.
 - **Purchase orders:** draft, issued and unconfirmed, confirmed, overdue, partly received and received.
 - **Shipments:** five delivery notes; machines with serial numbers PS-<year>-0001 to 0003 as delivered
-  units, the first with a service entry.
+  units. The first has a retrofit entry; the other two contain a numbered drive cabinet with a numbered
+  drive inside, and the second has an inspection and a drive replacement.
 - **Invoices:** final and partial; paid, partly paid and open, with payments.
 - **Documents** (with `--documents-url`): three machine drawings and a supplier quotation as PDFs.
 
