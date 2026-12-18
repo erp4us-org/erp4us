@@ -2,7 +2,7 @@ use crate::{
     delivery::{self, OrderCancelled, OrderChanged, OrderConfirmed, Outgoing},
     domain::{
         Actor, CancelOrder, ChangeOrder, CreateDraft, Draft, LegacyCreateDraft, Line, OrderView,
-        ReduceOrder, Rejected, ServiceDone, Shipment, ShipmentTerms, Status, stored,
+        Product, ReduceOrder, Rejected, ServiceDone, Shipment, ShipmentTerms, Status, stored,
     },
 };
 use erp4us_identity::Scope;
@@ -450,6 +450,8 @@ pub(crate) enum OrderMutation<'a> {
     Change {
         input: &'a ChangeOrder,
         priced: &'a [Line],
+        /// The catalog articles of kept lines whose quantity changes.
+        current: &'a [Product],
     },
     Cancel(&'a CancelOrder),
     Reduce(&'a ReduceOrder),
@@ -509,7 +511,11 @@ impl OrderMutation<'_> {
             name: actor_name.map(str::to_owned),
         };
         match self {
-            Self::Change { input, priced } => order.changed(input, priced, at.date(), timestamp),
+            Self::Change {
+                input,
+                priced,
+                current,
+            } => order.changed_at(input, priced, current, at.date(), timestamp),
             Self::Cancel(input) => order.cancel(input, actor, timestamp),
             Self::Reduce(input) => order.reduced(input, shipments, services_done, actor, timestamp),
         }

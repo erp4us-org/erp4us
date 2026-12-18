@@ -350,22 +350,29 @@ impl Line {
             .iter()
             .find(|product| product.is(&input.sku, input.product_revision.as_deref()))
             .ok_or(OfferError::UnknownArticle)?;
+        let (price, from) = match &input.unit_price {
+            Some(price) => (price.clone(), None),
+            None => product.price_for(&input.quantity),
+        };
         let mut line = Self::new(
             id,
             input.sku.clone(),
             input.product_revision.clone(),
             product.name.clone(),
             input.quantity.clone(),
-            input.unit_price.as_ref().unwrap_or(&product.price).clone(),
+            price,
             input.discount_percent,
         )?;
         line.article_version.clone_from(&product.article_version);
+        line.price_break_from = from;
+        line.manual_price = input.unit_price.is_some();
         Ok(line)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::PriceBreak;
     use super::*;
     use serde_json::json;
 
@@ -565,6 +572,79 @@ mod tests {
         assert_eq!(view["lines"][5]["unit_price"]["per"]["value"], "50");
         let stored: Offer = serde_json::from_value(view.clone()).unwrap();
         assert_eq!(serde_json::to_value(stored).unwrap(), view);
+    }
+
+    #[test]
+    fn a_catalog_line_takes_the_quantity_break_it_reaches() {
+        let price = |amount: &str| -> UnitPrice {
+            serde_json::from_value(json!({"amount": amount, "currency": "EUR",
+                                          "per": {"value": "1", "unit": "EA"}}))
+            .unwrap()
+        };
+        let step = |from: &str, amount: &str| PriceBreak {
+            from: each(from).unwrap(),
+            price: price(amount),
+        };
+        // A break in another currency, and every break after it, is not used.
+        let mut dollars = step("500", "8");
+        dollars.price.currency = "USD".parse().unwrap();
+        let sensor = Product::article("NM-SENSOR".into(), "Sensor".into(), price("11.2"), false)
+            .unwrap()
+            .with_breaks(vec![
+                step("10", "10.5"),
+                step("50", "9.8"),
+                dollars,
+                step("1000", "7"),
+            ]);
+        let line = |quantity: &str, manual: Option<&str>| {
+            let mut input =
+                json!({"sku": "NM-SENSOR", "quantity": {"value": quantity, "unit": "EA"}});
+            if let Some(amount) = manual {
+                input["unit_price"] = serde_json::to_value(price(amount)).unwrap();
+            }
+            let input: LineInput = serde_json::from_value(input).unwrap();
+            serde_json::to_value(
+                Line::quoted(Uuid::nil(), &input, std::slice::from_ref(&sensor)).unwrap(),
+            )
+            .unwrap()
+        };
+        let single = line("9", None);
+        assert_eq!(single["unit_price"]["amount"], "11.2");
+        assert!(single.get("price_break_from").is_none() && single.get("manual_price").is_none());
+        let forty = line("40", None);
+        assert_eq!(forty["unit_price"]["amount"], "10.5");
+        assert_eq!(
+            forty["price_break_from"],
+            json!({"value": "10", "unit": "EA"})
+        );
+        assert_eq!(forty["net"]["amount"], "420.00");
+        assert_eq!(line("1000", None)["unit_price"]["amount"], "9.8");
+        let manual = line("40", Some("10"));
+        assert_eq!(manual["unit_price"]["amount"], "10");
+        assert_eq!(manual["manual_price"], true);
+        assert!(manual.get("price_break_from").is_none());
+
+        // A changed quantity moves a catalog line to its break; a manual price stays.
+        let stored: Line = serde_json::from_value(forty).unwrap();
+        let more = stored
+            .requantified(each("60").unwrap(), Some(&sensor))
+            .unwrap();
+        assert_eq!(more.unit_price().amount.to_string(), "9.8");
+        let fewer = stored
+            .requantified(each("5").unwrap(), Some(&sensor))
+            .unwrap();
+        assert_eq!(fewer.unit_price().amount.to_string(), "11.2");
+        assert!(
+            serde_json::to_value(&fewer)
+                .unwrap()
+                .get("price_break_from")
+                .is_none()
+        );
+        let manual: Line = serde_json::from_value(manual).unwrap();
+        let kept = manual
+            .requantified(each("60").unwrap(), Some(&sensor))
+            .unwrap();
+        assert_eq!(kept.unit_price().amount.to_string(), "10");
     }
 
     #[test]

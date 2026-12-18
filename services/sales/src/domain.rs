@@ -313,9 +313,16 @@ pub(crate) struct ArticleVersion {
     pub label: String,
 }
 
+/// A Master Data quantity break of a sales price: from `from` on, `price` applies.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct PriceBreak {
+    pub from: Quantity,
+    pub price: UnitPrice,
+}
+
 /// A sellable article with its current sales price: a Manufacturing product revision, or a
 /// Master Data article sold as it is (no product revision). A Master Data service is sold per
-/// hour; everything else per EA.
+/// hour; everything else per EA. A Master Data article may add quantity breaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Product {
     pub sku: String,
@@ -323,6 +330,7 @@ pub(crate) struct Product {
     pub article_version: Option<ArticleVersion>,
     name: String,
     price: UnitPrice,
+    breaks: Vec<PriceBreak>,
 }
 
 impl Product {
@@ -340,6 +348,7 @@ impl Product {
             article_version: None,
             name,
             price: price_per_each(price_eur)?,
+            breaks: Vec::new(),
         })
     }
 
@@ -359,7 +368,48 @@ impl Product {
             article_version: None,
             name,
             price,
+            breaks: Vec::new(),
         })
+    }
+
+    /// The article with its quantity breaks. A break Sales cannot use (another currency or
+    /// unit, not above the one before) is left out, and so is every break after it.
+    pub(crate) fn with_breaks(mut self, breaks: Vec<PriceBreak>) -> Self {
+        let unit = self.price.per.unit.clone();
+        let mut previous = Quantity::new(Decimal::new(1, 0).unwrap_or(self.price.per.value), unit);
+        self.breaks = breaks
+            .into_iter()
+            .take_while(|step| {
+                let usable = offer::valid_price(&step.price)
+                    && step.price.currency == self.price.currency
+                    && step.price.per.unit == previous.unit
+                    && step.from.unit == previous.unit
+                    && step.from.value.cmp(&previous.value).is_gt();
+                if usable {
+                    previous = step.from.clone();
+                }
+                usable
+            })
+            .collect();
+        self
+    }
+
+    pub(crate) fn has_breaks(&self) -> bool {
+        !self.breaks.is_empty()
+    }
+
+    /// The price for `quantity`: that of the highest break it reaches, with the break's start,
+    /// else the single price.
+    pub(crate) fn price_for(&self, quantity: &Quantity) -> (UnitPrice, Option<Quantity>) {
+        self.breaks
+            .iter()
+            .rev()
+            .find(|step| {
+                step.from.unit == quantity.unit && step.from.value.cmp(&quantity.value).is_le()
+            })
+            .map_or((self.price.clone(), None), |step| {
+                (step.price.clone(), Some(step.from.clone()))
+            })
     }
 
     /// Whether this is the article a line names: same SKU and the same product revision, or no
@@ -387,6 +437,12 @@ pub(crate) struct Line {
     net: Money,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shipment_terms: Option<ShipmentTerms>,
+    /// Where the catalog price came from a quantity break: the quantity the break starts at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    price_break_from: Option<Quantity>,
+    /// The price was entered for this line instead of taken from the catalog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual_price: bool,
 }
 
 /// A stored line from before Sales used exact values.
@@ -576,22 +632,54 @@ impl Line {
             discount_percent,
             net,
             shipment_terms: None,
+            price_break_from: None,
+            manual_price: false,
         })
     }
 
     pub(crate) fn priced(product: Product, quantity: Quantity) -> Option<Self> {
+        let (price, from) = product.price_for(&quantity);
         let mut line = Self::new(
             Uuid::new_v4(),
             product.sku,
             product.revision,
             product.name,
             quantity,
-            product.price,
+            price,
             None,
         )
         .ok()?;
         line.article_version = product.article_version;
+        line.price_break_from = from;
         Some(line)
+    }
+
+    /// The same line with another quantity. A catalog-priced line takes the price of the
+    /// article's quantity break for it when `current` (the article now) has breaks or the line
+    /// was priced from one; otherwise, and for a manual price, price and discount stay.
+    pub(crate) fn requantified(
+        &self,
+        quantity: Quantity,
+        current: Option<&Product>,
+    ) -> Result<Self, ValueError> {
+        let current = current.filter(|product| {
+            !self.manual_price
+                && product.is(&self.sku, self.product_revision.as_deref())
+                && (product.has_breaks() || self.price_break_from.is_some())
+                && quantity != self.quantity
+        });
+        let Some(product) = current else {
+            return self.with_quantity(quantity);
+        };
+        let (unit_price, from) = product.price_for(&quantity);
+        let net = offer::net(&quantity, &unit_price, self.discount_percent.as_ref())?;
+        Ok(Self {
+            quantity,
+            unit_price,
+            net,
+            price_break_from: from,
+            ..self.clone()
+        })
     }
 
     /// The same line with another quantity; price and discount stay.
@@ -627,6 +715,11 @@ impl Line {
 
     pub(crate) fn unit_price(&self) -> &UnitPrice {
         &self.unit_price
+    }
+
+    /// The price was entered for this line, not taken from the catalog.
+    pub(crate) fn manual_price(&self) -> bool {
+        self.manual_price
     }
 
     pub(crate) fn discount_percent(&self) -> Option<&Decimal> {

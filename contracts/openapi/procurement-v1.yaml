@@ -1094,7 +1094,9 @@ paths:
         Requires procurement.purchase-order.read, inventory.reservation.read,
         master-data.article.read and master-data.partner.read. Groups the missing parts by
         each article's preferred supplier in Master Data into one proposed purchase order per
-        supplier and currency, priced with the article's purchase_price. The SKU of the order
+        supplier and currency, priced with the article's purchase_price or the purchase quantity
+        break the missing quantity reaches (price_break_from, with a cheaper_break hint when a
+        higher break costs less overall). The SKU of the order
         line is what is bought; no bill of materials is exploded. expected_date is today (UTC)
         plus the longest lead time of the order. Missing parts that cannot be proposed are
         listed in unresolved with the reason, never dropped. A read; nothing is written.
@@ -3213,6 +3215,22 @@ components:
           minLength: 1
           maxLength: 64
         article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+        price_break_from:
+          description: >
+            The unit price came from the article's purchase quantity break starting at this quantity (#803),
+            kept as proposed. Absent for the single price, a stated price and text lines; cleared when a
+            supplier confirmation changes the line's quantity or price.
+          $ref: '#/components/schemas/CountQuantity'
+        cheaper_break:
+          description: >
+            A hint: buying the quantity of a higher break at its price costs less overall than this line
+            (from 50 EA at 9.80 instead of 45 EA at 11.20). The lowest such net; absent when none is cheaper.
+          type: object
+          required: [from, unit_price, net]
+          properties:
+            from: { $ref: '#/components/schemas/CountQuantity' }
+            unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
+            net: { $ref: '../schemas/business-values-v1.json#/$defs/Money' }
     OrderedArticleVersion:
       description: >
         The article version the line orders: the article's current released version in Master Data when the

@@ -8,7 +8,7 @@ dates count from the day of the run.
 
 With Master Data only: the company profile, 56 customers, 26 suppliers and 4 partners that are both,
 40 machines, 160 spare parts, 400 bought-in parts and 3 services, each with sales and purchase price and,
-for parts, a preferred supplier. With Inventory: opening stock in one warehouse. With Sales: two open
+for parts, a preferred supplier; six spare parts also have quantity breaks on both prices. With Inventory: opening stock in one warehouse. With Sales: two open
 quotations.
 
 With Procurement as well (`demo_history.py`):

@@ -61,25 +61,53 @@ async fn change(
     if id.is_nil() || !input.well_formed() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    // New lines are priced from the catalog before the transaction; the order is read again
-    // inside it.
+    // New lines are priced from the catalog before the transaction, and so are the Master
+    // Data articles of kept catalog-priced lines whose quantity changes (quantity breaks); the
+    // order is read again inside it.
     let new_lines = input.new_lines();
-    let priced = if new_lines.is_empty() {
-        Vec::new()
+    let kept = input
+        .lines
+        .iter()
+        .flatten()
+        .filter_map(|line| Some((line.id?, &line.quantity)));
+    let (priced, current) = if new_lines.is_empty() && kept.clone().next().is_none() {
+        (Vec::new(), Vec::new())
     } else {
-        if app.orders.get(scope, id).await.map_err(storage)?.is_none() {
+        let Some(saved) = app.orders.get(scope, id).await.map_err(storage)? else {
             return Err(StatusCode::NOT_FOUND);
-        }
+        };
+        let requantified: Vec<String> = kept
+            .filter_map(|(id, quantity)| {
+                let line = saved
+                    .draft
+                    .offer()
+                    .lines()
+                    .iter()
+                    .find(|line| line.id == id)?;
+                (line.quantity() != quantity
+                    && !line.manual_price()
+                    && line.product_revision().is_none())
+                .then(|| line.sku().to_owned())
+            })
+            .collect();
         let wanted: Vec<catalog::Wanted> = new_lines
             .iter()
             .map(|line| (line.sku.as_str(), line.product_revision.as_deref()))
+            .chain(requantified.iter().map(|sku| (sku.as_str(), None)))
             .collect();
-        let products = catalog::products(&headers, scope, &wanted).await?;
-        price_new_lines(&new_lines, &products).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?
+        if wanted.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let products = catalog::products(&headers, scope, &wanted).await?;
+            let priced = price_new_lines(&new_lines, &products)
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+            (priced, products)
+        }
     };
     let command = OrderMutation::Change {
         input: &input,
         priced: &priced,
+        current: &current,
     };
     let trace = traceparent(&headers).map(str::to_owned);
     reply(

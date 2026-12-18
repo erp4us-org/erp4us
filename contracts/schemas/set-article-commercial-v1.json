@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Set Article commercial facts v1",
-  "description": "Replaces the commercial facts of an Article. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null clears it; an omitted serial_numbered or vat_percent is kept and a null vat_percent resets it to 19.",
+  "description": "Replaces the commercial facts of an Article. Omitted prices or supplier are cleared; an omitted minimum_stock is kept and null clears it; an omitted serial_numbered, vat_percent or price break list is kept and a null vat_percent resets it to 19.",
   "type": "object",
   "required": ["expected_revision", "kind"],
   "additionalProperties": false,
@@ -10,6 +10,8 @@
     "kind": { "$ref": "article-commercial-v1.json#/properties/kind" },
     "sales_price": { "$ref": "article-commercial-v1.json#/$defs/Price" },
     "purchase_price": { "$ref": "article-commercial-v1.json#/$defs/Price" },
+    "sales_price_breaks": { "description": "Omitted keeps the stored breaks while sales_price is set (they are cleared with it); [] or null clears them.", "oneOf": [{ "$ref": "article-commercial-v1.json#/$defs/PriceBreaks" }, { "type": "null" }] },
+    "purchase_price_breaks": { "description": "Like sales_price_breaks, for purchase_price.", "oneOf": [{ "$ref": "article-commercial-v1.json#/$defs/PriceBreaks" }, { "type": "null" }] },
     "preferred_supplier": { "$ref": "article-commercial-v1.json#/properties/preferred_supplier" },
     "minimum_stock": { "oneOf": [{ "$ref": "article-commercial-v1.json#/$defs/MinimumStock" }, { "type": "null" }] },
     "serial_numbered": { "description": "Omitted keeps the stored value.", "type": "boolean" },

@@ -1,10 +1,11 @@
 //! Changing or cancelling an order before anything ships. A change names the complete new
-//! line set: kept lines by ID with a new quantity (price and discount stay), new lines by
+//! line set: kept lines by ID with a new quantity (price and discount stay; a catalog price
+//! moves to the article's matching quantity break), new lines by
 //! article like a quotation line. Lines not named are removed. The document discount stays and
 //! the totals are computed again. Once something shipped, only the open rest can be cancelled:
 //! a line shrinks down to what shipped, never below.
 use super::{
-    Cancellation, Draft, Line, LineInput, MAX_LINES, Shipment, Status,
+    Cancellation, Draft, Line, LineInput, MAX_LINES, Product, Shipment, Status,
     offer::OfferError,
     parse_date,
     shipment::{ServiceDone, shipped},
@@ -307,10 +308,25 @@ impl Draft {
     }
 
     /// The order after `change`. `priced` holds the change's new lines, priced, in order.
+    #[cfg(test)]
     pub(crate) fn changed(
         &self,
         change: &ChangeOrder,
         priced: &[Line],
+        today: Date,
+        at: String,
+    ) -> Result<Self, Rejected> {
+        self.changed_at(change, priced, &[], today, at)
+    }
+
+    /// The order after `change`. `priced` holds the change's new lines, priced, in order;
+    /// `current` the articles of kept lines as the catalog sells them now, so a kept line whose
+    /// quantity changes takes the matching quantity break.
+    pub(crate) fn changed_at(
+        &self,
+        change: &ChangeOrder,
+        priced: &[Line],
+        current: &[Product],
         today: Date,
         at: String,
     ) -> Result<Self, Rejected> {
@@ -327,7 +343,7 @@ impl Draft {
         if let Some(lines) = &change.lines {
             order.offer = self
                 .offer
-                .with_lines(self.lines_after(lines, priced)?)
+                .with_lines(self.lines_after(lines, priced, current)?)
                 .map_err(|_| Rejected::Invalid)?;
         }
         order.revision = self.revision.checked_add(1).ok_or(Rejected::Invalid)?;
@@ -335,7 +351,12 @@ impl Draft {
         Ok(order)
     }
 
-    fn lines_after(&self, wanted: &[ChangeLine], priced: &[Line]) -> Result<Vec<Line>, Rejected> {
+    fn lines_after(
+        &self,
+        wanted: &[ChangeLine],
+        priced: &[Line],
+        current: &[Product],
+    ) -> Result<Vec<Line>, Rejected> {
         if !(1..=MAX_LINES).contains(&wanted.len()) {
             return Err(Rejected::Invalid);
         }
@@ -352,12 +373,17 @@ impl Draft {
                         return Err(Rejected::Invalid);
                     }
                     kept.push(id);
-                    self.offer
+                    let saved = self
+                        .offer
                         .lines()
                         .iter()
                         .find(|saved| saved.id == id)
-                        .ok_or(Rejected::Invalid)?
-                        .with_quantity(line.quantity.clone())
+                        .ok_or(Rejected::Invalid)?;
+                    let product = current
+                        .iter()
+                        .find(|product| product.is(saved.sku(), saved.product_revision()));
+                    saved
+                        .requantified(line.quantity.clone(), product)
                         .map_err(|_| Rejected::Invalid)?
                 }
                 None => new_lines.next().cloned().ok_or(Rejected::Invalid)?,

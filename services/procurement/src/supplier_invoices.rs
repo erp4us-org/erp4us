@@ -664,6 +664,8 @@ mod tests {
                     lead_time_days: 5,
                     supplier_article_number: None,
                     article_version: None,
+                    price_break_from: None,
+                    cheaper_break: None,
                 },
                 received: Pieces(*received),
             })

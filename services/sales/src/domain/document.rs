@@ -370,6 +370,8 @@ pub(crate) fn render_invoice(invoice: &Invoice, letterhead: Option<&Letterhead>)
             discount_percent: item.discount_percent,
             net: item.net,
             shipment_terms: None,
+            price_break_from: None,
+            manual_price: false,
         };
         let mut detail = format!("VAT {}", percent(&item.vat_percent));
         if item.order_discount.minor_units() > 0 {

@@ -1189,6 +1189,18 @@ fn prices(row: &Map<String, Value>, english: bool) -> String {
     } else {
         text.push('.');
     }
+    for (key, english_label, german_label) in [
+        ("purchase_price_breaks", "Purchase", "Einkauf"),
+        ("sales_price_breaks", "Sales", "Verkauf"),
+    ] {
+        if let Some(breaks) = row.get(key).and_then(Value::as_str) {
+            text.push_str(&pick(
+                english,
+                format!(" {english_label} quantity breaks: {breaks}."),
+                format!(" Staffelpreise {german_label}: {breaks}."),
+            ));
+        }
+    }
     text
 }
 

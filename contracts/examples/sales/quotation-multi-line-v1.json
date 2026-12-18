@@ -69,7 +69,8 @@
           "name": "Synthetic frame kit",
           "quantity": { "value": "1", "unit": "EA" },
           "unit_price": { "amount": "0.105", "currency": "EUR", "per": { "value": "1", "unit": "EA" } },
-          "net": { "amount": "0.11", "currency": "EUR" }
+          "net": { "amount": "0.11", "currency": "EUR" },
+          "manual_price": true
         }
       ],
       "currency": "EUR",
