@@ -119,8 +119,23 @@ pub(super) async fn verify(
             wanted.entry(ordered.article_id).or_default().insert(id);
         }
     }
+    for (id, version) in resolve(headers, scope, wanted).await? {
+        if command.verified.insert(id, version).is_some() {
+            return Err(UNAVAILABLE);
+        }
+    }
+    Ok(())
+}
+
+/// Check version identities against the owning articles with the caller's grants.
+pub(crate) async fn resolve(
+    headers: &HeaderMap,
+    scope: Scope,
+    wanted: BTreeMap<Uuid, BTreeSet<Uuid>>,
+) -> Result<BTreeMap<Uuid, ArticleVersion>, StatusCode> {
+    let mut verified = BTreeMap::new();
     if wanted.is_empty() {
-        return Ok(());
+        return Ok(verified);
     }
     let bearer = headers
         .get(header::AUTHORIZATION)
@@ -148,15 +163,11 @@ pub(super) async fn verify(
         .try_collect::<Vec<_>>()
         .await?;
     for version in batches.into_iter().flatten() {
-        if command
-            .verified
-            .insert(version.version_id, version)
-            .is_some()
-        {
+        if verified.insert(version.version_id, version).is_some() {
             return Err(UNAVAILABLE);
         }
     }
-    Ok(())
+    Ok(verified)
 }
 
 #[cfg(test)]

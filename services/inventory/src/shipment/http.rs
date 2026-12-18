@@ -178,6 +178,8 @@ struct ShipLine {
 struct Assigned {
     serial_number: String,
     version_id: String,
+    #[serde(default)]
+    components: Vec<super::components::Component>,
 }
 
 #[derive(Deserialize)]
@@ -215,6 +217,11 @@ impl Ship {
                 .collect::<Option<Vec<_>>>()
                 .ok_or(StatusCode::BAD_REQUEST)?;
             lines.push(ShippedQuantity {
+                components: if line.serials.iter().all(|s| s.components.is_empty()) {
+                    Vec::new()
+                } else {
+                    line.serials.iter().map(|s| s.components.clone()).collect()
+                },
                 line_id,
                 quantity: counted(&line.quantity, MAX_PIECES).ok_or(StatusCode::BAD_REQUEST)?,
                 serial_numbers,
@@ -265,6 +272,15 @@ async fn ship(
         actor_name,
         serial_numbered,
     };
+    if command.lines.iter().any(|line| !line.components.is_empty()) {
+        authorize(&state.auth, &headers, "inventory.instance.read")?;
+        tokio::time::timeout(
+            DB_TIME,
+            super::components::verify_shipment(&state.db, &headers, &command),
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    }
     let (shipment, created) =
         match tokio::time::timeout(DB_TIME, super::ship(&state.db, &command)).await {
             Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
@@ -399,6 +415,7 @@ mod tests {
                 quantity: 2,
                 serial_numbers: Vec::new(),
                 version_ids: Vec::new(),
+                components: Vec::new(),
             }]
         );
         let numbered = |serials: serde_json::Value| {

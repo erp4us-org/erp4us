@@ -381,9 +381,30 @@ def main():
     second_id = str(uuid4())
     status, _, problem = ship(order["id"], [(machine_line, 1)], serials={machine_line: [first_serial]})
     assert status == 409 and first_serial in problem["detail"], (status, problem)
-    status, _, second = ship(order["id"], [(machine_line, 1)], shipment_id=second_id,
-                             serials={machine_line: [second_serial]})
+    # Only the second unit has a confirmed installation. The first shipment's
+    # spare parts and screws do not establish that they were installed.
+    screws_version = next(line["article_version"] for line in spare_po["lines"] if line["sku"] == SCREWS)
+    component = {"article_id": screws_version["article_id"], "version_id": screws_version["version_id"],
+                 "quantity": each(4)}
+    assignment = {"serial_number": second_serial, "version_id": actual["id"],
+                  "components": [{**component, "version_id": actual["id"]}]}
+    shipment = {"command_id": second_id,
+                "lines": [{"line_id": machine_line, "quantity": each(1), "serials": [assignment]}]}
+    shipments = f"/v1/inventory/sales-orders/{order['id']}/shipments"
+    assert inventory(shipments, shipment, subject=SHIPPER)[0] == 409
+    assignment["components"] = [component]
+    status, _, second = inventory(shipments, shipment, subject=SHIPPER)
     assert status == 201, (status, second)
+    assert inventory(shipments, shipment, subject=SHIPPER)[0] == 200
+    assignment["components"] = []
+    assert inventory(shipments, shipment, subject=SHIPPER)[0] == 409
+    installed = "/v1/assistant/tools/instance_components"
+    assert inventory(installed, {"instance_id": unit["instance_id"]}, subject=SHIPPER)[2]["rows"] == []
+    filters = {"contains_article_id": component["article_id"], "contains_version_id": component["version_id"]}
+    status, _, matching = inventory(instances, filters, subject=SHIPPER)
+    assert status == 200 and [row["serial_number"] for row in matching["rows"]] == [second_serial], matching
+    record = {"instance_id": matching["rows"][0]["instance_id"]}
+    assert inventory(installed, record, subject=SHIPPER)[2]["rows"] == [component]
     status, _, table = inventory(instances, {"customer_id": customer["id"]}, subject=SHIPPER)
     assert status == 200, table
     delivered = {row["serial_number"]: row["version_id"] for row in table["rows"]}
