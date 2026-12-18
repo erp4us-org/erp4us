@@ -23,7 +23,8 @@ RUN echo "Debian security refresh: ${SECURITY_REFRESH:-unset}" \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/master-data /usr/local/bin/master-data
 # The synthetic seed; `erpctl demo-data` copies it out and runs it against the owner APIs.
-COPY tools/seed/seed_master_data.py tools/seed/demo_history.py tools/seed/master_data_words.json /opt/erp4us/seed/
+COPY tools/seed/seed_master_data.py tools/seed/demo_history.py tools/seed/master_data_words.json \
+     tools/seed/master_data_words_de.json /opt/erp4us/seed/
 # GET /v1/version reports the build; publish passes both (erp4us-platform#307).
 ARG ERP4US_BUILD_COMMIT=
 ARG ERP4US_BUILD_DATE=

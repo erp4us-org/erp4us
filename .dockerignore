@@ -29,6 +29,7 @@
 !tools/seed/seed_master_data.py
 !tools/seed/demo_history.py
 !tools/seed/master_data_words.json
+!tools/seed/master_data_words_de.json
 !services/master-data/client/partner/Cargo.toml
 !services/master-data/client/partner/src/**
 !services/master-data/client/article/Cargo.toml

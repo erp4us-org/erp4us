@@ -5,12 +5,15 @@
 //! registry access users list   --tenant T --organization O
 //! registry access users add    --tenant T --organization O --email E --first-name F --last-name L [--role ID]... [--password-stdin]
 //! registry access users remove --tenant T --organization O --email E
+//! registry access users assign --tenant T --organization O --email E [--role ID]...
 //! registry access roles list   --tenant T --organization O
 //! registry access roles apply  --tenant T --organization O --name N [--permission ID]...
 //! registry access permissions list --tenant T --organization O
 //! ```
 //! `--password-stdin` reads the account's password from the first line of standard input and
 //! keeps it (no change at the first sign-in), for accounts an operator file defines.
+//! `users assign` gives an existing user exactly these roles in this company, for example in a
+//! second company of the same installation.
 //! `roles apply` creates the role with this name, or gives the existing one exactly these
 //! permissions; an unchanged role stays as it is.
 //! The result is one JSON document on standard output; a refusal is a problem document on
@@ -22,7 +25,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, io, sync::Arc};
 use uuid::Uuid;
 
-pub(crate) const USAGE: &str = "usage: registry access users list|add|remove | roles list|apply \
+pub(crate) const USAGE: &str = "usage: registry access users list|add|remove|assign | roles list|apply \
 | permissions list --tenant UUID --organization UUID [--email E --first-name F --last-name L \
 --role ID... --password-stdin] [--name N --permission ID...]";
 
@@ -32,6 +35,8 @@ pub(crate) enum Command {
     /// The roles, and whether the password comes from standard input.
     AddUser(Vec<String>, bool),
     RemoveUser,
+    /// The roles an existing user gets in this company.
+    AssignUser(Vec<String>),
     ListRoles,
     /// The role's permissions.
     ApplyRole(Vec<String>),
@@ -89,6 +94,7 @@ pub(crate) fn parse(words: &[String]) -> Option<Invocation> {
         ("users", "list") => Command::ListUsers,
         ("users", "add") => Command::AddUser(roles, password_stdin),
         ("users", "remove") => Command::RemoveUser,
+        ("users", "assign") => Command::AssignUser(roles),
         ("roles", "list") => Command::ListRoles,
         ("roles", "apply") => Command::ApplyRole(permissions),
         ("permissions", "list") => Command::ListPermissions,
@@ -110,7 +116,7 @@ pub(crate) fn parse(words: &[String]) -> Option<Invocation> {
     };
     let needs: &[&str] = match command {
         Command::AddUser(..) => &["email", "first-name", "last-name"],
-        Command::RemoveUser => &["email"],
+        Command::RemoveUser | Command::AssignUser(_) => &["email"],
         Command::ApplyRole(_) => &["name"],
         Command::ListUsers | Command::ListRoles | Command::ListPermissions => &[],
     };
@@ -163,6 +169,10 @@ pub(crate) async fn run(access: &Arc<Access>, invocation: Invocation) -> (Value,
                 let id = access.user_by_email(&option("email")).await?;
                 access.remove_user(scope, id).await?;
                 Ok(json!({ "removed": id }))
+            }
+            Command::AssignUser(roles) => {
+                let id = access.user_by_email(&option("email")).await?;
+                Ok(json!({ "user": access.set_roles(scope, id, &roles, None).await? }))
             }
         }
     }
@@ -277,6 +287,14 @@ mod tests {
             .command,
             Command::RemoveUser
         );
+        assert_eq!(
+            parse(&words(&format!(
+                "users assign {SCOPE} --email max@example.com --role sales"
+            )))
+            .unwrap()
+            .command,
+            Command::AssignUser(vec!["sales".into()])
+        );
     }
 
     #[test]
@@ -285,6 +303,8 @@ mod tests {
             "users list".to_owned(),
             format!("users add {SCOPE} --email max@example.com"),
             format!("users remove {SCOPE}"),
+            format!("users assign {SCOPE} --role sales"),
+            format!("users assign {SCOPE} --password-stdin --email max@example.com"),
             format!("users list {SCOPE} --password secret"),
             format!("users list {SCOPE} --tenant"),
             format!("roles add {SCOPE}"),
