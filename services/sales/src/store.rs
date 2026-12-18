@@ -343,6 +343,26 @@ impl SavedOrder {
         Ok(set)
     }
 
+    /// The delivery notes already billed on an invoice.
+    pub(crate) fn billed_shipments(&self) -> &[String] {
+        &self.billed_shipments
+    }
+
+    /// The Master Data articles on the named delivery notes that the command leaves unrated.
+    pub(crate) fn unrated_articles(&self, input: &crate::domain::invoice::Issue) -> Vec<String> {
+        let mut skus: Vec<String> = self
+            .shipments
+            .iter()
+            .filter(|shipment| input.shipment_ids.contains(&shipment.shipment_id))
+            .flat_map(|shipment| &shipment.lines)
+            .filter(|line| line.product_revision.is_none() && input.rate(line.line_id).is_none())
+            .map(|line| line.sku.clone())
+            .collect();
+        skus.sort_unstable();
+        skus.dedup();
+        skus
+    }
+
     /// The order number, or the order ID for confirmations from before numbering.
     pub(crate) fn document_number(&self) -> Option<String> {
         let confirmation = self.confirmation.as_ref()?;

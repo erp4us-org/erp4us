@@ -12,11 +12,11 @@ use erp4us_owner_http::{
     hyper_transport::{JsonResponseError, Peer, check_no_store_json_response},
 };
 use erp4us_partner_catalog::{Partner, partner_path};
-use erp4us_values::UnitPrice;
+use erp4us_values::{Decimal, UnitPrice};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
 const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -244,6 +244,75 @@ async fn sellable(
     Ok(products)
 }
 
+/// The parts of a Master Data Article an invoice reads: its VAT rate.
+#[derive(Deserialize)]
+struct Taxed {
+    #[serde(with = "uuid::serde::hyphenated")]
+    tenant_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    organization_id: Uuid,
+    sku: String,
+    #[serde(default)]
+    commercial: Option<TaxedCommercial>,
+}
+
+#[derive(Deserialize)]
+struct TaxedCommercial {
+    #[serde(default)]
+    vat_percent: Option<Decimal>,
+}
+
+/// The VAT rate Master Data keeps for each of `skus`. An article without one, or no longer
+/// found, is left out and invoiced at the standard rate.
+pub(crate) async fn vat_rates(
+    headers: &HeaderMap,
+    scope: Scope,
+    skus: &[String],
+) -> Result<HashMap<String, Decimal>, StatusCode> {
+    if skus.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let bearer = bearer(headers)?;
+    let scope = owner_scope(scope);
+    let found = stream::iter(skus.to_vec())
+        .map(|sku| async move {
+            let article = get::<Taxed>(
+                MASTER_DATA,
+                "/v1/articles:find-by-sku".into(),
+                Some(json!({"sku": &sku})),
+                bearer,
+                scope,
+            )
+            .await;
+            match article {
+                Ok(article) => taxed(article, scope, &sku),
+                Err(StatusCode::UNPROCESSABLE_ENTITY) => Ok(None),
+                Err(status) => Err(status),
+            }
+        })
+        .buffer_unordered(PARALLEL_LOOKUPS)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(found.into_iter().flatten().collect())
+}
+
+fn taxed(
+    article: Taxed,
+    scope: OwnerScope,
+    sku: &str,
+) -> Result<Option<(String, Decimal)>, StatusCode> {
+    if (article.tenant_id, article.organization_id) != (scope.tenant_id, scope.organization_id)
+        || article.sku != sku
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(article
+        .commercial
+        .and_then(|commercial| commercial.vat_percent)
+        .filter(|percent| percent.scale() == 0 && matches!(percent.units(), 0 | 7 | 19))
+        .map(|percent| (article.sku, percent)))
+}
+
 async fn get<T: DeserializeOwned>(
     (address, host): (&str, &str),
     path: String,
@@ -277,6 +346,32 @@ mod tests {
     use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
     use tokio::{net::TcpListener, task::JoinSet};
     use uuid::Uuid;
+
+    #[test]
+    fn an_article_vat_rate_is_read_only_when_valid_and_in_scope() {
+        let scope = OwnerScope {
+            tenant_id: Uuid::from_u128(1),
+            organization_id: Uuid::from_u128(2),
+        };
+        let article = |vat: serde_json::Value| {
+            serde_json::from_value::<Taxed>(serde_json::json!({
+                "tenant_id": Uuid::from_u128(1), "organization_id": Uuid::from_u128(2),
+                "sku": "SP-1", "commercial": {"kind": "spare_part", "vat_percent": vat},
+            }))
+            .unwrap()
+        };
+        let reduced = taxed(article("7".into()), scope, "SP-1").unwrap().unwrap();
+        assert_eq!(reduced, ("SP-1".to_owned(), "7".parse().unwrap()));
+        assert_eq!(taxed(article("16".into()), scope, "SP-1"), Ok(None));
+        assert_eq!(
+            taxed(article(serde_json::Value::Null), scope, "SP-1"),
+            Ok(None)
+        );
+        assert_eq!(
+            taxed(article("7".into()), scope, "SP-2"),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
 
     #[test]
     fn master_data_articles_with_a_sales_price_are_sellable() {

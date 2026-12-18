@@ -99,6 +99,7 @@ fn access(key: &str) -> Result<Access, StatusCode> {
         "sales-orders" | "sales-orders.lines" => Company("sales.order.read", &[]),
         "sales-orders.fulfillment" => Company("sales.order.read", &[RESERVATION]),
         "sales-quotations" | "sales-quotations.lines" => Company("sales.quotation.read", &[]),
+        "sales-invoices" => Company("sales.invoice.read", &[]),
         "purchase-orders.issued" | "purchase-orders.sales-stock" | "purchase-orders.lines" => {
             Company(PURCHASE, &[])
         }

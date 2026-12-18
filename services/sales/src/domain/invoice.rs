@@ -2,7 +2,7 @@
 use super::{Customer, Line, MAX_LINES, Offer, Shipment, each, offer};
 use erp4us_values::{Currency, Decimal, Money, Quantity, Rounding, UnitPrice, percent_of};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use time::{Date, Duration};
 use uuid::Uuid;
 
@@ -13,6 +13,8 @@ pub(crate) struct Issue {
     pub command_id: Uuid,
     pub expected_revision: u32,
     pub shipment_ids: Vec<Uuid>,
+    /// Rates for some or all billed lines; the others take their article's VAT rate.
+    #[serde(default)]
     pub vat_rates: Vec<Rate>,
     pub payment_days: Option<u16>,
 }
@@ -25,7 +27,19 @@ pub(crate) struct Rate {
     pub percent: Decimal,
 }
 
+/// The rate when neither the command nor the article names one.
+pub(crate) fn standard_vat() -> Option<Decimal> {
+    Decimal::new(19, 0).ok()
+}
+
 impl Issue {
+    pub fn rate(&self, line_id: Uuid) -> Option<Decimal> {
+        self.vat_rates
+            .iter()
+            .find(|rate| rate.line_id == line_id)
+            .map(|rate| rate.percent)
+    }
+
     pub fn valid(&self) -> bool {
         let mut lines = HashSet::new();
         let mut notes = HashSet::new();
@@ -37,7 +51,7 @@ impl Issue {
                 .shipment_ids
                 .iter()
                 .all(|id| !id.is_nil() && notes.insert(id))
-            && (1..=MAX_LINES).contains(&self.vat_rates.len())
+            && self.vat_rates.len() <= MAX_LINES
             && self.vat_rates.iter().all(|rate| {
                 !rate.line_id.is_nil()
                     && lines.insert(rate.line_id)
@@ -57,6 +71,8 @@ pub(crate) struct Invoice {
     pub issued_at: String,
     #[serde(with = "uuid::serde::hyphenated")]
     pub issued_by: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_by_name: Option<String>,
     pub letterhead_revision: Option<u32>,
     pub customer: Customer,
     pub payment_days: u16,
@@ -122,6 +138,8 @@ pub(crate) struct Billing<'a> {
     pub offer: &'a Offer,
     pub shipments: &'a [Shipment],
     pub billed: &'a [String],
+    /// The VAT rate of each Master Data article by SKU, for lines the command does not rate.
+    pub article_vat: &'a HashMap<String, Decimal>,
 }
 
 impl Billing<'_> {
@@ -192,17 +210,25 @@ impl Billing<'_> {
         let mut final_invoice = true;
         let mut groups = BTreeMap::<Decimal, i128>::new();
         let mut lines = Vec::new();
+        let mut rated = 0;
         for line in goods {
             let &(before, now) = counts.get(&line.id)?;
             final_invoice &= before + now == line.quantity.value.units();
             if now == 0 {
                 continue;
             }
-            let rate = input
-                .vat_rates
-                .iter()
-                .find(|r| r.line_id == line.id)?
-                .percent;
+            let rate = match input.rate(line.id) {
+                Some(rate) => {
+                    rated += 1;
+                    rate
+                }
+                None => line
+                    .product_revision
+                    .is_none()
+                    .then(|| self.article_vat.get(&line.sku).copied())
+                    .flatten()
+                    .or_else(standard_vat)?,
+            };
             let increment = priced(line, before + now)? - priced(line, before)?;
             let allowance = discount(subtotal + increment)? - discount(subtotal)?;
             subtotal += increment;
@@ -220,7 +246,8 @@ impl Billing<'_> {
                 vat_percent: rate,
             });
         }
-        if lines.len() != input.vat_rates.len() {
+        // Every rate the command names must belong to a line it bills.
+        if rated != input.vat_rates.len() {
             return None;
         }
         let mut taxes = Vec::new();
@@ -244,6 +271,7 @@ impl Billing<'_> {
             order_id: self.order_id,
             order_number: self.order_number.clone(),
             issued_by: actor,
+            issued_by_name: None,
             issued_at,
             letterhead_revision,
             customer,
@@ -301,6 +329,7 @@ fn split_deliveries_reconcile_discounts_and_cannot_be_billed_twice() {
         offer: &offer,
         shipments: &shipments,
         billed: &[],
+        article_vat: &HashMap::new(),
     };
     let issue = |b: &Billing<'_>, i: &Issue| {
         b.issue(
@@ -327,4 +356,43 @@ fn split_deliveries_reconcile_discounts_and_cannot_be_billed_twice() {
     assert_eq!(partial.net.checked_add(&last.net).unwrap(), all.net);
     input.shipment_ids.push(second);
     assert!(!input.valid());
+    // Unrated lines take the article's rate, or the standard rate without one.
+    input.shipment_ids = vec![second];
+    input.vat_rates.clear();
+    assert!(input.valid());
+    let standard = issue(&billing, &input).unwrap();
+    assert_eq!(standard.lines[0].vat_percent, "19".parse().unwrap());
+    // A Manufacturing product is no Master Data article; only articles take their own rate.
+    let reduced = HashMap::from([("NM-1000".to_owned(), "7".parse().unwrap())]);
+    billing.article_vat = &reduced;
+    assert_eq!(
+        standard.lines[0].vat_percent,
+        issue(&billing, &input).unwrap().lines[0].vat_percent
+    );
+    let article = Line::new(
+        id,
+        "NM-1000".into(),
+        None,
+        "Motor".into(),
+        each("2").unwrap(),
+        from_value(expected["lines"][0]["unit_price"].clone()).unwrap(),
+        None,
+    )
+    .unwrap();
+    let customer = from_value(expected["customer"].clone()).unwrap();
+    let offer = Offer::total(customer, vec![article], None).unwrap();
+    let mut shipments = shipments.clone();
+    for line in shipments.iter_mut().flat_map(|s| s.lines.iter_mut()) {
+        line.product_revision = None;
+    }
+    billing.offer = &offer;
+    billing.shipments = &shipments;
+    let article = issue(&billing, &input).unwrap();
+    assert_eq!(article.lines[0].vat_percent, "7".parse().unwrap());
+    // A rate for a line the invoice does not bill is refused.
+    input.vat_rates.push(Rate {
+        line_id: Uuid::from_u128(9),
+        percent: "7".parse().unwrap(),
+    });
+    assert!(issue(&billing, &input).is_none());
 }

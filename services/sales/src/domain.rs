@@ -493,6 +493,12 @@ pub(crate) struct OrderView {
     /// Shipped and open quantities of a confirmed order.
     #[serde(skip_serializing_if = "Option::is_none")]
     fulfillment: Option<Fulfillment>,
+    /// Delivery notes already billed on an invoice.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    billed_shipment_ids: Vec<Uuid>,
+    /// The order's invoices, for callers who may read invoices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invoices: Option<Vec<payment::Item>>,
 }
 
 impl OrderView {
@@ -502,6 +508,16 @@ impl OrderView {
 
     pub(crate) fn with_shipments(mut self, shipments: &[Shipment], done: &[ServiceDone]) -> Self {
         self.fulfillment = fulfillment(&self.order, shipments, done);
+        self
+    }
+
+    pub(crate) fn with_billing(
+        mut self,
+        billed: &[String],
+        invoices: Option<Vec<payment::Item>>,
+    ) -> Self {
+        self.billed_shipment_ids = billed.iter().filter_map(|id| id.parse().ok()).collect();
+        self.invoices = invoices;
         self
     }
 }
@@ -798,6 +814,8 @@ impl Draft {
             order: self,
             line,
             fulfillment: None,
+            billed_shipment_ids: Vec::new(),
+            invoices: None,
         }
     }
 }

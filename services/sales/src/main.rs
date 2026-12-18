@@ -214,12 +214,26 @@ async fn detail(
     if id.is_nil() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    app.orders
+    let order = app
+        .orders
         .get(scope, id)
         .await
         .map_err(storage)?
-        .map(|order| Json(order.view()))
-        .ok_or(StatusCode::NOT_FOUND)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    // Invoices show only to callers who may read them; billed notes are order facts.
+    let invoices = if self::scope(&app.auth, &headers, invoice::VIEW).is_ok() {
+        let today = OffsetDateTime::now_utc().date();
+        Some(
+            app.orders
+                .order_invoices(scope, id, today)
+                .await
+                .map_err(storage)?,
+        )
+    } else {
+        None
+    };
+    let billed = order.billed_shipments().to_vec();
+    Ok(Json(order.view().with_billing(&billed, invoices)))
 }
 
 async fn check_order_document_attachment(

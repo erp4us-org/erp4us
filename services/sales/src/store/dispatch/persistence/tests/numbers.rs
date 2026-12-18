@@ -85,16 +85,20 @@ async fn concurrent_invoice_commands_bill_a_delivery_once() {
         command_id: Uuid::new_v4(),
         ..first.clone()
     };
+    let rates = Default::default();
     let (a, b) = tokio::join!(
-        orders.issue(caller, id, &first, None),
-        orders.issue(caller, id, &other, None)
+        orders.issue((caller, None), id, &first, None, &rates),
+        orders.issue((caller, None), id, &other, None, &rates)
     );
     let winner = match (a.unwrap(), b.unwrap()) {
         (ResultOfIssue::Created(_), ResultOfIssue::Conflict) => first,
         (ResultOfIssue::Conflict, ResultOfIssue::Created(_)) => other,
         _ => panic!("expected exactly one invoice"),
     };
-    let ResultOfIssue::Replay(saved) = orders.issue(caller, id, &winner, Some(3)).await.unwrap()
+    let ResultOfIssue::Replay(saved) = orders
+        .issue((caller, None), id, &winner, Some(3), &Default::default())
+        .await
+        .unwrap()
     else {
         panic!("same command must return its original snapshot");
     };
@@ -133,8 +137,8 @@ async fn concurrent_invoice_commands_bill_a_delivery_once() {
         ..pay.clone()
     };
     let (a, b) = tokio::join!(
-        orders.record_payment(caller, saved.id, pay),
-        orders.record_payment(caller, saved.id, again)
+        orders.record_payment((caller, None), saved.id, pay),
+        orders.record_payment((caller, None), saved.id, again)
     );
     let receipt = match (a.unwrap(), b.unwrap()) {
         (PaymentResult::Saved(p), PaymentResult::Conflict)
@@ -143,14 +147,23 @@ async fn concurrent_invoice_commands_bill_a_delivery_once() {
     };
     assert!(matches!(
         orders
-            .record_payment(caller, saved.id, receipt.payment)
+            .record_payment((caller, None), saved.id, receipt.payment)
             .await
             .unwrap(),
         PaymentResult::Saved(_)
     ));
     assert!(
         orders
-            .items(caller, None, 10, today, true, false)
+            .items(
+                caller,
+                None,
+                10,
+                today,
+                crate::store::invoice::Balances {
+                    unpaid: true,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap()
             .0
