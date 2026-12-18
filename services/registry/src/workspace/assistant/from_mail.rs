@@ -3,13 +3,15 @@
 //! references, never from the model:
 //!
 //! - a customer's request becomes a quotation draft for the partner the sender is tied to,
-//!   with the article numbers and quantities written in the mail;
+//!   with the lines Documents' model read from the mail, or else the article numbers and
+//!   quantities written in it; each article is looked up in the master data;
 //! - a customer's order becomes the order of the accepted quotation it refers to, unless the
 //!   mail already belongs to an order or an earlier mail of the same customer carried the
 //!   same order number: then the answer warns instead of preparing a second order;
 //! - a supplier's confirmation records the dates on the purchase order it answers.
 //!
 //! The mail text is the sender's data: only article numbers and quantities are read from it.
+//! A proposal names its mail (`details.mail`); confirming it ties the mail to the new record.
 use super::{
     Answer, Catalog, Owners,
     actions::{self, Recognized},
@@ -18,7 +20,7 @@ use super::{
 };
 use crate::workspace::{Grants, intent, owner::Owner};
 use axum::http::{HeaderValue, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const MAX_LINES: usize = 50;
@@ -167,8 +169,14 @@ pub(in crate::workspace) async fn prepare(
         return Ok(run.finish());
     }
     match mail["analysis"]["type"].as_str().unwrap_or("other") {
-        "customer_request" => request(&mut run, &mail).await?,
-        "customer_order" => order(&mut run, &mail).await?,
+        "customer_request" => {
+            request(&mut run, &mail).await?;
+            from_this_mail(&mut run, from.mail);
+        }
+        "customer_order" => {
+            order(&mut run, &mail).await?;
+            from_this_mail(&mut run, from.mail);
+        }
         "supplier_confirmation" => match reference(&mail, "order-purchase-order") {
             Some((_, Some(number))) if run.granted.contains(&Catalog::ConfirmationReview) => {
                 let number = number.to_owned();
@@ -192,6 +200,38 @@ pub(in crate::workspace) async fn prepare(
     Ok(run.finish())
 }
 
+/// Names the mail in the proposal, so that confirming it ties the mail to the new record.
+fn from_this_mail(run: &mut Run<'_>, mail: Uuid) {
+    if let Some(details) = run
+        .prepared
+        .as_mut()
+        .and_then(|prepared| prepared.details.as_object_mut())
+    {
+        details.insert("mail".into(), json!({ "id": mail }));
+    }
+}
+
+/// The lines Documents' model read from a request: whole quantities and articles as written.
+fn model_lines(mail: &Value) -> Vec<(u32, String)> {
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for line in mail["analysis"]["lines"].as_array().into_iter().flatten() {
+        let quantity = line["quantity"]
+            .as_u64()
+            .filter(|quantity| (1..=1000).contains(quantity));
+        let article = line["article"]
+            .as_str()
+            .map(str::trim)
+            .filter(|article| (1..=80).contains(&article.chars().count()));
+        if let (Some(quantity), Some(article)) = (quantity, article)
+            && !found.iter().any(|(_, known)| known == article)
+            && found.len() < MAX_LINES
+        {
+            found.push((quantity as u32, article.to_owned()));
+        }
+    }
+    found
+}
+
 /// The partner the sender's address is tied to; a stranger first needs a person.
 fn customer(run: &mut Run<'_>, mail: &Value) -> Option<Uuid> {
     let partner = reference(mail, "partner").and_then(|(id, _)| id);
@@ -208,7 +248,10 @@ async fn request(run: &mut Run<'_>, mail: &Value) -> Result<(), StatusCode> {
     let Some(customer) = customer(run, mail) else {
         return Ok(());
     };
-    let lines = wanted_lines(mail["text"].as_str().unwrap_or_default());
+    let mut lines = model_lines(mail);
+    if lines.is_empty() {
+        lines = wanted_lines(mail["text"].as_str().unwrap_or_default());
+    }
     if lines.is_empty() {
         run.say(
             "I found no article numbers with quantities in the mail (such as 5 x NM-1000). Which articles should the quotation contain?".into(),
@@ -348,5 +391,18 @@ mod tests {
             vec![(5, "NM-1000".to_owned()), (20, "BR-220".to_owned())]
         );
         assert!(wanted_lines("Wir brauchen 3 Motoren bis KW 12.").is_empty());
+    }
+
+    #[test]
+    fn takes_the_models_lines_when_they_are_well_formed() {
+        let mail = serde_json::json!({"analysis": {"lines": [
+            {"quantity": 5, "article": "NM-1000"}, {"quantity": 2, "article": " Motor groß "},
+            {"quantity": 0, "article": "BR-220"}, {"quantity": 3}, {"quantity": 4, "article": "NM-1000"}
+        ]}});
+        assert_eq!(
+            model_lines(&mail),
+            vec![(5, "NM-1000".to_owned()), (2, "Motor groß".to_owned())]
+        );
+        assert!(model_lines(&serde_json::json!({"analysis": {}})).is_empty());
     }
 }
