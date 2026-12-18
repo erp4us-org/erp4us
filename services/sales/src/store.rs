@@ -722,6 +722,35 @@ impl Store {
         Ok((items.into_iter().map(SavedOrder::view).collect(), next))
     }
 
+    /// Orders that are not cancelled, newest first: at most `cap`, and whether there were more.
+    /// Orders confirmed before multi-line orders keep `draft` as their stored status.
+    pub(crate) async fn board_orders(
+        &self,
+        scope: Scope,
+        customer: Option<Uuid>,
+        cap: usize,
+    ) -> Result<(Vec<SavedOrder>, bool), Error> {
+        let mut filter = scoped(scope);
+        filter.insert("draft.status", doc! {"$ne": "cancelled"});
+        if let Some(customer) = customer {
+            filter.insert("draft.customer.id", customer.to_string());
+        }
+        let mut cursor = self
+            .orders
+            .find(filter)
+            .sort(doc! {"draft.created_at": -1, "draft.id": 1})
+            .limit(cap as i64 + 1)
+            .max_time(std::time::Duration::from_secs(4))
+            .await?;
+        let mut orders = Vec::new();
+        while cursor.advance().await? {
+            orders.push(cursor.deserialize_current()?);
+        }
+        let more = orders.len() > cap;
+        orders.truncate(cap);
+        Ok((orders, more))
+    }
+
     /// Confirmed orders whose confirmation time starts with a date in `from..=until`
     /// (`YYYY-MM-DD`), at most `cap` of them.
     pub(crate) async fn confirmed_between(

@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Record stage and board",
+  "description": "Where records stand in their process. Every owner serves the board of its kinds at GET /v1/{service}/board/{kind} (this document) and the stage of one record at GET /v1/{service}/stage/{kind}/{id} ($defs/OneStage). Columns come from the owner and the company's process, never from the reader. Readers must accept new properties, stages and reason keys (show text).",
+  "$ref": "#/$defs/Board",
+  "$defs": {
+    "Severity": { "type": "string", "enum": ["ok", "at_risk", "blocked"] },
+    "Stage": {
+      "type": "object",
+      "required": ["id", "key", "text"],
+      "properties": {
+        "id": { "type": "string" },
+        "key": { "description": "Translation key, e.g. sales-order.stage.procurement.", "type": "string" },
+        "text": { "description": "Plain English fallback.", "type": "string" }
+      }
+    },
+    "Reason": {
+      "type": "object",
+      "required": ["severity", "key", "params", "text"],
+      "properties": {
+        "severity": { "$ref": "#/$defs/Severity" },
+        "key": { "type": "string" },
+        "params": { "type": "object", "additionalProperties": { "type": "string" } },
+        "text": { "type": "string" },
+        "record": { "$ref": "record-timeline-v1.json#/$defs/RecordRef" }
+      }
+    },
+    "RecordStage": {
+      "type": "object",
+      "required": ["record", "title", "stage", "severity", "reasons", "file"],
+      "properties": {
+        "record": { "$ref": "record-timeline-v1.json#/$defs/RecordRef" },
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "stage": { "description": "The id of one of the stages.", "type": "string" },
+        "severity": { "$ref": "#/$defs/Severity" },
+        "reasons": { "description": "Most severe first; empty when ok.", "type": "array", "items": { "$ref": "#/$defs/Reason" } },
+        "due": { "type": "string", "format": "date" },
+        "assignee": {
+          "description": "Who took the current step over (work items, #826); absent means the area owns it.",
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "name": { "type": "string" } }
+        },
+        "progress": {
+          "type": "object",
+          "required": ["done", "total"],
+          "properties": { "done": { "type": "integer", "minimum": 0 }, "total": { "type": "integer", "minimum": 0 } }
+        },
+        "file": { "description": "API path of the record's file.", "type": "string" }
+      }
+    },
+    "Board": {
+      "type": "object",
+      "required": ["kind", "columns", "summary", "items", "truncated", "incomplete"],
+      "properties": {
+        "kind": { "type": "string" },
+        "columns": {
+          "description": "The stages in process order, each with how many records match the filters other than stage and severity.",
+          "type": "array",
+          "items": {
+            "allOf": [{ "$ref": "#/$defs/Stage" }],
+            "required": ["count"],
+            "properties": { "count": { "type": "integer", "minimum": 0 } }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "required": ["ok", "at_risk", "blocked"],
+          "properties": {
+            "ok": { "type": "integer", "minimum": 0 },
+            "at_risk": { "type": "integer", "minimum": 0 },
+            "blocked": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/RecordStage" } },
+        "truncated": { "description": "More records exist than the board considered.", "type": "boolean" },
+        "incomplete": { "description": "Facts that could not be read; stages and severity use what was readable.", "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "OneStage": {
+      "type": "object",
+      "required": ["stages", "item", "incomplete"],
+      "properties": {
+        "stages": { "type": "array", "items": { "$ref": "#/$defs/Stage" } },
+        "item": { "$ref": "#/$defs/RecordStage" },
+        "incomplete": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

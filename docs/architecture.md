@@ -47,6 +47,12 @@ that spans owners is merged by the owner of the hub record with the caller's own
 order file reads Procurement's and Documents' parts); a part the caller may not read is reported
 as incomplete, never guessed.
 
+Boards use the second building block, [`record-stage-v1`](../contracts/schemas/record-stage-v1.json):
+the owner places each record in a stage of the company's process (`GET /v1/{service}/board/{kind}`,
+`GET /v1/{service}/stage/{kind}/{id}`) with a severity (ok, at risk, blocked) and its reasons, a
+due date, progress and, once work items exist, who took the step over. Columns come from the owner,
+so adding an area means a stage list and a derivation, no new UI components.
+
 ## Rules
 
 - Each service owns its invariants, database, indexes and migrations; others use only its published

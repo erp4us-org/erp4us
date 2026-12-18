@@ -8,6 +8,8 @@ use uuid::Uuid;
 pub(crate) const ORDER: &str = "sales-order";
 pub(crate) const QUOTATION: &str = "sales-quotation";
 pub(crate) const INVOICE: &str = "sales-invoice";
+/// Procurement's purchase orders for customer orders.
+pub(crate) const PURCHASE_ORDER: &str = "order-purchase-order";
 const PDF: &str = "application/pdf";
 
 /// Where a Sales record's own timeline is served.
@@ -280,14 +282,14 @@ impl SavedInvoice {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::Confirmation;
     use super::*;
     use crate::domain::{CreateDraft, Draft, Product, shipment_fixture};
     use erp4us_identity::Scope;
     use serde_json::json;
 
-    fn order() -> SavedOrder {
+    pub(crate) fn order() -> SavedOrder {
         let scope = Scope {
             tenant: Uuid::from_u128(1),
             organization: Uuid::from_u128(2),
@@ -316,6 +318,26 @@ mod tests {
             Product::revision_of("NM-1000".into(), "A".into(), "Module".into(), "100.00").unwrap();
         let draft = Draft::new(&input, customer, product, "2026-12-01T09:00:00Z".into()).unwrap();
         SavedOrder::new(scope, input, draft)
+    }
+
+    /// The fixture order confirmed as SO-00000012, due on `delivery_date`.
+    pub(crate) fn confirmed(delivery_date: &str) -> SavedOrder {
+        let mut order = order();
+        order.confirmation = Some(Confirmation {
+            command_id: Uuid::from_u128(7),
+            expected_revision: 1,
+            confirmed_by: Uuid::from_u128(3).to_string(),
+            confirmed_at: "2026-12-02T10:00:00Z".into(),
+            message_id: Uuid::from_u128(8),
+            envelope_json: String::new(),
+            pending: false,
+            order_number: Some("SO-00000012".into()),
+            shipment_terms: None,
+            letterhead_revision: None,
+        });
+        let mut value = serde_json::to_value(&order).unwrap();
+        value["draft"]["delivery_date"] = json!(delivery_date);
+        serde_json::from_value(value).unwrap()
     }
 
     #[test]

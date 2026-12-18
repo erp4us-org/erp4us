@@ -1,0 +1,35 @@
+{
+  "kind": "sales-order",
+  "columns": [
+    { "id": "received", "key": "sales-order.stage.received", "text": "Order received", "count": 1 },
+    { "id": "procurement", "key": "sales-order.stage.procurement", "text": "Procurement", "count": 1 },
+    { "id": "shipment", "key": "sales-order.stage.shipment", "text": "Shipment", "count": 0 },
+    { "id": "invoicing", "key": "sales-order.stage.invoicing", "text": "Invoicing", "count": 0 },
+    { "id": "payment", "key": "sales-order.stage.payment", "text": "Payment", "count": 0 },
+    { "id": "done", "key": "sales-order.stage.done", "text": "Done", "count": 0 }
+  ],
+  "summary": { "ok": 1, "at_risk": 0, "blocked": 1 },
+  "items": [
+    {
+      "record": { "kind": "sales-order", "id": "6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12", "number": "SO-00000012" },
+      "title": "Synthetic Customer",
+      "subtitle": "24900.00 EUR",
+      "stage": "procurement",
+      "severity": "blocked",
+      "reasons": [
+        { "severity": "blocked", "key": "sales-order.reason.missing-parts", "params": { "parts": "1" }, "text": "1 parts are neither in stock nor ordered" },
+        {
+          "severity": "at_risk", "key": "sales-order.reason.supply-after-due",
+          "params": { "purchase_order": "PO-00000007", "supply_date": "2027-01-10", "due_date": "2027-01-05" },
+          "text": "Purchase order PO-00000007 arrives 2027-01-10 after the delivery date 2027-01-05",
+          "record": { "kind": "order-purchase-order", "id": "0b7a3c2e-5d4f-4e7a-8c1b-9e2d3f4a5b6c", "number": "PO-00000007" }
+        }
+      ],
+      "due": "2027-01-05",
+      "progress": { "done": 8, "total": 12 },
+      "file": "/v1/sales/orders/6d1f1d3e-4b8c-4f0a-9a51-2f6f1b0c0a12/file"
+    }
+  ],
+  "truncated": false,
+  "incomplete": []
+}
