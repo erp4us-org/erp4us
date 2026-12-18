@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.20.0
+  version: 1.21.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -4064,9 +4064,13 @@ components:
           description: '`null` for an article kept without a product revision (a Master Data article sold as it is).'
           oneOf: [{ type: string }, { type: 'null' }]
         unit: { const: EA }
-        requested: { $ref: '#/components/schemas/Quantity' }
+        requested:
+          description: 'The remaining need: what is still to ship. Every shipment lowers it, so it is 0 after a full shipment; reserved plus outstanding equals it.'
+          allOf: [{ $ref: '#/components/schemas/Quantity' }]
         reserved: { $ref: '#/components/schemas/Quantity' }
         outstanding: { $ref: '#/components/schemas/Quantity' }
+        ordered: { description: 'What the line ordered: requested plus shipped.', type: string, pattern: '^(?:0|[1-9][0-9]{0,3})(?![\s\S])' }
+        shipped: { description: 'What has shipped for the line so far.', type: string, pattern: '^(?:0|[1-9][0-9]{0,3})(?![\s\S])' }
         source_event_id: { type: string, format: uuid }
     PlanQuantity: { type: string, pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)(?![\s\S])' }
     MaterialPlan:

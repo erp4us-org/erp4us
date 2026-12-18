@@ -484,6 +484,25 @@ impl Store {
             .map_err(|_| Failure::Unavailable)
     }
 
+    /// Invoices in these states, `sort`ed, at most `limit` of them; and how many there are.
+    pub(crate) async fn in_states(
+        &self,
+        scope: Scope,
+        statuses: &[Status],
+        sort: Document,
+        limit: i64,
+    ) -> Result<(Vec<Record>, u64), Failure> {
+        let mut filter = scoped(scope);
+        filter.insert("status", doc! {"$in": to_bson(&statuses)?});
+        let total = self
+            .0
+            .count_documents(filter.clone())
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        Ok((self.records(filter, sort, limit).await?, total))
+    }
+
     /// The invoices with these IDs, in any order.
     pub(crate) async fn by_ids(&self, scope: Scope, ids: &[Uuid]) -> Result<Vec<Record>, Failure> {
         let mut filter = scoped(scope);

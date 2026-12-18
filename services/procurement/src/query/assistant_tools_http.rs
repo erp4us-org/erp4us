@@ -1,20 +1,29 @@
-//! The assistant's typed read tool over purchase orders: which ordered articles are still to
-//! come and when. Registry discovers it at `GET /v1/assistant/tools`; it runs with the caller's
-//! own credentials and permission.
+//! The assistant's typed read tools over purchase orders (which ordered articles are still to
+//! come and when) and supplier invoices (open for payment, or waiting to be checked). Registry
+//! discovers them at `GET /v1/assistant/tools`; they run with the caller's own credentials and
+//! permission.
 use super::{
     Api, LOOKUP_TIMEOUT, READ_PURCHASE_PERMISSION, bounded, order_purchasing_http::today,
     purchase_identity,
 };
-use crate::order_purchasing::store::OpenLine;
+use crate::{
+    order_purchasing::store::OpenLine,
+    supplier_invoices::{
+        cents,
+        einvoice::DocumentKind,
+        money_text,
+        store::{Record, Status, Store as SupplierInvoices},
+    },
+};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use erp4us_assistant_tools::{
-    CATALOG_PATH, Catalog, Column, ColumnType, Param, ParamType, Spec, Table, quantity,
+    CATALOG_PATH, Catalog, Column, ColumnType, Param, ParamType, Spec, Table, money, quantity,
 };
 use erp4us_identity::Denial;
 use jiff::{ToSpan, civil::Date};
@@ -76,28 +85,195 @@ fn open_po_lines() -> Spec {
     }
 }
 
-pub(super) fn routes() -> Router<Api> {
+const READ_INVOICE_PERMISSION: &str = "procurement.supplier-invoice.read";
+/// Supplier invoices one answer lists at most.
+const MAX_INVOICES: i64 = 50;
+
+/// Approved supplier invoices not yet paid, or those waiting to be checked.
+fn supplier_invoices(name: &str, description: &str, date: Column, amount: Column) -> Spec {
+    Spec {
+        name: name.into(),
+        description: description.into(),
+        permission: READ_INVOICE_PERMISSION.into(),
+        kind: "supplier_invoice".into(),
+        parameters: Vec::new(),
+        columns: vec![
+            Column::new("invoice_number", "Invoice", ColumnType::Text),
+            Column::new("supplier", "Supplier", ColumnType::Text),
+            date,
+            amount,
+            Column::new("status", "Status", ColumnType::Text),
+            Column::new("purchase_order_number", "Purchase order", ColumnType::Text),
+            Column::new("invoice_id", "Invoice ID", ColumnType::Id),
+        ],
+    }
+}
+
+fn open_supplier_invoices() -> Spec {
+    supplier_invoices(
+        "open_supplier_invoices",
+        "Open supplier invoices (offene Lieferantenrechnungen, Eingangsrechnungen): approved \
+         for payment and not yet paid, status open or overdue. Earliest due first, up to 50.",
+        Column::new("due_date", "Due date", ColumnType::Date),
+        Column::new("open_amount", "Open amount", ColumnType::Money),
+    )
+}
+
+fn supplier_invoices_to_check() -> Spec {
+    supplier_invoices(
+        "supplier_invoices_to_check",
+        "Supplier invoices to check (zu prüfende Lieferantenrechnungen): received and checked \
+         against the purchase order, waiting for approval (matched) or for a decision on \
+         deviations (exception). Oldest received first, up to 50.",
+        Column::new("invoice_date", "Invoice date", ColumnType::Date),
+        Column::new("total", "Invoice total", ColumnType::Money),
+    )
+}
+
+pub(super) fn routes(invoices: SupplierInvoices) -> Router<Api> {
     Router::new()
         .route(CATALOG_PATH, get(catalog))
         .route("/v1/assistant/tools/{name}", post(run))
+        .layer(Extension(invoices))
 }
 
 /// The tools the caller may run in the requested scope.
 async fn catalog(State(api): State<Api>, headers: HeaderMap) -> Result<Json<Catalog>, StatusCode> {
-    let tools = match api.auth.authorize(&headers, READ_PURCHASE_PERMISSION) {
-        Ok(_) => vec![open_po_lines()],
-        Err(Denial::Forbidden) => Vec::new(),
-        Err(denial) => return Err(denial.scoped_http_status()),
-    };
+    let mut tools = Vec::new();
+    for spec in [
+        open_po_lines(),
+        open_supplier_invoices(),
+        supplier_invoices_to_check(),
+    ] {
+        match api.auth.authorize(&headers, &spec.permission) {
+            Ok(_) => tools.push(spec),
+            Err(Denial::Forbidden) => {}
+            Err(denial) => return Err(denial.scoped_http_status()),
+        }
+    }
     Ok(Json(Catalog { tools }))
+}
+
+/// One supplier invoice as a row; amounts are negative for a credit note.
+fn invoice_row(record: &Record, today: Date) -> Option<Map<String, Value>> {
+    let invoice = &record.invoice;
+    let signed = |cents: i128| {
+        if invoice.kind == DocumentKind::CreditNote {
+            -cents.abs()
+        } else {
+            cents
+        }
+    };
+    let amount = |cents| money(&money_text(cents), &invoice.currency);
+    let mut row = Map::from_iter([
+        ("invoice_number".to_owned(), invoice.number.clone().into()),
+        ("supplier".to_owned(), invoice.seller.name.clone().into()),
+        ("invoice_id".to_owned(), record.id.to_string().into()),
+    ]);
+    if let Some(order) = &record.check.purchase_order {
+        row.insert(
+            "purchase_order_number".into(),
+            order.purchase_order_number.clone().into(),
+        );
+    }
+    let status = match record.status {
+        Status::Approved => {
+            if let Some(due) = &invoice.due_date {
+                row.insert("due_date".into(), due.clone().into());
+            }
+            row.insert(
+                "open_amount".into(),
+                amount(signed(cents(&invoice.totals.due)?)),
+            );
+            let overdue = invoice
+                .due_date
+                .as_deref()
+                .and_then(|due| due.parse::<Date>().ok())
+                .is_some_and(|due| due < today);
+            if overdue { "overdue" } else { "open" }
+        }
+        Status::Matched | Status::Exception => {
+            row.insert("invoice_date".into(), invoice.issue_date.clone().into());
+            row.insert(
+                "total".into(),
+                amount(signed(cents(&invoice.totals.gross)?)),
+            );
+            if record.status == Status::Matched {
+                "matched"
+            } else {
+                "exception"
+            }
+        }
+        Status::Disputed | Status::Paid => return None,
+    };
+    row.insert("status".into(), status.into());
+    Some(row)
+}
+
+async fn invoice_table(
+    api: &Api,
+    invoices: SupplierInvoices,
+    headers: &HeaderMap,
+    spec: &Spec,
+) -> Result<Table, StatusCode> {
+    let scope = super::canonical_identity(
+        super::authorize(&api.auth, headers, &spec.permission)?,
+        headers,
+    )?
+    .into();
+    let (statuses, sort) = if spec.name == "open_supplier_invoices" {
+        (
+            vec![Status::Approved],
+            mongodb::bson::doc! {"invoice.due_date": 1, "_id": 1},
+        )
+    } else {
+        (
+            vec![Status::Matched, Status::Exception],
+            mongodb::bson::doc! {"received.at": 1, "_id": 1},
+        )
+    };
+    let (mut records, total) = bounded(
+        &api.operations.clone(),
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            Ok(invoices
+                .in_states(scope, &statuses, sort, MAX_INVOICES)
+                .await?)
+        },
+    )
+    .await?;
+    // Invoices without a due date sort first in the store; show them last.
+    if spec.name == "open_supplier_invoices" {
+        records.sort_by_key(|record| record.invoice.due_date.is_none());
+    }
+    let today = today();
+    let rows = records
+        .iter()
+        .map(|record| invoice_row(record, today))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Table::new(spec, Map::new(), rows, total))
 }
 
 async fn run(
     State(api): State<Api>,
+    Extension(invoices): Extension<SupplierInvoices>,
     Path(name): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Table>, StatusCode> {
+    if let Some(spec) = [open_supplier_invoices(), supplier_invoices_to_check()]
+        .into_iter()
+        .find(|spec| spec.name == name)
+    {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|arguments| spec.arguments(&arguments).ok())
+            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        return invoice_table(&api, invoices, &headers, &spec)
+            .await
+            .map(Json);
+    }
     let spec = open_po_lines();
     if spec.name != name {
         return Err(StatusCode::NOT_FOUND);
@@ -265,6 +441,8 @@ mod tests {
     #[test]
     fn the_catalog_is_valid() {
         assert!(open_po_lines().valid());
+        assert!(open_supplier_invoices().valid());
+        assert!(supplier_invoices_to_check().valid());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::{
     mail_match::{self, Confidence, MailReference, Priority, Source},
     mail_settings::Panel,
     model::{Entity, rfc3339},
-    owners::Printable,
+    owners::{Print, Printable},
     storage::StorageError,
     store::is_duplicate,
     uploads::{owner_result, readable},
@@ -1590,12 +1590,54 @@ pub(crate) async fn attachment_file(
 
 // --- outbound ----------------------------------------------------------------
 
-/// A stored document version, or the printable PDF of a record its owner renders.
+/// A stored document version, or a printable file of a record its owner renders.
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum AttachmentRef {
-    Version { document_id: Uuid, version: i64 },
-    Printable { kind: String, id: Uuid },
+    Version {
+        document_id: Uuid,
+        version: i64,
+    },
+    Printable {
+        kind: String,
+        id: Uuid,
+        /// `pdf` (default), `xml` (a sales-invoice's EN 16931 XML) or `delivery-note` (of a
+        /// sales-order's shipment, with `shipment_id`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        print: Option<PrintKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shipment_id: Option<Uuid>,
+    },
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum PrintKind {
+    Pdf,
+    Xml,
+    DeliveryNote,
+}
+
+/// Which file of the record is printed; the XML and the delivery note exist only for one kind.
+fn print_of(
+    kind: &str,
+    print: Option<PrintKind>,
+    shipment: Option<Uuid>,
+) -> Result<Print, &'static str> {
+    match (print.unwrap_or(PrintKind::Pdf), shipment) {
+        (PrintKind::Pdf, None) => Ok(Print::Pdf),
+        (PrintKind::Xml, None) if kind == "sales-invoice" => Ok(Print::InvoiceXml),
+        (PrintKind::Xml, None) => Err("The XML is printable only for a sales-invoice"),
+        (PrintKind::DeliveryNote, Some(shipment))
+            if kind == "sales-order" && !shipment.is_nil() =>
+        {
+            Ok(Print::DeliveryNote(shipment))
+        }
+        (PrintKind::DeliveryNote, _) => {
+            Err("A delivery note needs a sales-order and the shipment_id of its shipment")
+        }
+        (_, Some(_)) => Err("shipment_id is only used with print delivery-note"),
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -2019,22 +2061,28 @@ async fn attachment(
                 bytes,
             ))
         }
-        AttachmentRef::Printable { kind, id } => {
+        AttachmentRef::Printable {
+            kind,
+            id,
+            print,
+            shipment_id,
+        } => {
             let entity = Entity {
                 kind: kind.clone(),
                 id: *id,
             };
             entity.validate().map_err(invalid)?;
+            let print = print_of(kind, *print, *shipment_id).map_err(invalid)?;
             if !app.owners.knows(kind) {
                 return Err(invalid("No owner is configured for this record kind"));
             }
             match app
                 .owners
-                .printable(headers, scope, &entity, app.config.max_bytes)
+                .printable(headers, scope, &entity, print, app.config.max_bytes)
                 .await
             {
-                Printable::Pdf { file_name, bytes } => Ok((
-                    Attachment::sent(file_name, content::PDF.into(), bytes.len() as i64),
+                Printable::File { file_name, bytes } => Ok((
+                    Attachment::sent(file_name, print.media_type().into(), bytes.len() as i64),
                     bytes,
                 )),
                 Printable::Refused(verdict) => {
@@ -2146,6 +2194,50 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prints_the_invoice_xml_and_a_delivery_note_only_for_their_kinds() {
+        let parse = |value: serde_json::Value| serde_json::from_value::<AttachmentRef>(value);
+        let shipment = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let print = |value| match parse(value).expect("reference") {
+            AttachmentRef::Printable {
+                kind,
+                print,
+                shipment_id,
+                ..
+            } => print_of(&kind, print, shipment_id),
+            AttachmentRef::Version { .. } => Err("version"),
+        };
+        assert_eq!(
+            print(serde_json::json!({"kind": "sales-invoice", "id": id})),
+            Ok(Print::Pdf)
+        );
+        assert_eq!(
+            print(serde_json::json!({"kind": "sales-invoice", "id": id, "print": "xml"})),
+            Ok(Print::InvoiceXml)
+        );
+        assert_eq!(
+            print(serde_json::json!({"kind": "sales-order", "id": id,
+                "print": "delivery-note", "shipment_id": shipment})),
+            Ok(Print::DeliveryNote(shipment))
+        );
+        assert!(
+            print(serde_json::json!({"kind": "sales-order", "id": id, "print": "xml"})).is_err()
+        );
+        assert!(
+            print(serde_json::json!({"kind": "sales-order", "id": id, "print": "delivery-note"}))
+                .is_err()
+        );
+        assert!(
+            print(serde_json::json!({"kind": "sales-order", "id": id, "shipment_id": shipment}))
+                .is_err()
+        );
+        assert!(
+            parse(serde_json::json!({"kind": "sales-invoice", "id": id, "print": "html"})).is_err()
+        );
+        assert!(parse(serde_json::json!({"kind": "sales-invoice", "id": id, "extra": 1})).is_err());
+    }
 
     #[test]
     fn formats_the_date_header() {

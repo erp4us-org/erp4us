@@ -551,7 +551,7 @@ async fn evaluate_goal(
                 }
                 Ok(Json(ResultBody::AssistantAnswer {
                     source: Source::Deterministic,
-                    answer: Box::new(answer),
+                    answer: Box::new(answer.localize(language)),
                 }))
             }
             Err(reason) => Ok(clarify_assistant(reason, &typed, question, language)),
@@ -842,7 +842,7 @@ async fn assistant_goal(
             }
             Ok(Json(ResultBody::AssistantAnswer {
                 source: Source::Model,
-                answer: Box::new(answer),
+                answer: Box::new(answer.localize(language)),
             }))
         }
         Err(assistant::Stop::Invalid(message)) => Ok(Json(ResultBody::Clarification {

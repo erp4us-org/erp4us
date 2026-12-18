@@ -93,6 +93,27 @@ fn open_quotations() -> Spec {
     }
 }
 
+fn overdue_orders() -> Spec {
+    Spec {
+        name: "overdue_orders".into(),
+        description: "Overdue sales orders (überfällige Aufträge): confirmed orders past their \
+                      requested or promised delivery date with goods not yet fully shipped. \
+                      Most overdue first, up to 50."
+            .into(),
+        permission: READ.into(),
+        kind: "order".into(),
+        parameters: vec![],
+        columns: vec![
+            Column::new("order_number", "Order", ColumnType::Text),
+            Column::new("customer", "Customer", ColumnType::Text),
+            Column::new("delivery_date", "Delivery date", ColumnType::Date),
+            Column::new("days_overdue", "Days overdue", ColumnType::Number),
+            Column::new("shipping", "Shipping status", ColumnType::Text),
+            Column::new("order_id", "Order ID", ColumnType::Id),
+        ],
+    }
+}
+
 fn invoice_tools() -> [Spec; 3] {
     let balances = |name: &str, description: &str| Spec {
         name: name.into(),
@@ -148,6 +169,30 @@ async fn sales_table(
             ]));
         }
         (rows, count)
+    } else if spec.name == "overdue_orders" {
+        let (items, count) = app
+            .orders
+            .overdue_orders(scope, &today.to_string())
+            .await
+            .map_err(crate::storage)?;
+        let rows = items
+            .into_iter()
+            .map(|item| {
+                let days = date(&item.delivery_date).map_or(0, |due| (today - due).whole_days());
+                match json!({
+                    "order_number": item.number,
+                    "customer": item.customer,
+                    "delivery_date": item.delivery_date,
+                    "days_overdue": days,
+                    "shipping": item.status,
+                    "order_id": item.id,
+                }) {
+                    Value::Object(cells) => cells,
+                    _ => Map::new(),
+                }
+            })
+            .collect();
+        (rows, count)
     } else if spec.name == "monthly_revenue" {
         let sum = app
             .orders
@@ -186,7 +231,7 @@ pub(crate) fn router() -> Router<Sales> {
 }
 
 fn specs() -> impl Iterator<Item = Spec> {
-    [top_customers(), open_quotations()]
+    [top_customers(), open_quotations(), overdue_orders()]
         .into_iter()
         .chain(invoice_tools())
 }

@@ -100,9 +100,14 @@ struct Reservation {
     /// `None` for an article kept without a product revision.
     product_revision: Option<String>,
     unit: &'static str,
+    /// What is still to ship: it is lowered with every shipment, so reserved plus outstanding
+    /// stays equal to it.
     requested: String,
     reserved: String,
     outstanding: String,
+    /// What the line ordered: `requested + shipped`.
+    ordered: String,
+    shipped: String,
     source_event_id: Uuid,
 }
 
@@ -111,12 +116,13 @@ fn view(order_id: Uuid, line_id: Uuid, row: &Document) -> Option<Reservation> {
     if stock.get_str("unit") != Ok(count_unit()) {
         return None;
     }
-    let quantity = |name| {
-        row.get_i32(name)
-            .ok()
-            .filter(|n| (0..=1000).contains(n))
-            .map(|n| n.to_string())
+    let count = |name| row.get_i32(name).ok().filter(|n| (0..=1000).contains(n));
+    let quantity = |name| count(name).map(|n| n.to_string());
+    let shipped = match row.get("shipped") {
+        None => 0,
+        Some(_) => count("shipped")?,
     };
+    let ordered = count("requested")?.checked_add(shipped)?;
     Some(Reservation {
         order_id,
         line_id,
@@ -131,6 +137,8 @@ fn view(order_id: Uuid, line_id: Uuid, row: &Document) -> Option<Reservation> {
         requested: quantity("requested")?,
         reserved: quantity("reserved")?,
         outstanding: quantity("outstanding")?,
+        ordered: ordered.to_string(),
+        shipped: shipped.to_string(),
         source_event_id: Uuid::parse_str(row.get_str("sourceEventId").ok()?).ok()?,
     })
 }

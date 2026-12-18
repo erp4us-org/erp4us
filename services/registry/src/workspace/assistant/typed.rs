@@ -72,16 +72,27 @@ pub(in crate::workspace) async fn discover(
         for spec in catalog.tools {
             // These names also drive exact reads and record selection. Only their owner
             // can supply the corresponding facts.
-            if matches!(spec.name.as_str(), "article_search" | "open_quotations")
-                && !matches!(
-                    (owner, spec.name.as_str(), spec.permission.as_str()),
-                    (
-                        Owner::MasterData,
-                        "article_search",
-                        "master-data.article.read"
-                    ) | (Owner::Sales, "open_quotations", "sales.quotation.read")
-                )
-            {
+            if matches!(
+                spec.name.as_str(),
+                "article_search"
+                    | "open_quotations"
+                    | "overdue_orders"
+                    | "open_supplier_invoices"
+                    | "supplier_invoices_to_check"
+            ) && !matches!(
+                (owner, spec.name.as_str(), spec.permission.as_str()),
+                (
+                    Owner::MasterData,
+                    "article_search",
+                    "master-data.article.read"
+                ) | (Owner::Sales, "open_quotations", "sales.quotation.read")
+                    | (Owner::Sales, "overdue_orders", "sales.order.read")
+                    | (
+                        Owner::Procurement,
+                        "open_supplier_invoices" | "supplier_invoices_to_check",
+                        "procurement.supplier-invoice.read"
+                    )
+            ) {
                 continue;
             }
             if spec.valid()

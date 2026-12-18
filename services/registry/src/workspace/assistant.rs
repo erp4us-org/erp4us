@@ -424,6 +424,14 @@ impl Answer {
     pub(in crate::workspace) fn result(&self) -> Option<&Table> {
         self.result.as_ref()
     }
+
+    /// The result's column labels in the person's language.
+    pub(in crate::workspace) fn localize(mut self, language: Language) -> Self {
+        if let Some(table) = &mut self.result {
+            table.localize(language == Language::German);
+        }
+        self
+    }
 }
 
 /// The sources of the given steps, each record once, in the order they were read.

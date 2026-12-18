@@ -177,10 +177,56 @@ impl Owners {
     }
 }
 
-/// A printable PDF of a record, from the owner's `{path}/pdf`, read with the caller's own
-/// credentials. Only `200 application/pdf` within the size limit counts.
+/// What a record's owner prints: the PDF at `{path}/pdf`, the EN 16931 XML of a sales invoice
+/// at `{path}/xml`, or the delivery note of a sales order's shipment at
+/// `{path}/shipments/{shipment_id}/delivery-note`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Print {
+    Pdf,
+    InvoiceXml,
+    DeliveryNote(uuid::Uuid),
+}
+
+impl Print {
+    fn suffix(self) -> String {
+        match self {
+            Self::Pdf => "/pdf".into(),
+            Self::InvoiceXml => "/xml".into(),
+            Self::DeliveryNote(shipment) => format!("/shipments/{shipment}/delivery-note"),
+        }
+    }
+
+    pub(crate) fn media_type(self) -> &'static str {
+        match self {
+            Self::InvoiceXml => "application/xml",
+            Self::Pdf | Self::DeliveryNote(_) => crate::content::PDF,
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::InvoiceXml => "xml",
+            Self::Pdf | Self::DeliveryNote(_) => "pdf",
+        }
+    }
+
+    /// The bytes must be what the media type claims: a PDF, or an XML e-invoice (CII or UBL,
+    /// without a document type declaration) as the inbound mail filter accepts it.
+    fn accepts(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::InvoiceXml => {
+                crate::mail_intake::classify(None, "application/xml", bytes)
+                    == Ok(crate::mail_intake::Kind::EInvoice)
+            }
+            Self::Pdf | Self::DeliveryNote(_) => bytes.starts_with(b"%PDF-"),
+        }
+    }
+}
+
+/// A printable file of a record, read from its owner with the caller's own credentials. Only
+/// `200` with the expected media type and content within the size limit counts.
 pub(crate) enum Printable {
-    Pdf { file_name: String, bytes: Vec<u8> },
+    File { file_name: String, bytes: Vec<u8> },
     Refused(Verdict),
 }
 
@@ -190,6 +236,7 @@ impl Owners {
         headers: &HeaderMap,
         scope: Scope,
         entity: &Entity,
+        print: Print,
         max_bytes: usize,
     ) -> Printable {
         let Some(owner) = self.by_kind.get(&entity.kind) else {
@@ -198,7 +245,11 @@ impl Owners {
         let Some(bearer) = headers.get(header::AUTHORIZATION) else {
             return Printable::Refused(Verdict::Hidden);
         };
-        let path = format!("{}/pdf", owner.path.replace("{id}", &entity.id.to_string()));
+        let path = format!(
+            "{}{}",
+            owner.path.replace("{id}", &entity.id.to_string()),
+            print.suffix()
+        );
         let Ok(request) = Request::get(path)
             .header(header::HOST, &owner.host)
             .header(header::CONNECTION, "close")
@@ -223,10 +274,12 @@ impl Owners {
             if status != StatusCode::OK {
                 return Some((status, None));
             }
-            let is_pdf = response
+            let typed = response
                 .headers()
                 .get(header::CONTENT_TYPE)
-                .is_some_and(|value| value.as_bytes() == b"application/pdf");
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim() == print.media_type());
             let name = response
                 .headers()
                 .get(header::CONTENT_DISPOSITION)
@@ -239,13 +292,13 @@ impl Owners {
                 .await
                 .ok()?
                 .to_bytes();
-            Some((status, is_pdf.then(|| (name, body.to_vec()))))
+            Some((status, typed.then(|| (name, body.to_vec()))))
         })
         .await
         .ok()
         .flatten();
         match fetched {
-            Some((StatusCode::OK, Some((name, bytes)))) if bytes.starts_with(b"%PDF-") => {
+            Some((StatusCode::OK, Some((name, bytes)))) if print.accepts(&bytes) => {
                 let file_name = name
                     .filter(|name| {
                         (1..=100).contains(&name.len())
@@ -253,8 +306,8 @@ impl Owners {
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
                     })
-                    .unwrap_or_else(|| format!("{}.pdf", entity.kind));
-                Printable::Pdf { file_name, bytes }
+                    .unwrap_or_else(|| format!("{}.{}", entity.kind, print.extension()));
+                Printable::File { file_name, bytes }
             }
             Some((
                 StatusCode::UNAUTHORIZED
