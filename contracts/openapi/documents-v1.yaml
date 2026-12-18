@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Documents
-  version: 1.10.0
+  version: 1.11.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
@@ -861,7 +861,7 @@ components:
     MailAnalysis:
       type: object
       description: 'What a received mail is and where it belongs. Rules decide at intake; a configured model refines it in the background within its monthly token budget. E-invoices, bulk mail and mails that were not taken are decided by rules only. The model only sorts: it never changes records, and a type it found routes the mail only when no record or e-invoice decided it and no person acted on it.'
-      required: [type, step, purpose, role, priority, summary, customer_order_number, source, model_state, analysed_at]
+      required: [type, step, purpose, role, priority, summary, customer_order_number, lines, source, model_state, analysed_at]
       additionalProperties: false
       properties:
         type: { type: string, enum: [customer_request, customer_order, order_change, supplier_confirmation, delivery_note, supplier_invoice, payment_reminder, complaint, newsletter, other] }
@@ -871,6 +871,17 @@ components:
         priority: { type: string, enum: [high, normal, low], description: Suggested priority }
         summary: { oneOf: [{ type: string, maxLength: 240 }, { type: 'null' }], description: 'One plain sentence in the mail''s language, from the model only; the sender''s data, shown as text' }
         customer_order_number: { oneOf: [{ type: string }, { type: 'null' }], description: 'For customer orders and order changes: the customer''s own order number as written in the mail' }
+        lines:
+          type: array
+          maxItems: 20
+          description: 'For customer requests, from the model only: what the customer asks a price for, with the article as written in the mail. Not checked against master data; the assistant does that before it prepares a quotation.'
+          items:
+            type: object
+            required: [quantity, article]
+            additionalProperties: false
+            properties:
+              quantity: { type: integer, minimum: 1, maximum: 1000 }
+              article: { type: string, maxLength: 80 }
         source: { type: string, enum: [rules, model] }
         model_state: { type: string, enum: [pending, done, disabled, skipped, budget, unavailable, invalid], description: 'pending: waits for the model; disabled: no model configured; skipped: decided by rules; budget: the monthly token budget is used up; unavailable or invalid: the model failed, the rules decided' }
         analysed_at: { oneOf: [{ type: string, format: date-time }, { type: 'null' }] }

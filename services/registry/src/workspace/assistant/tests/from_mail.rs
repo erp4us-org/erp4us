@@ -1,12 +1,14 @@
 use super::{
-    Gateway, Reply,
-    support::{Mock, serve},
+    BEARER, Gateway, ORGANIZATION, Reply, TENANT,
+    support::{Mock, exchange, serve},
 };
 use serde_json::{Value, json};
 
 const MAIL: &str = "00000000-0000-4000-8000-000000000044";
 const PARTNER: &str = "00000000-0000-4000-8000-000000000055";
 const PO: &str = "00000000-0000-4000-8000-000000000011";
+const QUOTATION: &str = "00000000-0000-4000-8000-000000000066";
+const ORDER: &str = "00000000-0000-4000-8000-000000000099";
 
 fn reference(kind: &str, id: &str, number: Option<&str>) -> Value {
     json!({"kind": kind, "id": id, "number": number, "source": "thread", "confidence": "high"})
@@ -30,15 +32,32 @@ async fn start(mail_type: &str, references: Vec<Value>, earlier: Vec<Value>) -> 
         "/v1/procurement/order-purchase-orders?purchase_order_number=PO-00000042&limit=2" => {
             Reply::json(200, &json!({"items": [order]}))
         }
+        "/v1/sales/quotations?quotation_number=SQ-00000012&limit=1" => Reply::json(
+            200,
+            &json!({"items": [{"id": QUOTATION, "revision": 2, "status": "accepted",
+                "quotation_number": "SQ-00000012", "offer": {
+                    "customer": {"id": PARTNER, "code": "CUST-SYN", "name": "Synthetic Works"},
+                    "lines": [], "total": {"amount": "10.00", "currency": "EUR"}}}],
+                "next_after": null}),
+        ),
+        "/v1/sales/quotations/00000000-0000-4000-8000-000000000066/conversion" => {
+            Reply::json(201, &json!({"id": ORDER, "status": "draft", "revision": 1}))
+        }
+        "/v1/documents/mail/00000000-0000-4000-8000-000000000044/assign" => {
+            Reply::json(200, &json!({"id": MAIL}))
+        }
         _ => Reply::json(404, &Value::Null),
     })
     .await;
     let config = json!({"master_data": owner.addr, "inventory": owner.addr, "sales": owner.addr, "documents": owner.addr, "procurement": owner.addr});
     let permissions = [
         "documents.mail.read",
+        "documents.mail.process",
         "procurement.purchase-order.read",
         "procurement.purchase-order.confirmation.write",
         "sales.quotation.read",
+        "sales.quotation.convert",
+        "sales.order.draft.create",
         "sales.order.write",
     ];
     (
@@ -100,4 +119,43 @@ async fn an_order_number_seen_before_warns_instead_of_a_second_order() {
             && answer["answer"].as_str().unwrap().contains("SO-00000009")
     );
     assert!(owner.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[tokio::test]
+async fn confirming_an_order_from_a_mail_ties_the_mail_to_the_order() {
+    let partner = reference("partner", PARTNER, None);
+    let quotation = reference("sales-quotation", QUOTATION, Some("SQ-00000012"));
+    let (gateway, owner) = start("customer_order", vec![partner, quotation], vec![]).await;
+    let (_, answer) = gateway.ask(&format!("prepare mail {MAIL}")).await;
+    let proposal = &answer["proposal"];
+    assert_eq!(proposal["details"]["mail"]["id"], MAIL, "{answer}");
+    assert!(owner.requests().iter().all(|r| r.method == "GET"));
+
+    let (tenant, organization) = (TENANT.to_string(), ORGANIZATION.to_string());
+    let (status, result) = exchange(
+        gateway.addr,
+        "POST",
+        proposal["confirm"].as_str().unwrap(),
+        &[
+            ("authorization", BEARER),
+            ("x-erp4us-tenant", &tenant),
+            ("x-erp4us-organization", &organization),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "{result}");
+    let writes: Vec<_> = owner
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "POST")
+        .collect();
+    assert_eq!(writes.len(), 2, "the conversion, then the mail");
+    assert!(writes[1].path.ends_with(&format!("/mail/{MAIL}/assign")));
+    assert_eq!(writes[1].headers["authorization"], BEARER);
+    let body: Value = serde_json::from_str(&writes[1].body).unwrap();
+    assert_eq!(
+        body,
+        json!({"references": [{"kind": "sales-order", "id": ORDER}]})
+    );
 }

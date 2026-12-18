@@ -7,6 +7,9 @@
 //! and its answer, success or problem, is passed through. A proposal executes once: a repeated
 //! confirmation returns the recorded answer, and when the outcome is unknown the same command
 //! ID is sent again, so the owner's idempotency decides. Proposals expire and can be cancelled.
+//! A quotation or order prepared from a received mail ties that mail to the new record once
+//! the owner created it (#820), with the person's own credentials; if that fails, the record
+//! stands and the mail can still be assigned by hand.
 use super::{Workspace, assistant::Prepared};
 use crate::scope_header;
 use axum::{
@@ -325,6 +328,27 @@ fn claim(entries: &mut HashMap<Uuid, Entry>, id: Uuid, scope: Scope) -> Step {
     }
 }
 
+/// The mail a proposal was prepared from and the record the owner created, as a reference.
+fn mail_record(command: &Prepared, created: &Value) -> Option<(Uuid, Value)> {
+    use super::assistant::Kind;
+    let mail = command.details["mail"]["id"]
+        .as_str()
+        .and_then(|id| Uuid::try_parse(id).ok())?;
+    let (kind, number) = match command.kind {
+        Kind::SalesQuotation => ("sales-quotation", "quotation_number"),
+        Kind::SalesOrderFromQuotation => ("sales-order", "order_number"),
+        _ => return None,
+    };
+    let id = created["id"]
+        .as_str()
+        .and_then(|id| Uuid::try_parse(id).ok())?;
+    let mut reference = json!({ "kind": kind, "id": id });
+    if let Some(number) = created[number].as_str() {
+        reference["number"] = json!(number);
+    }
+    Some((mail, reference))
+}
+
 pub(super) async fn confirm(
     State(workspace): State<Arc<Workspace>>,
     Path(proposal): Path<String>,
@@ -364,6 +388,25 @@ pub(super) async fn confirm(
             )
             .await
     };
+    if let Ok(delivered) = &sent
+        && delivered.status.is_success()
+        && let Some((mail, reference)) = mail_record(&command, &delivered.body)
+    {
+        let path = format!("/v1/documents/mail/{mail}/assign");
+        let assigned = workspace
+            .owners
+            .send(
+                super::owner::Owner::Documents,
+                &path,
+                &json!({ "references": [reference] }),
+                scope,
+                &bearer,
+            )
+            .await;
+        if !assigned.is_ok_and(|assigned| assigned.status.is_success()) {
+            tracing::warn!("The mail of a confirmed proposal could not be tied to its record");
+        }
+    }
     let Ok(mut entries) = workspace.proposals.0.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
