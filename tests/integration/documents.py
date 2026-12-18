@@ -50,7 +50,9 @@ except ImportError:
     API = None
 SHAPES = (
     ("GET", r"/v1/documents/mailbox", "Mailbox"), ("POST", r"/v1/documents/mailbox/test", "MailboxTest"),
-    ("GET", r"/v1/documents/mail", "MailPage"), ("GET", r"/v1/documents/mail/[^/]+", "Mail"),
+    ("GET", r"/v1/documents/mail", "MailPage"), ("GET", r"/v1/documents/mail/work", "MailWorkPage"),
+    ("GET", r"/v1/documents/mail/[^/]+", "Mail"), ("DELETE", r"/v1/documents/mail/[^/]+", "Mail"),
+    ("POST", r"/v1/documents/mail/[^/]+/(?:assign|priority|done)", "Mail"),
     ("POST", r"/v1/documents/mail/outbound", "Mail"),
     ("GET", r"/v1/documents/mailboxes", "MailboxList"), ("POST", r"/v1/documents/mailboxes", "MailboxEntry"),
     ("POST", r"/v1/documents/mailboxes/[^/]+/(?:enable|disable)", "MailboxEntry"),

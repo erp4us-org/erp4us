@@ -1332,6 +1332,7 @@ dependencies = [
  "base64 0.22.1",
  "cfb",
  "erp4us-identity",
+ "erp4us-messaging",
  "erp4us-model-adapter",
  "erp4us-owner-http",
  "erp4us-s3",
@@ -3162,6 +3163,7 @@ name = "procurement"
 version = "0.4.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "erp4us-article-code",
  "erp4us-assistant-tools",
  "erp4us-booking-batch",

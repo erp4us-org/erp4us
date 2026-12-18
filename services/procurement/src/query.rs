@@ -700,6 +700,7 @@ pub(super) async fn serve() -> io::Result<()> {
     let supplier_quote_review_key =
         crate::supplier_quotes::review::ReviewKey::load()?.map(Arc::new);
     let confirmation_documents = crate::supplier_confirmation_source::DocumentsOwner::from_env()?;
+    let mail_intake = supplier_invoice_http::MailIntakeKey::from_env()?.map(Arc::new);
     let order_purchases = crate::order_purchasing::store::Store::open(store.database()).await?;
     let supplier_invoices = crate::supplier_invoices::store::Store::open(store.database()).await?;
     let invoice_exports =
@@ -750,6 +751,7 @@ pub(super) async fn serve() -> io::Result<()> {
             .merge(supplier_invoice_http::routes(
                 supplier_invoices,
                 confirmation_documents.clone(),
+                mail_intake,
             ))
             .merge(supplier_confirmation_http::routes(confirmation_documents))
             .merge(supplier_confirmation_http::observed_delivery_routes(

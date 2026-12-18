@@ -39,7 +39,7 @@ SCOPE_A = (doc.TENANT, doc.COMPANY_A)
 SCOPE_B = (doc.TENANT, doc.COMPANY_B)
 NO_MAILBOX = (doc.OTHER_TENANT, doc.COMPANY_A)
 MAIL_PERMISSIONS = ["documents.mail.read", "documents.mail.send", "documents.mailbox.manage",
-                    "documents.mail.configure"]
+                    "documents.mail.configure", "documents.mail.process"]
 
 
 @contextmanager
@@ -408,6 +408,37 @@ def exercise_thread(call, ports):
         {"kind": "sales-order", "id": None, "number": "SO-00000099", "source": "number", "confidence": "low"}], item
 
 
+def exercise_work(call, ports):
+    """Received mail as work: the purchasing list, priority, assignment, done and delete."""
+    work = call.ok(200, "GET", "/v1/documents/mail/work?role=purchasing")
+    answer = next(item for item in work["items"] if item["message_id"] == "ab-4711@supplier.example")
+    assert any(count["purpose"] == "purchasing" and count["new"] >= 1 for count in work["counts"]), work
+    asked = call.ok(200, "GET", "/v1/documents/mail?number=SO-00000099")["items"][0]
+    assert asked["work"]["purpose"] == "general", asked  # a candidate alone does not route it
+    assert call.ok(200, "POST", f"/v1/documents/mail/{asked['id']}/priority", {"priority": "high"})["work"]["priority"] == "high"
+    assert call.ok(200, "GET", "/v1/documents/mail/work?role=administrator")["items"][0]["id"] == asked["id"]
+    order = str(uuid4())
+    assigned = call.ok(200, "POST", f"/v1/documents/mail/{asked['id']}/assign", {
+        "references": [{"kind": "sales-order", "id": order, "number": "SO-00000099"}]})
+    assert assigned["work"]["state"] == "assigned" and assigned["candidates"] == [], assigned
+    assert assigned["references"] == [{"kind": "sales-order", "id": order, "number": "SO-00000099",
+                                       "source": "person", "confidence": "high"}], assigned
+    done = call.ok(200, "POST", f"/v1/documents/mail/{asked['id']}/done")
+    assert done["work"]["state"] == "done" and done["history"][-1]["action"] == "done", done
+    assert asked["id"] not in {item["id"] for item in call.ok(200, "GET", "/v1/documents/mail/work")["items"]}
+
+    # Delete hides the answer, removes its stored PDF and moves it to the trash folder.
+    call.ok(200, "GET", f"/v1/documents/mail/{answer['id']}/attachments/0")
+    deleted = call.ok(200, "DELETE", f"/v1/documents/mail/{answer['id']}")
+    assert deleted["work"]["state"] == "deleted" and deleted["trash"]["state"] == "pending", deleted
+    call.fails(404, "GET", f"/v1/documents/mail/{answer['id']}/attachments/0")
+    conversation = f"/v1/documents/mail?reference=order-purchase-order:{PURCHASE_ORDER}"
+    assert answer["id"] not in {item["id"] for item in call.ok(200, "GET", conversation)["items"]}
+    eventually(lambda: call.ok(200, "GET", f"/v1/documents/mail/{answer['id']}")["trash"]["state"] == "moved",
+               "the deleted mail in the trash folder")
+    assert not any(b"ab-4711@supplier.example" in raw for raw in inbox(ports)[1])
+
+
 def exercise_mailboxes(call, ports):
     """Several mailboxes with purposes for a company set up in Administration."""
     path = "/v1/documents/mailboxes"
@@ -463,10 +494,11 @@ def main():
                 exercise_outbound(call, Client(md_port), ports)
                 exercise_panel(call, ports)
                 exercise_thread(call, ports)
+                exercise_work(call, ports)
                 exercise_mailboxes(call, ports)
             log = (Path(directory) / "documents-mail.log").read_text()
             assert PASSWORD not in log and "wrong-synthetic-pass" not in log, "a mail password reached the log"
-    print("Documents mail: inbound once per Message-ID, connection test, idempotent sending, settings from Administration passed")
+    print("Documents mail: inbound once per Message-ID, connection test, idempotent sending, settings from Administration, threads and mail as work passed")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Company mail events (received, matched, assigned, done, deleted) with the records the mail belongs to and where each came from. Mail text never leaves in an event.",
+  "$ref": "nats-envelope-v1.json",
+  "required": ["tenantId", "organizationId", "actor"],
+  "properties": {
+    "messageType": {"pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.documents\\.event\\.mail\\.(received|matched|assigned|done|deleted)\\.v1$"},
+    "protocolVersion": {"const": "1.0.0"},
+    "schemaVersion": {"const": "1.0.0"},
+    "sourceService": {"const": "erp4us.documents"},
+    "payload": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mailId", "direction", "messageId", "references", "provenance"],
+      "properties": {
+        "mailId": {"$ref": "nats-envelope-v1.json#/$defs/id"},
+        "direction": {"enum": ["inbound", "outbound"]},
+        "mailboxId": {"type": ["string", "null"]},
+        "messageId": {"type": "string", "minLength": 1, "maxLength": 260},
+        "references": {
+          "type": "array", "maxItems": 40,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["kind", "id", "source", "confidence"],
+            "properties": {
+              "kind": {"type": "string"},
+              "id": {"oneOf": [{"$ref": "nats-envelope-v1.json#/$defs/id"}, {"type": "null"}]},
+              "number": {"type": "string"},
+              "source": {"enum": ["thread", "number", "sender", "person", "e_invoice", "sent"]},
+              "confidence": {"enum": ["high", "medium", "low"]}
+            }
+          }
+        },
+        "work": {
+          "oneOf": [{"type": "null"}, {
+            "type": "object", "additionalProperties": false,
+            "required": ["state", "priority", "purpose"],
+            "properties": {
+              "state": {"enum": ["new", "assigned", "done", "deleted"]},
+              "priority": {"enum": ["high", "normal", "low"]},
+              "purpose": {"enum": ["sales", "purchasing", "invoices_in", "invoices_out", "service", "general"]}
+            }
+          }]
+        },
+        "provenance": {
+          "type": "object", "additionalProperties": false,
+          "required": ["sourceKind", "mailId"],
+          "properties": {
+            "sourceKind": {"const": "mail"},
+            "mailId": {"$ref": "nats-envelope-v1.json#/$defs/id"},
+            "matchSource": {"oneOf": [{"enum": ["thread", "number", "sender", "person", "e_invoice", "sent"]}, {"type": "null"}]}
+          }
+        }
+      }
+    }
+  }
+}

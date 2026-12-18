@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Documents
-  version: 1.8.0
+  version: 1.9.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
   - AccessToken: []
@@ -575,6 +575,7 @@ paths:
         - { name: reference, in: query, description: 'Mail in both directions belonging to one record, as kind:id: the conversation at the record', schema: { type: string } }
         - { name: number, in: query, description: 'Mail naming one of our record numbers, e.g. PO-00000007, also before it is tied to a record; with reference, either', schema: { type: string } }
         - { name: before, in: query, description: 'Only mail stored before this time; pass the last item''s created_at for the next page', schema: { type: string, format: date-time } }
+        - { name: include_deleted, in: query, description: Also mail deleted in erp4us, schema: { type: boolean, default: false } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
       responses:
         '200':
@@ -602,6 +603,25 @@ paths:
         '413': { description: The attachments exceed the configured size limit }
         '422': { description: 'Invalid recipients, subject, text or attachments' }
         default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mail/work:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listMailWork
+      description: Requires documents.mail.process. Received mail to work on in a process step, highest priority first, then oldest first. A purpose belongs to one predefined role (sales and invoices_out to sales, purchasing and invoices_in to purchasing, service and general to administrator). counts gives the new mail per purpose over the whole company.
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [new, assigned, done], default: new } }
+        - { name: purpose, in: query, schema: { $ref: '#/components/schemas/MailPurpose' } }
+        - { name: role, in: query, description: 'Every purpose this role works', schema: { type: string, enum: [sales, purchasing, administrator] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: The work list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MailWorkPage' }
+        default: { $ref: '#/components/responses/Failure' }
   /v1/documents/mail/{id}:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -616,6 +636,64 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Mail' }
+        default: { $ref: '#/components/responses/Failure' }
+    delete:
+      operationId: deleteMail
+      description: Requires documents.mail.process. Hides a received mail, removes its stored attachments that no other kept mail holds, and moves it to the mailbox's trash folder on the next poll (see trash; an error stays visible and is retried). Repeating returns the deleted mail. A mail a record was created from (a supplier invoice from its e-invoice) cannot be deleted; mark it done.
+      responses:
+        '200': { description: The deleted mail, content: { application/json: { schema: { $ref: '#/components/schemas/Mail' } } } }
+        '409': { description: 'A record was created from the mail, its e-invoice is still being handed over, or it changed meanwhile' }
+        '422': { description: Not a received mail }
+        '503': { description: Document storage is unavailable; retry }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mail/{id}/assign:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: assignMail
+      description: Requires documents.mail.process. Ties a received mail to records (source person, high confidence; a matching candidate is dropped), to the purpose that works it, and/or to the partner who sent it (later mail from the address is tied to the partner). A new mail becomes assigned. Without a purpose, the purpose follows the first named record.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssignMail' }
+      responses:
+        '200': { description: The changed mail, content: { application/json: { schema: { $ref: '#/components/schemas/Mail' } } } }
+        '409': { description: 'The mail was deleted, or changed meanwhile; load it again' }
+        '422': { description: 'Not a received mail, or invalid input' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mail/{id}/priority:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: setMailPriority
+      description: Requires documents.mail.process. Sets the priority of a received mail.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MailPriority' }
+      responses:
+        '200': { description: The changed mail, content: { application/json: { schema: { $ref: '#/components/schemas/Mail' } } } }
+        '409': { description: 'The mail was deleted, or changed meanwhile; load it again' }
+        '422': { description: 'Not a received mail, or invalid input' }
+        default: { $ref: '#/components/responses/Failure' }
+  /v1/documents/mail/{id}/done:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/Id'
+    post:
+      operationId: markMailDone
+      description: Requires documents.mail.process. Marks a received mail as worked; repeating returns it unchanged.
+      responses:
+        '200': { description: The changed mail, content: { application/json: { schema: { $ref: '#/components/schemas/Mail' } } } }
+        '409': { description: 'The mail was deleted, or changed meanwhile; load it again' }
+        '422': { description: 'Not a received mail, or invalid input' }
         default: { $ref: '#/components/responses/Failure' }
   /v1/documents/mail/{id}/attachments/{index}:
     parameters:
@@ -705,9 +783,10 @@ components:
       description: 'What a mailbox is for. invoices_in are supplier invoices, invoices_out our invoices and payment reminders.'
     MailboxStatus:
       type: object
-      required: [id, name, purposes, enabled, imap, smtp, last_poll_at, last_success_at, last_error]
+      required: [id, name, purposes, enabled, imap, smtp, last_poll_at, last_success_at, last_error, trash_failures]
       additionalProperties: false
       properties:
+        trash_failures: { type: integer, minimum: 0, description: Deleted mails whose move to the trash folder has an error }
         id: { type: string }
         name: { oneOf: [{ type: string }, { type: 'null' }] }
         purposes: { type: array, items: { $ref: '#/components/schemas/MailPurpose' } }
@@ -875,6 +954,7 @@ components:
         kind: { type: string, enum: [pdf, e_invoice, png, jpeg, text, csv], description: 'The type found in the content of an accepted attachment' }
         reason: { type: string, description: 'Why the attachment was skipped, in plain words, for example "archives are not processed"' }
         sha256: { type: string, description: 'Checksum of the stored bytes of an accepted attachment' }
+        removed: { type: boolean, description: The stored bytes were removed when the mail was deleted }
     Mail:
       type: object
       required: [id, direction, state, message_id, from, to, subject, attachments, about, command_id, size_bytes, attempts, error, created_at, sent_at]
@@ -906,6 +986,70 @@ components:
         sender_known: { type: boolean, description: 'Received mail: false when the sender is neither tied to a partner nor someone the company wrote to' }
         work: { $ref: '#/components/schemas/MailWork' }
         history: { type: array, items: { $ref: '#/components/schemas/MailHistoryEntry' } }
+        trash:
+          type: object
+          description: 'A deleted mail: its move to the mailbox''s trash folder'
+          required: [state, attempts, error, updated_at]
+          additionalProperties: false
+          properties:
+            state: { type: string, enum: [pending, moved, not_found, failed], description: 'not_found: it was no longer in the folder; failed: delete it in the mail program' }
+            attempts: { type: integer, minimum: 0 }
+            error: { oneOf: [{ type: string }, { type: 'null' }] }
+            updated_at: { type: string, format: date-time }
+        handoffs:
+          type: array
+          description: E-invoice attachments handed to the supplier invoice check automatically
+          items:
+            type: object
+            required: [attachment_index, state, supplier_invoice_id, detail, attempts]
+            additionalProperties: false
+            properties:
+              attachment_index: { type: integer, minimum: 0 }
+              state: { type: string, enum: [pending, done, refused, failed] }
+              supplier_invoice_id: { oneOf: [{ type: string, format: uuid }, { type: 'null' }] }
+              detail: { oneOf: [{ type: string }, { type: 'null' }] }
+              attempts: { type: integer, minimum: 0 }
+    MailWorkPage:
+      type: object
+      required: [items, counts]
+      additionalProperties: false
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Mail' } }
+        counts:
+          type: array
+          items:
+            type: object
+            required: [purpose, role, new, high]
+            additionalProperties: false
+            properties:
+              purpose: { $ref: '#/components/schemas/MailPurpose' }
+              role: { type: string }
+              new: { type: integer, minimum: 0 }
+              high: { type: integer, minimum: 0, description: Of those with high priority }
+    AssignMail:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        references:
+          type: array
+          maxItems: 10
+          items:
+            type: object
+            required: [kind, id]
+            additionalProperties: false
+            properties:
+              kind: { type: string }
+              id: { type: string, format: uuid }
+              number: { type: string, maxLength: 40 }
+        purpose: { $ref: '#/components/schemas/MailPurpose' }
+        partner: { type: string, format: uuid }
+    MailPriority:
+      type: object
+      required: [priority]
+      additionalProperties: false
+      properties:
+        priority: { type: string, enum: [high, normal, low] }
     MailPage:
       type: object
       required: [items]
