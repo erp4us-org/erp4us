@@ -9,7 +9,8 @@
 use crate::{
     allocate,
     consumer::{FactLine, Intent, OrderFact},
-    legacy_stock, line_key,
+    line_key,
+    order_receipt::stock::{Hold, Pool},
     preview::{Rule, Warehouse, reservations, scoped},
     stock_admission,
 };
@@ -24,9 +25,12 @@ use uuid::Uuid;
 const ACTOR: &str = "inventory.sales-order";
 
 /// Reservation fields of a line no warehouse step has touched yet.
-const PLAIN_LINE: [&str; 11] = [
+const PLAIN_LINE: [&str; 14] = [
     "_id",
     "stock",
+    "articleVersion",
+    "reservedVersions",
+    "offeredVersion",
     "requested",
     "reserved",
     "outstanding",
@@ -146,7 +150,14 @@ fn plan(
             }
         }
         let stock = warehouse.stock_key(&line.sku, line.product_revision.as_deref());
-        if row.contains_key("cancellation") || row.get_document("stock") != Ok(&stock) {
+        let offered = line
+            .article_version
+            .as_ref()
+            .map(|version| version.document());
+        if row.contains_key("cancellation")
+            || row.get_document("stock") != Ok(&stock)
+            || row.get("offeredVersion") != offered.map(Bson::Document).as_ref()
+        {
             return Ok(Err("line-conflict"));
         }
         if ordered(row) == Some(line.requested) {
@@ -175,17 +186,25 @@ fn intent(warehouse: Warehouse, fact: &OrderFact) -> Document {
         .lines
         .iter()
         .map(|line| {
-            Bson::Document(doc! {
+            let mut item = doc! {
                 "line": line_key(&scope, fact.order_id, line.line_id),
                 "stock": warehouse.stock_key(&line.sku, line.product_revision.as_deref()),
                 "requested": line.requested,
-            })
+            };
+            if let Some(version) = &line.article_version {
+                item.insert("offeredVersion", version.document());
+            }
+            Bson::Document(item)
         })
         .collect();
-    doc! {
+    let mut intent = doc! {
         "order": fact.order_id.to_string(), "revision": i64::from(fact.revision),
         "kind": fact.intent.name(), "lines": lines,
+    };
+    if let Some(customer) = fact.customer_id {
+        intent.insert("customerId", customer.to_string());
     }
+    intent
 }
 
 /// The inbox intent a v1 confirmation recorded before order events.
@@ -193,6 +212,9 @@ fn line_intent(warehouse: Warehouse, fact: &OrderFact) -> Option<Document> {
     let [line] = fact.lines.as_slice() else {
         return None;
     };
+    if fact.customer_id.is_some() || line.article_version.is_some() {
+        return None;
+    }
     let scope = scoped(warehouse.tenant, warehouse.organization);
     Some(doc! {
         "line": line_key(&scope, fact.order_id, line.line_id),
@@ -258,6 +280,12 @@ async fn apply_once(
     let outcome = if fact.whole_order && i64::from(fact.revision) <= applied {
         Outcome::Ignored
     } else {
+        if let Some(customer) = fact.customer_id
+            && let Some(previous) = record.as_ref().and_then(|row| row.get("customerId"))
+            && previous.as_str() != Some(customer.to_string().as_str())
+        {
+            return Err(Error::custom(Rule::ConflictingMessage));
+        }
         let rows: Vec<Document> = reservations(db)
             .find(doc! {
                 "_id.tenantId": scope.get_str("tenantId").map_err(Error::custom)?,
@@ -321,6 +349,9 @@ async fn apply_once(
                     "updatedAt": DateTime::now(), "schemaVersion": 1,
                 };
                 // Goods receipt serves waiting orders by this date.
+                if let Some(customer) = fact.customer_id {
+                    set.insert("customerId", customer.to_string());
+                }
                 if fact.whole_order && fact.intent != Intent::Cancelled {
                     set.insert(
                         "deliveryDate",
@@ -371,14 +402,23 @@ async fn run(
             let key = line_key(&scope, fact.order_id, line.line_id);
             let stock = warehouse.stock_key(&line.sku, line.product_revision.as_deref());
             open_stock(session, db, &stock).await?;
-            allocate(session, db, &stock, &key, line.requested).await?;
+            allocate(
+                session,
+                db,
+                &stock,
+                &key,
+                line.requested,
+                line.article_version.as_ref(),
+            )
+            .await?;
+            let metadata = doc! {
+                "sourceEventId": fact.message_id.to_string(),
+                "actor": "inventory.sales-confirmed", "salesRevision": revision,
+            };
             reservations(db)
                 .update_one(
                     doc! {"_id": &key, "sourceEventId": {"$exists": false}},
-                    doc! {"$set": {
-                        "sourceEventId": fact.message_id.to_string(),
-                        "actor": "inventory.sales-confirmed", "salesRevision": revision,
-                    }},
+                    doc! {"$set": metadata},
                 )
                 .session(session)
                 .await?;
@@ -386,19 +426,14 @@ async fn run(
         Step::Adjust { row, requested } => {
             let row = &rows[row];
             let before = row.get_i32("reserved").map_err(Error::custom)?;
-            let reserved = rebalance(session, db, warehouse, row, requested).await?;
-            guarded(
-                session,
-                db,
-                row,
-                doc! {"$set": {
-                    "requested": requested, "reserved": reserved,
-                    "outstanding": requested - reserved, "salesRevision": revision,
-                    "updatedAt": DateTime::now(),
-                }},
-            )
-            .await?;
-            if reserved < before {
+            let hold = rebalance(session, db, warehouse, row, requested).await?;
+            let set = doc! {
+                "requested": requested,
+                "outstanding": requested - hold.reserved, "salesRevision": revision,
+                "updatedAt": DateTime::now(),
+            };
+            guarded(session, db, row, hold.update(set)?).await?;
+            if hold.reserved < before {
                 return Ok(Some(stock_of(row)?));
             }
         }
@@ -449,7 +484,7 @@ async fn serve_waiting(
         db,
         (warehouse.tenant, warehouse.organization),
         &balance,
-        0,
+        Pool::read(&balance)?,
     )
     .await?;
     Ok(())
@@ -487,8 +522,7 @@ async fn rebalance(
     warehouse: Warehouse,
     row: &Document,
     requested: i32,
-) -> Result<i32> {
-    let reserved = row.get_i32("reserved").map_err(Error::custom)?;
+) -> Result<Hold> {
     let stock = row.get_document("stock").map_err(Error::custom)?;
     for (field, expected) in [
         ("tenantId", warehouse.tenant),
@@ -505,25 +539,10 @@ async fn rebalance(
         .session(&mut *session)
         .await?
         .ok_or_else(|| Error::custom("missing stock balance"))?;
-    let available = legacy_stock::available(&balance).map_err(Error::custom)?;
-    let free = available
-        .checked_add(reserved)
-        .ok_or_else(|| Error::custom("cannot restore stock balance"))?;
-    let again = requested.min(free);
-    let after = free - again;
-    if after != available {
-        let result = balances
-            .update_one(
-                doc! {"_id": stock, "available": available},
-                doc! {"$set": {"available": after}},
-            )
-            .session(&mut *session)
-            .await?;
-        if result.matched_count != 1 {
-            return Err(Error::custom("cannot restore stock balance"));
-        }
-    }
-    Ok(again)
+    let mut pool = Pool::read(&balance)?;
+    let hold = pool.resize(row, requested)?;
+    pool.save(session, db, &balance).await?;
+    Ok(hold)
 }
 
 /// Updates the row only if its amounts are still as read.
@@ -563,6 +582,7 @@ mod tests {
             line_id: Uuid::from_u128(id),
             sku: "NM-2000".into(),
             product_revision: Some("A".into()),
+            article_version: None,
             requested,
         }
     }
@@ -572,6 +592,7 @@ mod tests {
             message_id: Uuid::from_u128(9),
             correlation_id: Uuid::from_u128(9),
             order_id: Uuid::from_u128(7),
+            customer_id: None,
             revision: 3,
             intent,
             lines,
@@ -589,6 +610,33 @@ mod tests {
             "schemaVersion": 1, "createdAt": DateTime::from_millis(0),
             "actor": "inventory.sales-confirmed", "sourceEventId": "x",
         }
+    }
+
+    #[test]
+    fn changes_preserve_the_offered_version_even_if_reserved_stock_differs() {
+        let version = doc! {"articleId": Uuid::from_u128(20).to_string(),
+        "versionId": Uuid::from_u128(21).to_string(), "label": "v1.1"};
+        let mut saved = row(10, 2);
+        saved.insert("stock", WAREHOUSE.stock_key("NM-2000", None));
+        saved.insert("offeredVersion", version.clone());
+        saved.insert(
+            "articleVersion",
+            doc! {"articleId": Uuid::from_u128(20).to_string(),
+            "versionId": Uuid::from_u128(22).to_string(), "label": "v1.2"},
+        );
+        let mut wanted = line(10, 3);
+        wanted.product_revision = None;
+        wanted.article_version = Some(mongodb::bson::from_document(version).unwrap());
+        let mut change = fact(Intent::Changed, vec![wanted]);
+        let original = intent(WAREHOUSE, &change);
+        let rows = [saved];
+        assert!(matches!(plan(WAREHOUSE, &change, &rows), Ok(Ok(_))));
+        change.lines[0].article_version = None;
+        assert_ne!(intent(WAREHOUSE, &change), original);
+        assert_eq!(
+            plan(WAREHOUSE, &change, &rows).unwrap(),
+            Err("line-conflict")
+        );
     }
 
     #[test]

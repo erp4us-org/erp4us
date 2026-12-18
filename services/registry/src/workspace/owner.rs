@@ -98,6 +98,7 @@ impl PlannedPurchaseLine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Owner {
+    Registry,
     MasterData,
     Inventory,
     Sales,
@@ -109,6 +110,7 @@ pub(super) enum Owner {
 impl Owner {
     pub(super) const fn service(self) -> &'static str {
         match self {
+            Self::Registry => "registry",
             Self::MasterData => "master-data",
             Self::Inventory => "inventory",
             Self::Sales => "sales",
@@ -180,6 +182,7 @@ impl Owners {
 
     fn address(&self, owner: Owner) -> Option<SocketAddr> {
         match owner {
+            Owner::Registry => None,
             Owner::MasterData => Some(self.master_data),
             Owner::Inventory => Some(self.inventory),
             Owner::Sales => self.sales,

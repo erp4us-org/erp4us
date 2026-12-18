@@ -175,6 +175,14 @@ def assistant_tools(supplier, foreign):
                             {"skus": skus, "sort": "sales_price", "limit": 1})
     assert status == 200 and table["total"] == 2, table
     assert [row["sku"] for row in table["rows"]] == [cheaper["sku"]]
+    status, _, table = call(f"{tools}/article_search", {"limit": 3})
+    assert status == 200 and len(table["rows"]) == 3 and table["total"] >= 3, table
+    status, _, table = call(f"{tools}/article_search",
+                            {"name_contains": "MOTOR", "kind": "bought_in_part", "skus": skus,
+                             "sort": "sales_price", "direction": "desc", "limit": 1})
+    assert status == 200 and table["total"] == 2 and table["rows"][0]["article_id"] == motor["id"], table
+    for wrong in ({"direction": "down"}, {"text": ""}, {"limit": 51}, {"name_contains": " "}):
+        assert call(f"{tools}/article_search", wrong)[0] == 422
     status, _, table = call(f"{tools}/article_search", {"text": "synthetic tool motor"})
     assert status == 200 and motor["sku"] in [row["sku"] for row in table["rows"]], table
 
@@ -216,6 +224,8 @@ def versions(foreign):
     assert status == 201 and draft["state"] == "draft" and draft["label"] is None, draft
     assert write(path, {"reason": "Second draft"})[0] == 409
     release = f"{path}/{draft['id']}/release"
+    preparer = token(subject="synthetic-version-preparer")
+    assert call(release, {"expected_revision": 1, "replaces_previous": True}, bearer=preparer)[0] == 403
     assert write(release, {"expected_revision": 2, "replaces_previous": True})[0] == 409
     status, _, minor = write(release, {"expected_revision": 1, "replaces_previous": True})
     assert status == 200 and minor["label"] == "v1.1" and minor["files"] == [drawing], minor
@@ -233,6 +243,39 @@ def versions(foreign):
     status, _, first = write(files, {"expected_revision": 1, "files": [drawing]})
     assert status == 200 and first["files"] == [drawing] and first["revision"] == 2, first
     assert write(files, {"expected_revision": 1, "files": []})[0] == 409
+
+    def lifecycle(item):
+        return f"{path}/{item['id']}/change-lifecycle"
+
+    spare = {"expected_revision": major["revision"], "state": "spare_parts_only",
+             "reason": "Keep for installed machines"}
+    retire = {**spare, "state": "discontinued", "reason": "Replacement approved"}
+    assert call(lifecycle(major), spare, bearer=preparer)[0] == 403
+    assert call(lifecycle(major), spare, bearer=steward, scope=(TENANT, OTHER_ORGANIZATION))[0] == 404
+    assert write(lifecycle(major), retire)[0] == 409
+    assert write(lifecycle(major), {**spare, "reason": " "})[0] == 422
+    assert write(lifecycle(major), {**spare, "changed_by": ACTOR})[0] in (400, 422)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: write(lifecycle(major), spare), range(2)))
+    assert sorted(result[0] for result in results) == [200, 409], results
+    changed = next(item for status, _, item in results if status == 200)
+    article_path = f"/v1/articles/{plate['id']}"
+    assert call(article_path)[2]["current_version"]["state"] == "spare_parts_only"
+    assert write(lifecycle(major), retire)[0] == 409
+    status, _, retired = write(lifecycle(major), {**retire, "expected_revision": changed["revision"]})
+    assert status == 200 and retired["changes"][:1] == changed["changes"]
+    assert [(entry["state"], entry["reason"], entry["changed_by"]) for entry in retired["changes"]] == [
+        (command["state"], command["reason"], ARTICLE_STEWARD_ACTOR) for command in (spare, retire)]
+    assert write(lifecycle(major), {**spare, "expected_revision": retired["revision"]})[0] == 409
+    assert call(path)[2]["current_version_id"] == major["id"]
+    assert call(article_path)[2]["current_version"]["state"] == "discontinued"
+    status, _, draft = write(path, {"reason": "New plate"})
+    assert write(lifecycle(draft), {**spare, "expected_revision": 1})[0] == 409
+    status, _, newer = write(f"{path}/{draft['id']}/release", {"expected_revision": 1, "replaces_previous": True})
+    assert status == 200 and newer["label"] == "v2.1"
+    assert write(lifecycle(first), {**spare, "expected_revision": first["revision"]})[0] == 200
+    current = call(article_path)[2]["current_version"]
+    assert current["id"] == newer["id"] and current["state"] == "released"
 
 
 if __name__ == "__main__":

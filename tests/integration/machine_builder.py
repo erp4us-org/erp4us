@@ -232,6 +232,8 @@ def main():
             cents(250 * Decimal(screws["sales_price"]["amount"]) / 100),
             cents(Decimal("2.5") * Decimal(service["sales_price"]["amount"]))]
     lines = quote["offer"]["lines"]
+    assert all(line["article_version"]["version_id"] for line in lines[:3]), lines
+    assert "article_version" not in lines[3], lines
     assert [line["net"] for line in lines] == [eur(net) for net in nets], lines
     assert [(line["name"], Decimal(line["unit_price"]["amount"]), line["unit_price"]["per"]) for line in lines] == [
         (article["name"], Decimal(article["sales_price"]["amount"]), article["sales_price"]["per"])
@@ -257,8 +259,10 @@ def main():
     assert order_number.startswith("SO-")
     assert [line["unit_price"]["per"] for line in order["lines"]] == [each(1), each(1), each(100), hours(1)], order
     assert [line["net"] for line in order["lines"]] == [eur(net) for net in nets], order
+    assert [line.get("article_version") for line in order["lines"]] == [line.get("article_version") for line in lines]
     machine_line, spare_line, screw_line, service_line = (line["id"] for line in order["lines"])
     for pdf in (document(path), document(f"{ORDERS}/{order['id']}")):
+        assert f"({MACHINE} {lines[0]['article_version']['label']})".encode() in pdf
         assert b"(per 100 EA)" in pdf and f"({nets[2]} EUR)".encode() in pdf
 
     # 3. What is missing: no machine in stock, a few spare parts and screws at most. The screws
@@ -300,11 +304,14 @@ def main():
     assert ordered[SCREWS]["missing"] == each(0), ordered
 
     # 5. Goods receipt: one machine first, then all spare parts and screws; all go to this order.
-    def receive(draft, quantities):
+    def receive(draft, quantities, actual=None):
         eventually(lambda: in_inventory(draft["purchase_order_id"]), "issued purchase order in Inventory")
         assert {line["sku"] for line in draft["lines"]} == set(quantities), draft
         received = [{"line_id": line["line_id"], "quantity": each(quantities[line["sku"]])}
                     for line in draft["lines"]]
+        if actual:
+            [unit] = received
+            unit["version_id"] = actual
         status, _, receipt = inventory(f"/v1/inventory/purchase-orders/{draft['purchase_order_id']}/receipts",
                                        command(lines=received))
         assert status == 201, (status, receipt)
@@ -339,6 +346,14 @@ def main():
                             shipment_id=first_id, serials={machine_line: [f" {first_serial} "]})
     assert status == 201 and first["delivery_note_number"].startswith("DN-"), (status, first)
     assert first["lines"][0]["serials"] == [{"serial_number": first_serial}], first
+    instances = "/v1/assistant/tools/delivered_instances"
+    assert inventory(instances, {"serial_number": first_serial})[0] == 403
+    status, _, table = inventory(instances, {"serial_number": first_serial}, subject=SHIPPER)
+    assert status == 200 and table["total"] == 1, (status, table)
+    unit = table["rows"][0]
+    assert unit["customer_id"] == customer["id"] and unit["shipment_id"] == first_id
+    assert unit["version_id"] == first["lines"][0]["versions"][0]["article_version"]["version_id"]
+    assert unit["shipped_at"] == first["shipped_at"]
     machines, spares = booked_out(MACHINE, machines, 1), booked_out(SPARE, spares, 8)
     booked_out(SCREWS, screw_stock, 250)
     partly = eventually(lambda: sales_order(order["id"], "partly_shipped", 1), "partial shipment in Sales")
@@ -350,15 +365,50 @@ def main():
     assert b"(Partial delivery: the open quantities follow in a later delivery.)" in pdf
     assert f"(S/N: {first_serial})".encode() in pdf
 
-    # The last machine arrives and ships; the order is complete.
-    receive(machine_po, {MACHINE: 1})
+    # The supplier delivers a newer compatible release on the second trip.
+    ordered_version = machine_po["lines"][0]["article_version"]
+    versions = f"/v1/articles/{ordered_version['article_id']}/versions"
+    steward = "synthetic-article-steward"
+    status, _, draft = master(versions, {"reason": "Stronger mounting plate"}, subject=steward)
+    assert status == 201, draft
+    status, _, actual = master(f"{versions}/{draft['id']}/release",
+                               {"expected_revision": draft["revision"], "replaces_previous": True},
+                               subject=steward)
+    assert status == 200 and actual["id"] != ordered_version["version_id"], actual
+    receipt = receive(machine_po, {MACHINE: 1}, actual["id"])
+    assert receipt["lines"][0]["article_version"]["version_id"] == actual["id"], receipt
     machines = warehouse(MACHINE, order["id"])
     second_id = str(uuid4())
     status, _, problem = ship(order["id"], [(machine_line, 1)], serials={machine_line: [first_serial]})
     assert status == 409 and first_serial in problem["detail"], (status, problem)
-    status, _, second = ship(order["id"], [(machine_line, 1)], shipment_id=second_id,
-                             serials={machine_line: [second_serial]})
+    # Only the second unit has a confirmed installation. The first shipment's
+    # spare parts and screws do not establish that they were installed.
+    screws_version = next(line["article_version"] for line in spare_po["lines"] if line["sku"] == SCREWS)
+    component = {"article_id": screws_version["article_id"], "version_id": screws_version["version_id"],
+                 "quantity": each(4)}
+    assignment = {"serial_number": second_serial, "version_id": actual["id"],
+                  "components": [{**component, "version_id": actual["id"]}]}
+    shipment = {"command_id": second_id,
+                "lines": [{"line_id": machine_line, "quantity": each(1), "serials": [assignment]}]}
+    shipments = f"/v1/inventory/sales-orders/{order['id']}/shipments"
+    assert inventory(shipments, shipment, subject=SHIPPER)[0] == 409
+    assignment["components"] = [component]
+    status, _, second = inventory(shipments, shipment, subject=SHIPPER)
     assert status == 201, (status, second)
+    assert inventory(shipments, shipment, subject=SHIPPER)[0] == 200
+    assignment["components"] = []
+    assert inventory(shipments, shipment, subject=SHIPPER)[0] == 409
+    installed = "/v1/assistant/tools/instance_components"
+    assert inventory(installed, {"instance_id": unit["instance_id"]}, subject=SHIPPER)[2]["rows"] == []
+    filters = {"contains_article_id": component["article_id"], "contains_version_id": component["version_id"]}
+    status, _, matching = inventory(instances, filters, subject=SHIPPER)
+    assert status == 200 and [row["serial_number"] for row in matching["rows"]] == [second_serial], matching
+    record = {"instance_id": matching["rows"][0]["instance_id"]}
+    assert inventory(installed, record, subject=SHIPPER)[2]["rows"] == [component]
+    status, _, table = inventory(instances, {"customer_id": customer["id"]}, subject=SHIPPER)
+    assert status == 200, table
+    delivered = {row["serial_number"]: row["version_id"] for row in table["rows"]}
+    assert delivered[first_serial] == ordered_version["version_id"] and delivered[second_serial] == actual["id"]
     booked_out(MACHINE, machines, 1)
 
     # 7. Final states: order shipped, purchase orders received, nothing left to ship or buy.
@@ -387,8 +437,25 @@ def main():
     assert [row["shipment_id"] for row in body["shipments"]] == [first_id, second_id]
     assert all(line["shipped"] == line["ordered"] and line["outstanding"] == each(0) for line in lines.values())
     assert ship(order["id"], [(machine_line, 1)])[0] == 422
+    # 8. Bill both delivery notes. The commissioning hours are not on a delivery note.
+    issue = command(expected_revision=shipped["revision"], shipment_ids=[first_id, second_id],
+                    vat_rates=[{"line_id": line, "percent": "19"} for line in (machine_line, spare_line, screw_line)])
+    status, _, invoice = sales(f"{ORDERS}/{order['id']}/invoices", issue)
+    assert status == 201 and invoice["final_invoice"], (status, invoice)
+    goods = sum(Decimal(net) for net in nets[:3])
+    assert invoice["net"] == eur(cents(goods)) and invoice["total"] == eur(cents(goods * Decimal("1.19")))
+    payments = f"/v1/sales/invoices/{invoice['id']}/payments"
+    payment = command(amount=invoice["total"], payment_date=datetime.now(timezone.utc).date().isoformat(),
+                      reference="Synthetic transfer 01")
+    assert sales(payments, payment, subject=SHIPPER)[0] == 403
+    status, _, receipt = sales(payments, payment)
+    assert status == 200 and receipt["remaining"] == eur("0.00"), (status, receipt)
+    assert sales(payments, payment)[2] == receipt
+    status, _, ledger = sales(payments)
+    assert status == 200 and ledger["item"]["status"] == "paid" and ledger["payments"] == [receipt]
     print(f"Machine builder scenario passed: {issued['quotation_number']} → {order_number}"
-          f" → {len(created['purchase_orders'])} purchase orders → 3 receipts → 2 delivery notes")
+          f" → {len(created['purchase_orders'])} purchase orders → 3 receipts → 2 delivery notes"
+          f" → {invoice['invoice_number']} paid")
 
 
 if __name__ == "__main__":

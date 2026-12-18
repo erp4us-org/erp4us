@@ -1,12 +1,15 @@
-//! Typed read tools Registry answers itself, for administrators: who uses the workspace (the
-//! access directory) and what the AI has cost this month (the budget ledger). They are offered
-//! next to the owners' tools and run with the caller's own Registry permission.
+//! Registry's typed reads: today's work, the access directory and the budget ledger.
 use super::typed::{Offered, Source};
 use crate::{
     access::{self, Access},
-    workspace::{model::Configuration, usage::Ledger},
+    workspace::{
+        attention,
+        model::Configuration,
+        owner::{Owner, Owners},
+        usage::Ledger,
+    },
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use erp4us_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table, money};
 use erp4us_identity::{Auth, Scope};
 use serde_json::{Map, Value, json};
@@ -14,6 +17,30 @@ use std::sync::Arc;
 
 /// Read the workspace's AI model settings and spend.
 const MODEL_ADMIN: &str = "registry.workspace-model.admin";
+
+fn attention_today() -> Spec {
+    Spec {
+        name: attention::TOOL.into(),
+        description: "What needs attention today in purchasing: open purchase orders overdue \
+                      or without supplier confirmation. The counts may overlap."
+            .into(),
+        permission: attention::READ.into(),
+        kind: attention::TOOL.into(),
+        parameters: Vec::new(),
+        columns: vec![
+            Column::new(
+                "overdue_purchase_orders",
+                "Overdue purchase orders",
+                ColumnType::Number,
+            ),
+            Column::new(
+                "unconfirmed_purchase_orders",
+                "Awaiting supplier confirmation",
+                ColumnType::Number,
+            ),
+        ],
+    }
+}
 
 fn active_users() -> Spec {
     Spec {
@@ -76,6 +103,7 @@ pub(in crate::workspace) struct Local {
 /// One of Registry's own tools with what it reads.
 #[derive(Clone)]
 pub(in crate::workspace) enum Tool {
+    AttentionToday,
     ActiveUsers(Arc<Access>),
     AiSpend(Arc<Ledger>, Option<u64>),
 }
@@ -94,8 +122,11 @@ impl Local {
     }
 
     /// The tools the caller may run: each needs its data source and the caller's permission.
-    pub(in crate::workspace) fn offer(&self, headers: &HeaderMap) -> Vec<Offered> {
+    pub(in crate::workspace) fn offer(&self, headers: &HeaderMap, owners: &Owners) -> Vec<Offered> {
         let mut offered = Vec::new();
+        if owners.serves(Owner::Procurement) {
+            offered.push((attention_today(), Tool::AttentionToday));
+        }
         if let Some(access) = &self.access {
             offered.push((active_users(), Tool::ActiveUsers(Arc::clone(access))));
         }
@@ -134,8 +165,18 @@ impl Tool {
         spec: &Spec,
         arguments: Map<String, Value>,
         scope: Scope,
+        owners: &Owners,
+        bearer: &HeaderValue,
     ) -> Result<Table, StatusCode> {
         match self {
+            Self::AttentionToday => {
+                let counts = attention::read(owners, scope, bearer).await?;
+                let cells = row(json!({
+                    "overdue_purchase_orders": counts.overdue,
+                    "unconfirmed_purchase_orders": counts.unconfirmed,
+                }));
+                Ok(Table::new(spec, arguments, vec![cells], 1))
+            }
             Self::ActiveUsers(access) => {
                 let users = access
                     .users(scope)
@@ -191,6 +232,7 @@ mod tests {
 
     #[test]
     fn the_catalog_is_valid() {
+        assert!(attention_today().valid());
         assert!(active_users().valid());
         assert!(ai_spend().valid());
     }

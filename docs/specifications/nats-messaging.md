@@ -92,6 +92,12 @@ sequenceDiagram
     end
 ```
 
+Sales publishes [invoice issuance](../../contracts/schemas/nats-sales-invoice-issued-v1.json)
+before [payments](../../contracts/schemas/nats-sales-payment-recorded-v1.json) for the same
+invoice. The outbox uses the original actor, timestamp and message ID on retries. Consumers
+deduplicate by message ID. The payment ID is the recording command ID. Amounts, references
+and customer details stay behind the Sales read permission.
+
 ## Configuration and diagnostics
 
 Deployment values live in deployment infrastructure; secrets stay in secret stores and are never sent in `config`. Runtime queries must name the settings owner and scope; `system` is only for explicitly authorized platform/service configuration. Organization settings use tenant scope plus organization ID, which the owner authorizes independently. For a new setting contract, define input validation, version, effective scope, stable revision, compare-and-set update semantics and authorization/audit rules. Notifications carry a revision and safe identifiers, never secrets; the owner commits configuration, audit and outbox together. On startup or revision gaps, fetch an authorized snapshot, apply only newer revisions, and tolerate duplicates. NATS KV may suit ephemeral technical watches/caches; it is not the authoritative ERP configuration store.

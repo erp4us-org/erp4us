@@ -43,6 +43,7 @@ ARTICLE_STEWARD_ACTOR = "6f1d6f0e-5a93-4f15-9d0c-3d3a2c0b8a11"
 ARTICLE_STEWARD_PERMISSIONS = [
     "master-data.article.read", "master-data.article.register", "master-data.article.rename",
     "master-data.article-lifecycle.write", "master-data.article-policy.write",
+    "master-data.article-version.confirm",
     "master-data.article-substitution.read", "master-data.article-substitution.write",
     "master-data.article-image.read", "master-data.article-image.write",
     CLASSIFICATION_READ,
@@ -175,7 +176,7 @@ def initialize():
         # Books goods received against issued purchase orders and sees where they went.
         "synthetic-goods-receiver": {"actor_id": "3c9e4f1a-7b25-4d08-8e6a-92f1b0d4c5e7", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
-                "inventory.reservation.read", "inventory.purchase-receipt.write",
+                "inventory.reservation.read", "inventory.purchase-receipt.write", "master-data.article.read",
             ]},
         ]},
         # Ships confirmed orders from their reserved stock and prints the delivery note; reads
@@ -183,7 +184,7 @@ def initialize():
         "synthetic-shipper": {"actor_id": "4d8e2f6a-1c3b-4e5d-9a7f-0b2c4d6e8f10", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
                 "inventory.reservation.read", "inventory.shipment.write", "sales.order.read",
-                "master-data.article.read",
+                "master-data.article.read", "inventory.instance.read",
             ]},
         ]},
         # The machine builder's office: keeps article prices and suppliers, quotes and takes orders.
@@ -195,6 +196,7 @@ def initialize():
         "synthetic-mb-sales": {"actor_id": "2f8d5b01-6c3e-4a74-9b2f-8e0d1c4a6b32", "grants": [
             {"tenant_id": TENANT, "organization_id": ORGANIZATION, "permissions": [
                 *quote_permissions, "sales.order.read", "sales.order.draft.create", "sales.order.confirm",
+                "sales.invoice.issue", "sales.invoice.read", "sales.payment.record",
                 "sales.order.service-done", "master-data.partner.read", "master-data.article.read",
             ]},
         ]},
@@ -226,6 +228,11 @@ def initialize():
             "actor_id": "676a2371-a3e0-4067-a989-f59c6a9c047d",
             "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
                         "permissions": ["inventory.warehouse-stock.reserve"]}],
+        },
+        "synthetic-version-preparer": {
+            "actor_id": "aa730647-4660-4951-8f0d-e8cd5eb32d1d",
+            "grants": [{"tenant_id": TENANT, "organization_id": ORGANIZATION,
+                        "permissions": ["master-data.article-lifecycle.write"]}],
         },
         "synthetic-article-steward": {
             "actor_id": ARTICLE_STEWARD_ACTOR,

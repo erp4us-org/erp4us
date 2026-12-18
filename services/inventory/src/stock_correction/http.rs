@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod migrate;
+
 const READ: &str = "inventory.reservation.read";
 const CORRECT: &str = "inventory.stock-correction.write";
 const PATH: &str = "/v1/inventory/stock-corrections";
@@ -30,6 +32,10 @@ const DB_TIME: Duration = Duration::from_secs(8);
 
 pub(crate) fn routes(router: Router<Inventory>, warehouses: Warehouses) -> Router<Inventory> {
     let corrections = Router::new()
+        .route(
+            "/v1/inventory/stock-versions/migrate",
+            axum::routing::post(migrate::run),
+        )
         .route(
             PATH,
             get(list)
@@ -44,7 +50,7 @@ pub(crate) fn routes(router: Router<Inventory>, warehouses: Warehouses) -> Route
 fn status(error: &mongodb::error::Error) -> StatusCode {
     match error.get_custom::<Rejected>() {
         Some(Rejected::NoDifference) => StatusCode::UNPROCESSABLE_ENTITY,
-        Some(Rejected::Conflict) => StatusCode::CONFLICT,
+        Some(Rejected::Conflict | Rejected::VersionRequired) => StatusCode::CONFLICT,
         Some(Rejected::Inconsistent) | None => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -98,6 +104,8 @@ struct LineView {
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct OutcomeView {
     sku: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_version: Option<crate::order_receipt::http::VersionView>,
     product_revision: Option<String>,
     warehouse_id: Uuid,
     expected: Quantity,
@@ -143,10 +151,12 @@ fn lines(changes: &[LineChange], positive: bool) -> Option<Vec<LineView>> {
 pub(crate) fn outcome_view(
     sku: &str,
     revision: Option<&str>,
+    version: Option<&super::ArticleVersion>,
     outcome: &Outcome,
 ) -> Option<OutcomeView> {
     Some(OutcomeView {
         sku: sku.to_owned(),
+        article_version: version.map(Into::into),
         product_revision: revision.map(str::to_owned),
         warehouse_id: outcome.warehouse_id,
         expected: signed(outcome.expected)?,
@@ -164,6 +174,7 @@ pub(crate) fn correction_view(correction: &Correction) -> Option<CorrectionView>
         outcome: outcome_view(
             &correction.sku,
             correction.product_revision.as_deref(),
+            correction.article_version.as_ref(),
             &correction.outcome,
         )?,
         reason: correction.reason.clone(),
@@ -176,6 +187,7 @@ pub(crate) fn correction_view(correction: &Correction) -> Option<CorrectionView>
 #[serde(deny_unknown_fields)]
 struct PreviewQuery {
     sku: String,
+    version_id: Option<String>,
     product_revision: Option<String>,
     counted: String,
 }
@@ -192,11 +204,12 @@ async fn preview(
     let counted = count_or_zero(&query.counted, MAX_COUNTED).ok_or(StatusCode::BAD_REQUEST)?;
     let warehouse = warehouse(&state, warehouses, scope).await?;
     let revision = query.product_revision.as_deref();
-    let outcome = bounded(super::preview(
-        &state.db, warehouse, &query.sku, revision, counted,
+    let version_id = query.version_id.as_deref().map(command_id).transpose()?;
+    let (outcome, version) = bounded(super::preview(
+        &state.db, warehouse, &query.sku, revision, version_id, counted,
     ))
     .await?;
-    outcome_view(&query.sku, revision, &outcome)
+    outcome_view(&query.sku, revision, version.as_ref(), &outcome)
         .map(Json)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -205,6 +218,7 @@ async fn preview(
 #[serde(deny_unknown_fields)]
 struct Correct {
     command_id: String,
+    version_id: Option<String>,
     sku: String,
     #[serde(default)]
     product_revision: Option<String>,
@@ -230,6 +244,7 @@ impl Correct {
         }
         Ok(Request {
             sku: self.sku.clone(),
+            version_id: self.version_id.as_deref().map(command_id).transpose()?,
             product_revision: self.product_revision.clone(),
             counted: count(&self.counted)?,
             expected: self.expected.as_ref().map(count).transpose()?,
@@ -315,6 +330,7 @@ mod tests {
             parse(body(each("0"), " Broken in transport ")).unwrap(),
             Request {
                 sku: "NM-1000".into(),
+                version_id: None,
                 product_revision: Some("A".into()),
                 counted: 0,
                 expected: None,

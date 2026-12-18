@@ -120,14 +120,6 @@ impl LineInput {
             && self.unit_price.as_ref().is_none_or(valid_price)
             && valid_percent(self.discount_percent.as_ref())
     }
-
-    pub(super) fn price(&self, products: &[Product]) -> Option<(String, UnitPrice)> {
-        let product = products
-            .iter()
-            .find(|product| product.is(&self.sku, self.product_revision.as_deref()))?;
-        let price = self.unit_price.as_ref().unwrap_or(&product.price).clone();
-        Some((product.name.clone(), price))
-    }
 }
 
 /// `price × (1 − percent / 100)` written as an exact price on a larger basis, so that
@@ -354,16 +346,21 @@ impl Line {
         input: &LineInput,
         products: &[Product],
     ) -> Result<Self, OfferError> {
-        let (name, price) = input.price(products).ok_or(OfferError::UnknownArticle)?;
-        Ok(Self::new(
+        let product = products
+            .iter()
+            .find(|product| product.is(&input.sku, input.product_revision.as_deref()))
+            .ok_or(OfferError::UnknownArticle)?;
+        let mut line = Self::new(
             id,
             input.sku.clone(),
             input.product_revision.clone(),
-            name,
+            product.name.clone(),
             input.quantity.clone(),
-            price,
+            input.unit_price.as_ref().unwrap_or(&product.price).clone(),
             input.discount_percent,
-        )?)
+        )?;
+        line.article_version.clone_from(&product.article_version);
+        Ok(line)
     }
 }
 

@@ -14,8 +14,10 @@
 //! books against the older plan-based purchase orders and can go with them (#663, #633).
 pub(crate) mod events;
 pub(crate) mod http;
+pub(crate) mod releases;
+pub(crate) mod stock;
 
-use crate::{legacy_stock, preview, sales_order, stock_admission, values::count_unit};
+use crate::{preview, sales_order, stock_admission, values::count_unit};
 use erp4us_values::{Decimal, Quantity};
 use futures_util::{FutureExt, TryStreamExt};
 use mongodb::{
@@ -94,6 +96,80 @@ pub(crate) enum OrderState {
     Cancelled,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ArticleVersion {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub(crate) article_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub(crate) version_id: Uuid,
+    pub(crate) label: String,
+}
+
+impl ArticleVersion {
+    fn numbers(&self) -> Option<(u32, u32)> {
+        let (line, order) = self.label.strip_prefix('v')?.split_once('.')?;
+        let (line, order) = (line.parse::<u32>().ok()?, order.parse::<u32>().ok()?);
+        (!self.article_id.is_nil()
+            && !self.version_id.is_nil()
+            && line > 0
+            && self.label.len() <= 16
+            && self.label == format!("v{line}.{order}"))
+        .then_some((line, order))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.numbers().is_some()
+    }
+
+    pub(crate) fn read(row: &Document, field: &str) -> Result<Option<Self>> {
+        row.get(field)
+            .map(|stored| {
+                bson::from_bson::<Self>(stored.clone())
+                    .ok()
+                    .filter(Self::valid)
+                    .ok_or_else(|| reject(Rejected::Inconsistent))
+            })
+            .transpose()
+    }
+
+    /// Sales promises at least the offered release. Orders predating versions need v1.
+    pub(crate) fn satisfies(stock: Option<&Self>, offered: Option<&Self>) -> bool {
+        let Some(stock) = stock else {
+            return offered.is_none();
+        };
+        let Some((major, minor)) = stock.numbers() else {
+            return false;
+        };
+        let Some(offered) = offered else {
+            return major == 1;
+        };
+        stock == offered
+            || (stock.article_id == offered.article_id
+                && stock.version_id != offered.version_id
+                && offered
+                    .numbers()
+                    .is_some_and(|(line, order)| major == line && minor > order))
+    }
+
+    pub(crate) fn document(&self) -> Document {
+        doc! {
+            "articleId": self.article_id.to_string(),
+            "versionId": self.version_id.to_string(),
+            "label": &self.label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OrderedLine {
+    line_id: Uuid,
+    sku: String,
+    product_revision: Option<String>,
+    article_version: Option<ArticleVersion>,
+    ordered: i32,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExpectedLine {
@@ -101,6 +177,8 @@ struct ExpectedLine {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     /// The warehouse stock the line is received into.
     stock: Document,
     ordered: i32,
@@ -168,12 +246,65 @@ mod optional_id {
 }
 
 impl ExpectedOrder {
+    fn amend(&mut self, fact: &PurchaseFact) -> Result<()> {
+        let PurchaseFact::Issued {
+            amended: true,
+            revision,
+            expected_date,
+            number,
+            sales_order_id,
+            lines,
+            ..
+        } = fact
+        else {
+            return Err(Error::custom(ConflictingMessage));
+        };
+        if !self.consistent()
+            || self.state == OrderState::Cancelled
+            || self.purchase_order_number.as_ref() != Some(number)
+            || self.sales_order_id != *sales_order_id
+            || self.lines.len() != lines.len()
+        {
+            return Err(Error::custom(ConflictingMessage));
+        }
+        for line in &mut self.lines {
+            let Some(updated) = lines.iter().find(|item| {
+                item.line_id == line.line_id
+                    && item.sku == line.sku
+                    && item.product_revision == line.product_revision
+            }) else {
+                return Err(Error::custom(ConflictingMessage));
+            };
+            if updated.ordered < line.received
+                || updated.ordered <= 0
+                || (line.article_version.is_some()
+                    && line.article_version != updated.article_version)
+            {
+                return Err(Error::custom(ConflictingMessage));
+            }
+            line.article_version.clone_from(&updated.article_version);
+            line.ordered = updated.ordered;
+        }
+        self.state = if self.lines.iter().all(|l| l.received == l.ordered) {
+            OrderState::Received
+        } else {
+            OrderState::Open
+        };
+        self.revision = *revision;
+        self.expected_date = Some(expected_date.clone());
+        Ok(())
+    }
+
     fn consistent(&self) -> bool {
         self.schema_version == SCHEMA_VERSION
-            && self
-                .lines
-                .iter()
-                .all(|line| (0..=line.ordered).contains(&line.received) && line.ordered > 0)
+            && self.lines.iter().all(|line| {
+                (0..=line.ordered).contains(&line.received)
+                    && line.ordered > 0
+                    && line
+                        .article_version
+                        .as_ref()
+                        .is_none_or(ArticleVersion::valid)
+            })
             && (self.state != OrderState::Received
                 || (!self.lines.is_empty()
                     && self.lines.iter().all(|line| line.received == line.ordered)))
@@ -187,6 +318,8 @@ impl ExpectedOrder {
 pub(crate) struct ReceivedQuantity {
     #[serde(with = "uuid::serde::hyphenated")]
     pub line_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_id: Option<Uuid>,
     pub quantity: i32,
 }
 
@@ -197,6 +330,8 @@ struct ReceiptLine {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     quantity: i32,
     received_total: i32,
     ordered: i32,
@@ -288,14 +423,14 @@ pub(crate) async fn indexes(db: &Database) -> Result<()> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PurchaseFact {
     Issued {
+        amended: bool,
         purchase_order_id: Uuid,
         number: String,
         revision: i64,
         /// None for a purchase order for stock.
         sales_order_id: Option<Uuid>,
         expected_date: String,
-        /// Line ID, SKU, product revision and ordered pieces.
-        lines: Vec<(Uuid, String, Option<String>, i32)>,
+        lines: Vec<OrderedLine>,
     },
     Cancelled {
         purchase_order_id: Uuid,
@@ -325,13 +460,44 @@ impl PurchaseFact {
 
     fn intent(&self) -> Document {
         let kind = match self {
+            Self::Issued { amended: true, .. } => "amended",
             Self::Issued { .. } => "issued",
             Self::Cancelled { .. } => "cancelled",
         };
-        doc! {
+        let mut intent = doc! {
             "kind": kind, "purchaseOrderId": self.purchase_order_id().to_string(),
             "revision": self.revision(),
+        };
+        // Retain the original inbox intent for issues recorded without versions.
+        if let Self::Issued {
+            amended,
+            number,
+            sales_order_id,
+            expected_date,
+            lines,
+            ..
+        } = self
+            && (*amended || lines.iter().any(|line| line.article_version.is_some()))
+        {
+            intent.insert("number", number);
+            intent.insert("salesOrderId", sales_order_id.map(|id| id.to_string()));
+            intent.insert("expectedDate", expected_date);
+            let rows: Vec<_> = lines
+                .iter()
+                .map(|line| {
+                    let mut row = doc! {
+                        "id": line.line_id.to_string(), "sku": &line.sku,
+                        "version": &line.product_revision, "pieces": line.ordered,
+                    };
+                    if let Some(version) = &line.article_version {
+                        row.insert("articleVersion", version.document());
+                    }
+                    row
+                })
+                .collect();
+            intent.insert("lines", rows);
         }
+        intent
     }
 }
 
@@ -389,10 +555,26 @@ async fn apply_once(
         .await?;
     let outcome = match (fact, record) {
         (_, Some(record)) if record.revision >= fact.revision() => Applied::Ignored,
+        (PurchaseFact::Issued { amended: true, .. }, Some(mut record)) => {
+            record.amend(fact)?;
+            // Keep receipt outbox entries, including their publication metadata, untouched.
+            let set = doc! {
+                "revision": record.revision, "expectedDate": record.expected_date,
+                "lines": bson::to_bson(&record.lines).map_err(Error::custom)?,
+                "state": bson::to_bson(&record.state).map_err(Error::custom)?,
+                "updatedAt": DateTime::now(),
+            };
+            orders(db)
+                .update_one(doc! {"_id": &key}, doc! {"$set": set})
+                .session(&mut *session)
+                .await?;
+            Applied::Applied
+        }
         // An order is issued once; a later issue of the same order is not a new order.
         (PurchaseFact::Issued { .. }, Some(_)) => Applied::Ignored,
         (
             PurchaseFact::Issued {
+                amended: _,
                 purchase_order_id,
                 number,
                 revision,
@@ -415,12 +597,13 @@ async fn apply_once(
                 state: OrderState::Open,
                 lines: lines
                     .iter()
-                    .map(|(line_id, sku, revision, ordered)| ExpectedLine {
-                        line_id: *line_id,
-                        sku: sku.clone(),
-                        product_revision: revision.clone(),
-                        stock: warehouse.stock_key(sku, revision.as_deref()),
-                        ordered: *ordered,
+                    .map(|line| ExpectedLine {
+                        line_id: line.line_id,
+                        sku: line.sku.clone(),
+                        product_revision: line.product_revision.clone(),
+                        article_version: line.article_version.clone(),
+                        stock: warehouse.stock_key(&line.sku, line.product_revision.as_deref()),
+                        ordered: line.ordered,
                         received: 0,
                     })
                     .collect(),
@@ -620,8 +803,9 @@ async fn book(
     db: &Database,
     scope: erp4us_identity::Scope,
     line: &ExpectedLine,
+    actual: Option<&ArticleVersion>,
     quantity: i32,
-) -> Result<Vec<Allocation>> {
+) -> Result<(Option<ArticleVersion>, Vec<Allocation>)> {
     let stock = &line.stock;
     for (field, expected) in [
         ("tenantId", scope.tenant),
@@ -653,25 +837,30 @@ async fn book(
             balance
         }
     };
+    let mut pool = stock::Pool::read(&balance)?;
+    let version = pool.receive(actual, quantity)?;
     let served = serve(
         session,
         db,
         (scope.tenant, scope.organization),
         &balance,
-        quantity,
+        pool,
     )
     .await?;
-    Ok(served
-        .into_iter()
-        .map(|served| Allocation {
-            sales_order_id: served.sales_order_id,
-            line_id: served.line_id,
-            sku: line.sku.clone(),
-            product_revision: line.product_revision.clone(),
-            quantity: served.quantity,
-            delivery_date: served.delivery_date,
-        })
-        .collect())
+    Ok((
+        version,
+        served
+            .into_iter()
+            .map(|served| Allocation {
+                sales_order_id: served.sales_order_id,
+                line_id: served.line_id,
+                sku: line.sku.clone(),
+                product_revision: line.product_revision.clone(),
+                quantity: served.quantity,
+                delivery_date: served.delivery_date,
+            })
+            .collect(),
+    ))
 }
 
 /// Pieces handed to one waiting Sales order line.
@@ -682,7 +871,7 @@ pub(crate) struct Served {
     pub(crate) delivery_date: Option<String>,
 }
 
-/// Adds `received` pieces to the pool of `balance` and hands its free stock to the waiting
+/// Hands the free stock after a receipt or a release to the waiting
 /// Sales order lines: the earliest delivery date first, then the earliest reservation. The
 /// caller holds the pool's admission guard in `session`.
 pub(crate) async fn serve(
@@ -690,17 +879,11 @@ pub(crate) async fn serve(
     db: &Database,
     (tenant, organization): (Uuid, Uuid),
     balance: &Document,
-    received: i32,
+    mut pool: stock::Pool,
 ) -> Result<Vec<Served>> {
     let stock = balance
         .get_document("_id")
         .map_err(|_| reject(Rejected::Inconsistent))?;
-    let balances = db.collection::<Document>("balances");
-    let available = legacy_stock::available(balance).map_err(|_| reject(Rejected::Inconsistent))?;
-    let mut free = available
-        .checked_add(received)
-        .filter(|free| *free <= i32::MAX / 2)
-        .ok_or_else(|| reject(Rejected::OverReceipt))?;
     let rows: Vec<Document> = preview::reservations(db)
         .find(waiting_filter(stock, true))
         .limit(MAX_WAITING)
@@ -722,14 +905,27 @@ pub(crate) async fn serve(
     )
     .await?;
     let mut waiting = waiting_lines(&rows, &dates)?;
+    priority(&mut waiting);
     let mut served = Vec::new();
-    for (index, take) in share(free, &mut waiting) {
-        let line_waiting = &waiting[index];
+    for line_waiting in waiting {
         let row = &rows[line_waiting.row];
+        let offered = ArticleVersion::read(row, "offeredVersion")?;
+        if pool.compatible(offered.as_ref()).1 == 0 {
+            continue;
+        }
         let reserved = row
             .get_i32("reserved")
             .map_err(|_| reject(Rejected::Inconsistent))?;
         let outstanding = line_waiting.outstanding;
+        let requested = reserved
+            .checked_add(outstanding)
+            .filter(|n| row.get_i32("requested") == Ok(*n))
+            .ok_or_else(|| reject(Rejected::Inconsistent))?;
+        let hold = pool.resize(row, requested)?;
+        let take = hold.reserved - reserved;
+        if take <= 0 || take > outstanding {
+            return Err(reject(Rejected::Inconsistent));
+        }
         let mut filter = doc! {"_id": row.get("_id")};
         for field in ["requested", "reserved", "outstanding"] {
             filter.insert(
@@ -738,14 +934,12 @@ pub(crate) async fn serve(
                     .map_err(|_| reject(Rejected::Inconsistent))?,
             );
         }
+        let set = doc! {
+            "outstanding": outstanding - take,
+            "updatedAt": DateTime::now(),
+        };
         let result = preview::reservations(db)
-            .update_one(
-                filter,
-                doc! {"$set": {
-                    "reserved": reserved + take, "outstanding": outstanding - take,
-                    "updatedAt": DateTime::now(),
-                }},
-            )
+            .update_one(filter, hold.update(set)?)
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
@@ -753,7 +947,6 @@ pub(crate) async fn serve(
                 "reservation changed while serving waiting orders",
             ));
         }
-        free -= take;
         served.push(Served {
             sales_order_id: line_waiting.order_id,
             line_id: line_waiting.line_id,
@@ -761,23 +954,7 @@ pub(crate) async fn serve(
             delivery_date: line_waiting.delivery_date.clone(),
         });
     }
-    if free == available && received == 0 {
-        return Ok(served);
-    }
-    let mut update = doc! {"$set": {"available": free}};
-    // A pool that tracks physical stock counts the goods on hand as well.
-    if balance.contains_key("onHand") && received != 0 {
-        update.insert("$inc", doc! {"onHand": received});
-    }
-    let result = balances
-        .update_one(doc! {"_id": stock, "available": available}, update)
-        .session(&mut *session)
-        .await?;
-    if result.matched_count != 1 {
-        return Err(Error::custom(
-            "stock balance changed while serving waiting orders",
-        ));
-    }
+    pool.save(session, db, balance).await?;
     Ok(served)
 }
 
@@ -787,6 +964,7 @@ pub(crate) struct Command {
     pub purchase_order_id: Uuid,
     pub receipt_id: Uuid,
     pub lines: Vec<ReceivedQuantity>,
+    verified: HashMap<Uuid, ArticleVersion>,
     /// The actor's display name from the token, recorded with the receipt.
     pub actor_name: Option<String>,
 }
@@ -868,9 +1046,27 @@ async fn receive_once(
             .checked_add(received.quantity)
             .filter(|total| *total <= line.ordered)
             .ok_or_else(|| reject(Rejected::OverReceipt))?;
-        allocations.extend(book(session, db, scope, line, received.quantity).await?);
+        let ordered = line.article_version.as_ref();
+        let actual = match received.version_id {
+            None => ordered,
+            Some(id) => {
+                let expected = ordered.ok_or_else(|| reject(Rejected::Conflict))?;
+                let verified = command
+                    .verified
+                    .get(&id)
+                    .filter(|v| {
+                        v.version_id == id && v.article_id == expected.article_id && v.valid()
+                    })
+                    .ok_or_else(|| reject(Rejected::Conflict))?;
+                Some(verified)
+            }
+        };
+        let (article_version, served) =
+            book(session, db, scope, line, actual, received.quantity).await?;
+        allocations.extend(served);
         line.received = total;
         lines.push(ReceiptLine {
+            article_version,
             line_id: line.line_id,
             sku: line.sku.clone(),
             product_revision: line.product_revision.clone(),
@@ -972,6 +1168,9 @@ async fn mark_sent(db: &Database, order: &ExpectedOrder, message_id: Uuid) -> Re
 }
 
 #[cfg(test)]
+mod version_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1015,6 +1214,7 @@ mod tests {
     #[test]
     fn expected_orders_are_consistent_or_unavailable() {
         let line = ExpectedLine {
+            article_version: None,
             line_id: Uuid::from_u128(6),
             sku: "MB-GUIDE".into(),
             product_revision: Some("A".into()),
@@ -1048,6 +1248,57 @@ mod tests {
             Ok(Uuid::from_u128(3).to_string().as_str())
         );
         assert_eq!(bson::from_document::<ExpectedOrder>(stored).unwrap(), order);
+        let amendment = |count| PurchaseFact::Issued {
+            amended: true,
+            purchase_order_id: Uuid::from_u128(3),
+            number: "PO-00000042".into(),
+            sales_order_id: Some(Uuid::from_u128(4)),
+            revision: 3,
+            expected_date: "2027-01-05".into(),
+            lines: vec![OrderedLine {
+                line_id: Uuid::from_u128(6),
+                sku: "MB-GUIDE".into(),
+                product_revision: Some("A".into()),
+                article_version: None,
+                ordered: count,
+            }],
+        };
+        let mut changed = order.clone();
+        assert_ne!(amendment(2).intent(), amendment(3).intent());
+        let version = ArticleVersion {
+            article_id: Uuid::from_u128(10),
+            version_id: Uuid::from_u128(11),
+            label: "v1.1".into(),
+        };
+        let mut versioned = amendment(4);
+        if let PurchaseFact::Issued { lines, .. } = &mut versioned {
+            lines[0].article_version = Some(version.clone());
+        }
+        assert_ne!(versioned.intent(), amendment(4).intent());
+        changed.amend(&versioned).unwrap();
+        assert_eq!(changed.lines[0].article_version.as_ref(), Some(&version));
+        assert!(changed.amend(&amendment(4)).is_err());
+        if let PurchaseFact::Issued { lines, .. } = &mut versioned {
+            lines[0].article_version.as_mut().unwrap().version_id = Uuid::from_u128(12);
+        }
+        assert!(changed.amend(&versioned).is_err());
+        assert_eq!(
+            bson::from_document::<ExpectedOrder>(bson::to_document(&changed).unwrap()).unwrap(),
+            changed
+        );
+        changed.state = OrderState::Cancelled;
+        changed.cancellation = Some(Cancellation {
+            reason: "Cancelled".into(),
+            message_id: Uuid::from_u128(8),
+        });
+        assert!(changed.amend(&amendment(5)).is_err());
+        let mut changed = order.clone();
+        assert!(changed.amend(&amendment(1)).is_err());
+        changed.amend(&amendment(2)).unwrap();
+        assert_eq!(changed.state, OrderState::Received);
+        assert_eq!(changed.lines[0].received, 2);
+        assert_eq!(changed.revision, 3);
+        assert!(changed.consistent());
         order.state = OrderState::Received;
         assert!(!order.consistent());
         order.lines[0].received = 5;
@@ -1069,6 +1320,7 @@ mod tests {
             actor_name: Some("Sam Example".into()),
             request: vec![ReceivedQuantity {
                 line_id: Uuid::from_u128(6),
+                version_id: None,
                 quantity: 2,
             }],
             lines: Vec::new(),

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Master Data
-  version: 0.13.0
+  version: 0.15.0
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -1436,6 +1436,37 @@ paths:
         '415': { $ref: '#/components/responses/Problem' }
         '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles:initial-versions:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: findInitialArticleVersions
+      description: >
+        Requires master-data.article.read. Returns the original v1.0 identities in SKU order,
+        including after later releases. Unknown and out-of-scope article numbers are omitted.
+      parameters:
+        - in: query
+          name: skus
+          required: true
+          style: form
+          explode: false
+          schema:
+            type: array
+            uniqueItems: true
+            minItems: 1
+            maxItems: 50
+            items: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+      responses:
+        '200':
+          description: The original article and version identifiers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InitialArticleVersions' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/versions:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -1517,7 +1548,7 @@ paths:
     post:
       operationId: releaseArticleVersion
       description: >
-        Requires master-data.article-lifecycle.write. Releases the draft with the one question "Can the new part
+        Requires master-data.article-lifecycle.write and master-data.article-version.confirm. Releases the draft with the one question "Can the new part
         replace the old one everywhere?" (replaces_previous): yes gives the next minor of the current line (v1.1),
         no the next major (v2.0). The released version becomes the Article's current_version and
         master-data.event.article-version.released.v1 is written to the outbox in the same transaction.
@@ -1537,6 +1568,44 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /v1/articles/{id}/versions/{versionId}/change-lifecycle:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - $ref: '#/components/parameters/ArticleId'
+      - $ref: '#/components/parameters/VersionId'
+    post:
+      operationId: changeArticleVersionLifecycle
+      description: >
+        Requires master-data.article-lifecycle.write and the personal master-data.article-version.confirm
+        grant reserved for human users. A released version moves to spare_parts_only, then to discontinued.
+        No automatic changes. The highest numbered version stays current.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expected_revision, state, reason]
+              properties:
+                expected_revision: { type: integer, minimum: 1 }
+                state: { enum: [spare_parts_only, discontinued] }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+            example: { expected_revision: 1, state: spare_parts_only, reason: Only needed for earlier machines }
+      responses:
+        '200':
+          description: The changed version and its decisions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ArticleVersion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /v1/articles/{id}/images:
     parameters:
@@ -2438,7 +2507,10 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (article_search, article_prices). An authenticated caller without any of their permissions gets an empty list.
+        scope (article_search, article_prices). article_search accepts an empty object, optional text,
+        name_contains (literal, case insensitive), skus and kind filters, sort (sku, name, sales_price
+        or purchase_price), direction (asc or desc) and limit (1–50). An authenticated caller without
+        any of their permissions gets an empty list.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -2617,7 +2689,18 @@ components:
         line: { type: [integer, 'null'], minimum: 1, description: Compatibility line (major); null while draft. }
         order: { type: [integer, 'null'], minimum: 0, description: Order within the line (minor); null while draft. }
         label: { type: [string, 'null'], examples: [v1.1] }
-        state: { type: string, enum: [draft, released] }
+        state: { type: string, enum: [draft, released, spare_parts_only, discontinued] }
+        changes:
+          type: array
+          maxItems: 2
+          items:
+            type: object
+            required: [state, reason, changed_by, changed_at]
+            properties:
+              state: { enum: [spare_parts_only, discontinued] }
+              reason: { type: string, minLength: 1, maxLength: 500 }
+              changed_by: { type: string, format: uuid }
+              changed_at: { type: string, format: date-time }
         reason: { type: [string, 'null'], maxLength: 500 }
         files: { $ref: '#/components/schemas/ArticleVersionFiles' }
         revision: { type: integer, minimum: 1 }
@@ -2626,6 +2709,29 @@ components:
         released_by: { type: [string, 'null'], format: uuid }
         released_by_name: { type: [string, 'null'] }
         released_at: { type: [string, 'null'], format: date-time }
+    InitialArticleVersions:
+      type: object
+      required: [tenant_id, organization_id, items]
+      properties:
+        tenant_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [sku, article_id, version_id]
+            properties:
+              sku: { $ref: '../schemas/register-article-v1.json#/properties/sku' }
+              article_id: { type: string, format: uuid }
+              version_id: { type: string, format: uuid }
+      example:
+        tenant_id: ddcae139-c1e8-47d2-8b48-349cb6f30ce5
+        organization_id: 3e793fb5-75a7-45f6-8f66-45a58fcec674
+        items:
+          - sku: NM-1000
+            article_id: bc8d3c28-4953-410f-af87-d06e3cdab042
+            version_id: da79df37-5119-4bf8-a911-bbb2626170e1
     ArticleVersionList:
       type: object
       required: [article_id, current_version_id, items]

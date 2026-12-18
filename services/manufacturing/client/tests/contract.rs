@@ -183,6 +183,7 @@ fn authoring_versions_and_patch_presence_match_the_owner() {
     assert!(empty.get("based_on").is_none() && empty.get("lines").is_none());
     command.start = DraftStart::Lines {
         lines: vec![ComponentPin {
+            requirement: None,
             sku: "CLIP".into(),
             revision: None,
             pieces: 4.try_into().unwrap(),
@@ -210,6 +211,7 @@ fn authoring_versions_and_patch_presence_match_the_owner() {
     assert_eq!(patched.summary.valid_from.as_deref(), Some("2026-12-01"));
     assert!(patched.note.is_none());
     let line = LineChange {
+        requirement: None,
         expected_version: version(patched.summary.version).expected_version,
         pieces: 6.try_into().unwrap(),
         revision: None,
@@ -294,6 +296,7 @@ fn async_authoring_uses_the_same_pinned_exchanges() {
     ))
     .unwrap();
     let change = LineChange {
+        requirement: None,
         expected_version: version(patched.summary.version).expected_version,
         pieces: 6.try_into().unwrap(),
         revision: None,

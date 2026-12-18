@@ -300,6 +300,8 @@ pub(crate) async fn within<T>(future: impl Future<Output = Reply<T>>) -> Reply<T
 
 #[derive(Serialize)]
 pub(crate) struct LineView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requirement: Option<crate::bom::versions::Requirement>,
     position: u32,
     sku: String,
     name: String,
@@ -314,14 +316,22 @@ pub(crate) struct LineView {
 
 #[derive(Serialize, Clone)]
 pub(crate) struct ArticleView {
+    matching_version_ids: Vec<uuid::Uuid>,
     lifecycle: Lifecycle,
     new_document_use: &'static str,
     replacement_count: u32,
 }
 
 impl ArticleView {
-    pub(crate) fn from_facts(facts: &crate::bom::article::Facts) -> Self {
+    pub(crate) fn from_facts(
+        facts: &crate::bom::article::Facts,
+        matching_version_ids: Vec<uuid::Uuid>,
+    ) -> Self {
         Self {
+            matching_version_ids: match facts.new_document_use {
+                NewDocumentUse::Allowed | NewDocumentUse::Discouraged => matching_version_ids,
+                _ => Vec::new(),
+            },
             lifecycle: facts.lifecycle,
             new_document_use: match facts.new_document_use {
                 NewDocumentUse::Allowed => "allowed",
@@ -336,6 +346,7 @@ impl ArticleView {
 impl LineView {
     pub(crate) fn new(line: &Line, article: Option<ArticleView>) -> Self {
         Self {
+            requirement: line.requirement,
             position: line.position,
             sku: line.sku.clone(),
             name: line.name.clone(),

@@ -1,6 +1,8 @@
 //! Purchase order events Inventory reads, the receipt event it publishes, the durable
 //! consumer of the one and the relay of the other.
-use super::{Applied, ConflictingMessage, MAX_LINES, MAX_PIECES, PurchaseFact};
+use super::{
+    Applied, ArticleVersion, ConflictingMessage, MAX_LINES, MAX_PIECES, OrderedLine, PurchaseFact,
+};
 use crate::{
     consumer::{Step, retry_delay, valid_date},
     preview::{self, Warehouses},
@@ -56,6 +58,8 @@ pub(crate) struct IssuedLine {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     quantity: Quantity,
 }
 
@@ -73,6 +77,10 @@ pub(crate) struct PurchaseOrderIssued {
     expected_date: String,
     lines: Vec<IssuedLine>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+struct PurchaseOrderAmended(PurchaseOrderIssued);
 
 /// `procurement.event.purchase-order.cancelled.v1`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -105,7 +113,7 @@ pub(crate) struct PurchaseReceiptRecorded {
 }
 
 macro_rules! contract {
-    ($name:ty, $domain:literal, $resource:literal, $action:literal, |$payload:ident| $valid:expr) => {
+    ($name:ty, $domain:literal, $resource:literal, $action:literal, $version:literal, $support:literal, |$payload:ident| $valid:expr) => {
         impl Contract for $name {
             const ROUTE: Route<'static> = Route {
                 layer: Layer::Business,
@@ -114,9 +122,9 @@ macro_rules! contract {
                 resource: $resource,
                 action: $action,
             };
-            const SCHEMA_VERSION: &'static str = "1.0.0";
+            const SCHEMA_VERSION: &'static str = $version;
             const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
-            const SCHEMA_SUPPORT: &'static str = "=1.0.0";
+            const SCHEMA_SUPPORT: &'static str = $support;
             const DELIVERY: Delivery = Delivery::JetStream(STREAM);
 
             fn validate(&self) -> Result<(), Error> {
@@ -136,6 +144,8 @@ contract!(
     "procurement",
     "purchase-order",
     "issued",
+    "1.1.0",
+    ">=1.0.0, <1.2.0",
     |event| {
         !event.purchase_order_id.is_nil()
             && event.sales_order_id.is_none_or(|id| !id.is_nil())
@@ -154,9 +164,23 @@ contract!(
             && event.lines.iter().all(|line| {
                 !line.line_id.is_nil()
                     && valid_item(&line.sku, line.product_revision.as_deref())
+                    && line
+                        .article_version
+                        .as_ref()
+                        .is_none_or(ArticleVersion::valid)
                     && counted(&line.quantity, MAX_PIECES).is_some()
             })
     }
+);
+
+contract!(
+    PurchaseOrderAmended,
+    "procurement",
+    "purchase-order",
+    "amended",
+    "1.1.0",
+    ">=1.0.0, <1.2.0",
+    |event| event.0.revision >= 3 && event.0.validate().is_ok()
 );
 
 contract!(
@@ -164,6 +188,8 @@ contract!(
     "procurement",
     "purchase-order",
     "cancelled",
+    "1.0.0",
+    "=1.0.0",
     |event| {
         !event.purchase_order_id.is_nil()
             && valid_number(&event.purchase_order_number)
@@ -178,6 +204,8 @@ contract!(
     "inventory",
     "purchase-receipt",
     "recorded",
+    "1.0.0",
+    "=1.0.0",
     |event| {
         !event.receipt_id.is_nil()
             && !event.purchase_order_id.is_nil()
@@ -257,27 +285,54 @@ fn permitted(subject: &str, headers: &HeaderMap, body: &[u8]) -> Option<Scoped> 
         return None;
     }
     match (parsed.action.as_str(), parsed.schema_major) {
-        ("issued", 1) => {
-            let event: Envelope<PurchaseOrderIssued> =
-                Envelope::decode(subject, headers, body).ok()?;
-            let scope = header(&event)?;
-            let order = event.payload;
+        (action @ ("issued" | "amended"), 1) => {
+            let amended = action == "amended";
+            let (scope, message_id, schema, order) = if amended {
+                let event: Envelope<PurchaseOrderAmended> =
+                    Envelope::decode(subject, headers, body).ok()?;
+                (
+                    header(&event)?,
+                    event.message_id,
+                    event.schema_version,
+                    event.payload.0,
+                )
+            } else {
+                let event: Envelope<PurchaseOrderIssued> =
+                    Envelope::decode(subject, headers, body).ok()?;
+                (
+                    header(&event)?,
+                    event.message_id,
+                    event.schema_version,
+                    event.payload,
+                )
+            };
+            if schema.patch != 0
+                || (schema.minor == 0
+                    && order
+                        .lines
+                        .iter()
+                        .any(|line| line.article_version.is_some()))
+            {
+                return None;
+            }
             let lines = order
                 .lines
                 .into_iter()
                 .map(|line| {
-                    Some((
-                        line.line_id,
-                        line.sku,
-                        line.product_revision,
-                        counted(&line.quantity, MAX_PIECES)?,
-                    ))
+                    Some(OrderedLine {
+                        line_id: line.line_id,
+                        sku: line.sku,
+                        product_revision: line.product_revision,
+                        article_version: line.article_version,
+                        ordered: counted(&line.quantity, MAX_PIECES)?,
+                    })
                 })
                 .collect::<Option<_>>()?;
             Some((
                 scope,
-                event.message_id,
+                message_id,
                 PurchaseFact::Issued {
+                    amended,
                     purchase_order_id: order.purchase_order_id,
                     number: order.purchase_order_number,
                     revision: order.revision,
@@ -307,10 +362,11 @@ fn permitted(subject: &str, headers: &HeaderMap, body: &[u8]) -> Option<Scoped> 
     }
 }
 
-/// Both purchase order subjects, of every tenant.
+/// Purchase order subjects of every tenant.
 fn filter_subjects() -> Result<Vec<String>, Error> {
     Ok(vec![
         PurchaseOrderIssued::ROUTE.all_scopes(1, 1)?,
+        PurchaseOrderAmended::ROUTE.all_scopes(1, 1)?,
         PurchaseOrderCancelled::ROUTE.all_scopes(1, 1)?,
     ])
 }
@@ -569,12 +625,13 @@ mod tests {
     }
 
     #[test]
-    fn reads_both_purchase_order_subjects_of_every_tenant() {
+    fn reads_purchase_order_subjects_of_every_tenant() {
         let filters = filter_subjects().unwrap();
         assert_eq!(
             filters,
             [
                 "v1.business.*.procurement.event.purchase-order.issued.v1",
+                "v1.business.*.procurement.event.purchase-order.amended.v1",
                 "v1.business.*.procurement.event.purchase-order.cancelled.v1",
             ]
         );
@@ -590,6 +647,9 @@ mod tests {
         decoded::<PurchaseOrderIssued>(include_str!(
             "../../../../contracts/examples/nats/procurement-purchase-order-issued-v1.json"
         ));
+        decoded::<PurchaseOrderAmended>(include_str!(
+            "../../../../contracts/examples/nats/procurement-purchase-order-amended-v1.json"
+        ));
         decoded::<PurchaseOrderCancelled>(include_str!(
             "../../../../contracts/examples/nats/procurement-purchase-order-cancelled-v1.json"
         ));
@@ -597,6 +657,50 @@ mod tests {
             "../../../../contracts/examples/nats/inventory-purchase-receipt-recorded-v1.json"
         ));
         assert_eq!(recorded.payload.lines[0].received_total, quantity("1"));
+    }
+
+    #[test]
+    fn ordered_version_is_independent_of_the_product_revision() {
+        let raw = include_str!(
+            "../../../../contracts/examples/nats/procurement-purchase-order-issued-v1.1.json"
+        );
+        let event: Envelope<PurchaseOrderIssued> = serde_json::from_str(raw).unwrap();
+        let mut headers = HeaderMap::new();
+        for (key, value) in [
+            (
+                "Erp4us-Protocol-Version",
+                event.protocol_version.to_string(),
+            ),
+            ("Erp4us-Schema-Version", event.schema_version.to_string()),
+            ("Erp4us-Service-Version", event.service_version.to_string()),
+            ("Erp4us-Message-Id", event.message_id.to_string()),
+            ("Nats-Msg-Id", event.message_id.to_string()),
+            ("Erp4us-Correlation-Id", event.correlation_id.to_string()),
+            ("Erp4us-Source", event.source_service),
+            ("Erp4us-Tenant-Id", event.tenant_id.unwrap().to_string()),
+            (
+                "Erp4us-Organization-Id",
+                event.organization_id.unwrap().to_string(),
+            ),
+            ("Content-Type", "application/json".into()),
+        ] {
+            headers.insert(key, value);
+        }
+        let decode = |body: &str| permitted(&event.message_type, &headers, body.as_bytes());
+        let Some((_, _, PurchaseFact::Issued { lines, .. })) = decode(raw) else {
+            panic!("expected a versioned purchase order")
+        };
+        assert_eq!(lines[0].product_revision.as_deref(), Some("A"));
+        let version = lines[0].article_version.as_ref().unwrap();
+        assert_eq!(version.label, "v1.2");
+        assert_ne!(version.version_id, version.article_id);
+        for invalid in ["v0.1", "v1.02", "v1.2.0", "v1.-1"] {
+            assert!(decode(&raw.replace("v1.2", invalid)).is_none());
+        }
+        assert!(
+            decode(&raw.replace(&version.version_id.to_string(), &Uuid::nil().to_string()))
+                .is_none()
+        );
     }
 
     #[test]

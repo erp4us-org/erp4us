@@ -2,6 +2,20 @@ use crate::{Issue, StructureTotal, Unit};
 use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU32, NonZeroU64};
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementKind {
+    Compatible,
+    AtLeast,
+    Exact,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VersionRequirement {
+    pub kind: RequirementKind,
+    pub version_id: erp4us_owner_http::Uuid,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CreateDraft {
     pub sku: String,
@@ -27,6 +41,8 @@ pub enum DraftStart {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ComponentPin {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<VersionRequirement>,
     pub sku: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
@@ -42,6 +58,8 @@ pub struct VersionToken {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LineChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<VersionRequirement>,
     pub expected_version: NonZeroU64,
     pub pieces: NonZeroU32,
     #[serde(skip_serializing_if = "Option::is_none")]

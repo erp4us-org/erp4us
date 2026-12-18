@@ -5,12 +5,19 @@ use uuid::Uuid;
 
 mod change;
 mod document;
+pub(crate) mod einvoice;
+pub(crate) mod invoice;
+#[cfg(test)]
+pub(crate) use shipment::tests::shipment as shipment_fixture;
 mod letterhead;
 mod offer;
+pub(crate) mod payment;
 mod shipment;
 
 pub(crate) use change::{Actor, CancelOrder, ChangeOrder, ReduceOrder, Rejected, price_new_lines};
-pub(crate) use document::{Heading, render as render_document, render_delivery_note};
+pub(crate) use document::{
+    Heading, render as render_document, render_delivery_note, render_invoice,
+};
 pub(crate) use letterhead::Letterhead;
 
 /// A synthetic letterhead with a logo, for store tests.
@@ -296,6 +303,16 @@ impl Customer {
     }
 }
 
+/// The release offered to the customer, independent of later catalog changes.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ArticleVersion {
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub article_id: Uuid,
+    #[serde(with = "uuid::serde::hyphenated")]
+    pub version_id: Uuid,
+    pub label: String,
+}
+
 /// A sellable article with its current sales price: a Manufacturing product revision, or a
 /// Master Data article sold as it is (no product revision). A Master Data service is sold per
 /// hour; everything else per EA.
@@ -303,6 +320,7 @@ impl Customer {
 pub(crate) struct Product {
     pub sku: String,
     pub revision: Option<String>,
+    pub article_version: Option<ArticleVersion>,
     name: String,
     price: UnitPrice,
 }
@@ -319,6 +337,7 @@ impl Product {
         Some(Self {
             sku,
             revision: Some(revision),
+            article_version: None,
             name,
             price: price_per_each(price_eur)?,
         })
@@ -337,6 +356,7 @@ impl Product {
         (offer::valid_price(&price) && price.per.unit.as_str() == unit).then_some(Self {
             sku,
             revision: None,
+            article_version: None,
             name,
             price,
         })
@@ -357,6 +377,8 @@ pub(crate) struct Line {
     /// The Manufacturing product revision; absent for a Master Data article.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     name: String,
     quantity: Quantity,
     unit_price: UnitPrice,
@@ -531,6 +553,7 @@ impl Line {
             id,
             sku,
             product_revision,
+            article_version: None,
             name,
             quantity,
             unit_price,
@@ -541,7 +564,7 @@ impl Line {
     }
 
     pub(crate) fn priced(product: Product, quantity: Quantity) -> Option<Self> {
-        Self::new(
+        let mut line = Self::new(
             Uuid::new_v4(),
             product.sku,
             product.revision,
@@ -550,22 +573,19 @@ impl Line {
             product.price,
             None,
         )
-        .ok()
+        .ok()?;
+        line.article_version = product.article_version;
+        Some(line)
     }
 
     /// The same line with another quantity; price and discount stay.
     pub(crate) fn with_quantity(&self, quantity: Quantity) -> Result<Self, ValueError> {
-        let mut line = Self::new(
-            self.id,
-            self.sku.clone(),
-            self.product_revision.clone(),
-            self.name.clone(),
+        let net = offer::net(&quantity, &self.unit_price, self.discount_percent.as_ref())?;
+        Ok(Self {
             quantity,
-            self.unit_price.clone(),
-            self.discount_percent,
-        )?;
-        line.shipment_terms = self.shipment_terms;
-        Ok(line)
+            net,
+            ..self.clone()
+        })
     }
 
     pub(crate) fn sku(&self) -> &str {
@@ -622,6 +642,7 @@ impl Line {
             line_id: self.id,
             sku: self.sku.clone(),
             product_revision: self.product_revision.clone(),
+            article_version: self.article_version.as_ref().map(Into::into),
             quantity: self.quantity.clone(),
         }
     }
@@ -757,6 +778,7 @@ impl Draft {
     pub(crate) fn fact(&self) -> crate::delivery::OrderLines {
         crate::delivery::OrderLines {
             order_id: self.id,
+            customer_id: Some(self.offer.customer().id),
             revision: self.revision,
             delivery_date: self.delivery_date.clone(),
             // Inventory reserves and ships goods; service lines are only marked done in Sales.
@@ -944,8 +966,13 @@ mod tests {
             json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
         )
         .unwrap();
-        let screws =
+        let mut screws =
             Product::article("PRT-3028".into(), "Synthetic screw".into(), price, false).unwrap();
+        screws.article_version = Some(ArticleVersion {
+            article_id: Uuid::from_u128(10),
+            version_id: Uuid::from_u128(11),
+            label: "v1.2".into(),
+        });
         let line = Line::priced(screws, each("250").unwrap()).unwrap();
         let customer = serde_json::from_value(bson::from_document(customer()).unwrap()).unwrap();
         let source = QuotationSource {
@@ -970,6 +997,14 @@ mod tests {
         // Order events carry quantities, not prices: 250 EA, not 2.5 price units.
         let fact = order.fact();
         assert_eq!(fact.lines[0].quantity, each("250").unwrap());
+        let wire = serde_json::to_value(fact).unwrap();
+        assert_eq!(wire["customerId"], view["customer"]["id"]);
+        assert_eq!(
+            wire["lines"][0]["articleVersion"],
+            json!({
+                "articleId": Uuid::from_u128(10), "versionId": Uuid::from_u128(11), "label": "v1.2"
+            })
+        );
     }
 
     #[test]

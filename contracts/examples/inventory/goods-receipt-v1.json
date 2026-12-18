@@ -4,6 +4,7 @@
     "lines": [
       {
         "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
+        "version_id": "da79df37-5119-4bf8-a911-bbb2626170e0",
         "quantity": {
           "value": "1",
           "unit": "EA"
@@ -23,6 +24,11 @@
         "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
         "sku": "NM-1000",
         "product_revision": "A",
+        "article_version": {
+          "article_id": "bc8d3c28-4953-410f-af87-d06e3cdab042",
+          "version_id": "da79df37-5119-4bf8-a911-bbb2626170e0",
+          "label": "v1.2"
+        },
         "quantity": {
           "value": "1",
           "unit": "EA"
@@ -62,6 +68,11 @@
         "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
         "sku": "NM-1000",
         "product_revision": "A",
+        "article_version": {
+          "article_id": "bc8d3c28-4953-410f-af87-d06e3cdab042",
+          "version_id": "da79df37-5119-4bf8-a911-bbb2626170e0",
+          "label": "v1.2"
+        },
         "ordered": {
           "value": "2",
           "unit": "EA"
@@ -89,6 +100,11 @@
             "line_id": "2e8a6c4f-0b1d-4f3e-9a5c-7d9b1f3e5a27",
             "sku": "NM-1000",
             "product_revision": "A",
+            "article_version": {
+              "article_id": "bc8d3c28-4953-410f-af87-d06e3cdab042",
+              "version_id": "da79df37-5119-4bf8-a911-bbb2626170e0",
+              "label": "v1.2"
+            },
             "quantity": {
               "value": "1",
               "unit": "EA"
@@ -125,6 +141,15 @@
     "warehouses": [
       {
         "warehouse_id": "49e7372b-0b8d-4363-b610-99ce38348825",
+        "versions": [{
+          "article_version": {
+            "article_id": "bc8d3c28-4953-410f-af87-d06e3cdab042",
+            "version_id": "da79df37-5119-4bf8-a911-bbb2626170e0",
+            "label": "v1.2"
+          },
+          "in_stock": null,
+          "available": {"value": "0", "unit": "EA"}
+        }],
         "in_stock": null,
         "available": {
           "value": "0",

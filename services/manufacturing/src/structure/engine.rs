@@ -3,6 +3,7 @@
 //! Quantities are whole pieces in integer arithmetic; any overflow, unit conflict,
 //! missing revision or cycle is an error, never a truncated or approximate result.
 use super::model::{BomDoc, Key, UNIT};
+use crate::bom::versions::Requirement;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -25,6 +26,8 @@ pub(crate) enum ExplodeError {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct TreeNode {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) requirement: Option<Requirement>,
     pub(crate) sku: String,
     pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +46,8 @@ pub(crate) struct TreeNode {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct Total {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) requirement: Option<Requirement>,
     pub(crate) sku: String,
     pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,8 +70,8 @@ struct Walk<'a> {
     edges: usize,
     depth: usize,
     path: Vec<Key>,
-    materials: BTreeMap<String, (String, String, u64)>,
-    assemblies: BTreeMap<Key, (String, u64)>,
+    materials: BTreeMap<(String, Option<Requirement>), (String, String, u64)>,
+    assemblies: BTreeMap<(Key, Option<Requirement>), (String, u64)>,
 }
 
 /// Explodes `root` for `quantity` pieces. Pinned children are read from `recipes`.
@@ -91,7 +96,8 @@ pub(crate) fn explode(
         materials: walk
             .materials
             .into_iter()
-            .map(|(sku, (name, unit, quantity))| Total {
+            .map(|((sku, requirement), (name, unit, quantity))| Total {
+                requirement,
                 sku,
                 name,
                 revision: None,
@@ -102,7 +108,8 @@ pub(crate) fn explode(
         assemblies: walk
             .assemblies
             .into_iter()
-            .map(|((sku, revision), (name, quantity))| Total {
+            .map(|(((sku, revision), requirement), (name, quantity))| Total {
+                requirement,
                 sku,
                 name,
                 revision: Some(revision),
@@ -150,6 +157,7 @@ impl Walk<'_> {
                 return Err(ExplodeError::Cycle(child_path));
             }
             let mut node = TreeNode {
+                requirement: line.requirement,
                 sku: line.sku.clone(),
                 name: line.name.clone(),
                 revision: line.revision.clone(),
@@ -183,14 +191,14 @@ impl Walk<'_> {
                     self.path.pop();
                     let entry = self
                         .assemblies
-                        .entry(key)
+                        .entry((key, line.requirement))
                         .or_insert_with(|| (child.name.clone(), 0));
                     entry.1 = entry.1.checked_add(total).ok_or(ExplodeError::Overflow)?;
                 }
                 None => {
                     let entry = self
                         .materials
-                        .entry(line.sku.clone())
+                        .entry((line.sku.clone(), line.requirement))
                         .or_insert_with(|| (line.name.clone(), line.unit.clone(), 0));
                     if entry.1 != line.unit {
                         return Err(ExplodeError::Unit(line.sku.clone()));
@@ -226,6 +234,7 @@ pub(crate) mod fixtures {
                 .iter()
                 .enumerate()
                 .map(|(index, (sku, revision, pieces))| Line {
+                    requirement: None,
                     position: u32::try_from(index + 1).unwrap(),
                     sku: (*sku).into(),
                     name: format!("{sku} name"),
@@ -283,6 +292,28 @@ mod tests {
         list.iter()
             .map(|t| (t.sku.as_str(), t.quantity.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn a_repeated_part_has_separate_totals_for_different_requirements() {
+        let mut recipes = machines();
+        let requirement = serde_json::from_value(serde_json::json!({
+            "kind": "exact", "version_id": uuid::Uuid::from_u128(17)
+        }))
+        .unwrap();
+        recipes
+            .get_mut(&("FRAME".into(), "A".into()))
+            .unwrap()
+            .lines[0]
+            .requirement = Some(requirement);
+        let root = &recipes[&("MACHINE-A".into(), "A".into())];
+        let result = explode(&recipes, root, 1, None).unwrap();
+        assert_eq!(
+            totals(&result.materials),
+            [("M8", "20"), ("M8", "16"), ("MOTOR", "2")]
+        );
+        assert_eq!(result.materials[1].requirement, Some(requirement));
+        assert_eq!(result.tree[2].children[0].requirement, Some(requirement));
     }
 
     #[test]

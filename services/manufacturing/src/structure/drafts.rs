@@ -10,6 +10,7 @@ use crate::{
     bom::{
         article::{self, Facts},
         valid_revision, valid_sku,
+        versions::{self, Requirement},
     },
     load_catalog, load_record,
 };
@@ -29,6 +30,7 @@ const CHECK_QUANTITY: u64 = 1000;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Candidate {
+    requirement: Option<Requirement>,
     sku: String,
     pieces: u32,
     revision: Option<String>,
@@ -50,6 +52,7 @@ pub(super) struct Create {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LineChange {
+    requirement: Option<Requirement>,
     expected_version: i64,
     pieces: u32,
     revision: Option<String>,
@@ -192,8 +195,16 @@ fn usable(facts: Option<&Facts>, sku: &str) -> Reply<Facts> {
     Ok(facts.clone())
 }
 
-fn line(position: usize, candidate: &Candidate, facts: &Facts) -> Line {
+fn unavailable_version(sku: &str) -> Api {
+    Api::invalid(
+        "version_not_usable",
+        format!("Choose a released version of {sku} for this line"),
+    )
+}
+
+fn line(position: usize, candidate: &Candidate, facts: &Facts, requirement: Requirement) -> Line {
     Line {
+        requirement: Some(requirement),
         position: u32::try_from(position).unwrap_or(u32::MAX),
         sku: candidate.sku.clone(),
         name: facts.name.clone(),
@@ -278,13 +289,18 @@ async fn admit(
         .into_iter()
         .collect();
     let found = article::facts_many(bearer, scope, &skus).await?;
+    let versions = versions::batch(bearer, scope, found.values().flatten().map(|f| f.id)).await?;
     let mut lines = Vec::with_capacity(candidates.len());
     for (index, candidate) in candidates.iter().enumerate() {
         let facts = usable(
             found.get(&candidate.sku).and_then(Option::as_ref),
             &candidate.sku,
         )?;
-        lines.push(line(index + 1, candidate, &facts));
+        let requirement = versions
+            .get(&facts.id)
+            .and_then(|v| v.select(candidate.requirement))
+            .ok_or_else(|| unavailable_version(&candidate.sku))?;
+        lines.push(line(index + 1, candidate, &facts, requirement));
     }
     let mut candidate = root.clone();
     candidate.lines = lines;
@@ -397,6 +413,24 @@ pub(super) async fn create(
         if let Some(basis) = &command.based_on {
             let source = existing(&app, scope, &(key.0.clone(), basis.clone())).await?;
             document.lines = source.lines;
+            let versions = versions::batch(
+                &bearer,
+                scope,
+                document
+                    .lines
+                    .iter()
+                    .filter_map(|l| l.article_id.map(|id| uuid::Uuid::from_bytes(id.bytes()))),
+            )
+            .await?;
+            for line in &mut document.lines {
+                if let Some(id) = line.article_id {
+                    let requirement = versions
+                        .get(&uuid::Uuid::from_bytes(id.bytes()))
+                        .and_then(|v| v.select(Some(v.existing(line.requirement)?)))
+                        .ok_or_else(|| unavailable_version(&line.sku))?;
+                    line.requirement = Some(requirement);
+                }
+            }
             document.based_on_revision = Some(basis.clone());
         } else if !candidates.is_empty() {
             document.lines = admit(&app, scope, &bearer, &document, &candidates).await?;
@@ -466,6 +500,7 @@ pub(super) async fn set_line(
     let key = path_key(&sku, &revision)?;
     let change: LineChange = body(request).await?;
     let candidate = Candidate {
+        requirement: change.requirement,
         sku: component,
         pieces: change.pieces,
         revision: change.revision,
@@ -475,8 +510,8 @@ pub(super) async fn set_line(
     within(async {
         let mut draft = load_draft(&app, scope, &key).await?;
         check_version(&draft, change.expected_version)?;
-        let replacing = draft.lines.iter().any(|line| line.sku == candidate.sku);
-        if !replacing && draft.lines.len() >= MAX_LINES {
+        let prior = draft.lines.iter().find(|line| line.sku == candidate.sku);
+        if prior.is_none() && draft.lines.len() >= MAX_LINES {
             return Err(Api::invalid(
                 "too_many_lines",
                 "A revision has at most 100 lines",
@@ -485,7 +520,19 @@ pub(super) async fn set_line(
         // Only the changed line is looked up again; the others keep their snapshots.
         let facts = article::facts(&bearer, scope, &candidate.sku).await?;
         let facts = usable(facts.as_ref(), &candidate.sku)?;
-        let changed = line(0, &candidate, &facts);
+        let versions = versions::read(&bearer, scope, facts.id).await?;
+        let choice = match (candidate.requirement, prior) {
+            (None, Some(old)) => Some(
+                versions
+                    .existing(old.requirement)
+                    .ok_or_else(|| unavailable_version(&candidate.sku))?,
+            ),
+            (choice, _) => choice,
+        };
+        let requirement = versions
+            .select(choice)
+            .ok_or_else(|| unavailable_version(&candidate.sku))?;
+        let changed = line(0, &candidate, &facts, requirement);
         match draft
             .lines
             .iter_mut()
@@ -679,8 +726,33 @@ async fn assess(
             Some(facts) => article_issues(&mut issues, sku, facts),
         }
     }
+    let versions = versions::batch(
+        bearer,
+        scope,
+        draft
+            .lines
+            .iter()
+            .filter_map(|l| found.get(&l.sku)?.as_ref().map(|f| f.id)),
+    )
+    .await?;
     for line in &mut refreshed.lines {
         if let Some(Some(facts)) = found.get(&line.sku) {
+            let requirement = versions
+                .get(&facts.id)
+                .and_then(|v| v.select(Some(v.existing(line.requirement)?)));
+            if requirement.is_none()
+                || line
+                    .article_id
+                    .is_some_and(|id| id.bytes() != *facts.id.as_bytes())
+            {
+                issues.push(Issue::error(
+                    "version_not_usable",
+                    Some(&line.sku),
+                    format!("Choose a released version of {} for this line", line.sku),
+                ));
+                continue;
+            }
+            line.requirement = requirement;
             line.name.clone_from(&facts.name);
             line.article_id = Some(BsonUuid::from_bytes(*facts.id.as_bytes()));
         }

@@ -6,7 +6,7 @@ use super::{
     waiting_filter,
 };
 use crate::{
-    legacy_stock, preview,
+    preview,
     query::{Inventory, authorize, authorize_named},
     values::{count_unit, counted},
 };
@@ -33,7 +33,7 @@ const MAX_BALANCES: i64 = 10;
 /// Product revisions of one article listed together.
 const MAX_REVISIONS: i64 = 10;
 /// A receipt names up to 50 lines.
-const BODY_LIMIT: usize = 8 * 1024;
+const BODY_LIMIT: usize = 16 * 1024;
 const DB_TIME: Duration = Duration::from_secs(8);
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
@@ -81,10 +81,29 @@ async fn bounded<T>(
 }
 
 #[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct VersionView {
+    article_id: Uuid,
+    version_id: Uuid,
+    label: String,
+}
+
+impl From<&super::ArticleVersion> for VersionView {
+    fn from(version: &super::ArticleVersion) -> Self {
+        Self {
+            article_id: version.article_id,
+            version_id: version.version_id,
+            label: version.label.clone(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct ReceiptLineView {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_version: Option<VersionView>,
     quantity: Quantity,
     received_total: Quantity,
     ordered: Quantity,
@@ -131,6 +150,7 @@ impl ReceiptView {
                 .iter()
                 .map(|line| {
                     Some(ReceiptLineView {
+                        article_version: line.article_version.as_ref().map(VersionView::from),
                         line_id: line.line_id,
                         sku: line.sku.clone(),
                         product_revision: line.product_revision.clone(),
@@ -164,6 +184,7 @@ fn allocation(allocation: &Allocation) -> Option<AllocationView> {
 #[serde(deny_unknown_fields)]
 struct ReceiveLine {
     line_id: String,
+    version_id: Option<String>,
     quantity: Quantity,
 }
 
@@ -187,6 +208,7 @@ impl Receive {
             }
             lines.push(ReceivedQuantity {
                 line_id,
+                version_id: line.version_id.as_deref().map(id).transpose()?,
                 quantity: counted(&line.quantity, MAX_PIECES).ok_or(StatusCode::BAD_REQUEST)?,
             });
         }
@@ -206,13 +228,22 @@ async fn receive(
     }
     let purchase_order_id = id(&purchase_order_id)?;
     let Json(request) = payload.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let command = Command {
+    let mut command = Command {
         scope,
         purchase_order_id,
         receipt_id: id(&request.command_id)?,
         lines: request.lines()?,
+        verified: Default::default(),
         actor_name,
     };
+    if command.lines.iter().any(|line| line.version_id.is_some()) {
+        tokio::time::timeout(
+            DB_TIME,
+            super::releases::verify(&state.db, &headers, &mut command),
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    }
     let (receipt, created) = bounded(super::receive(&state.db, &command)).await?;
     let status = if created {
         StatusCode::CREATED
@@ -227,6 +258,8 @@ struct ExpectedLineView {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    article_version: Option<VersionView>,
     ordered: Quantity,
     received: Quantity,
     open: Quantity,
@@ -255,6 +288,7 @@ fn expected_lines(order: &ExpectedOrder) -> Result<Vec<ExpectedLineView>, Status
                 line.ordered - line.received
             };
             Ok(ExpectedLineView {
+                article_version: line.article_version.as_ref().map(VersionView::from),
                 line_id: line.line_id,
                 sku: line.sku.clone(),
                 product_revision: line.product_revision.clone(),
@@ -356,8 +390,17 @@ struct ExpectedReceipt {
 }
 
 #[derive(Debug, PartialEq, Serialize)]
+struct VersionBalance {
+    article_version: VersionView,
+    in_stock: Option<Quantity>,
+    available: Quantity,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
 struct WarehouseStock {
     warehouse_id: Uuid,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<VersionBalance>,
     /// Physical stock; `null` where the pool does not track it.
     in_stock: Option<Quantity>,
     /// Stock nobody has reserved.
@@ -539,16 +582,8 @@ async fn warehouse_stock(
     else {
         return Ok(Err(BROKEN));
     };
-    let Ok(available) = legacy_stock::available(balance) else {
-        return Ok(Err(BROKEN));
-    };
-    let in_stock = match balance.get("onHand") {
-        None => None,
-        Some(value) => match value.as_i32().filter(|n| *n >= available) {
-            Some(n) => Some(n),
-            None => return Ok(Err(BROKEN)),
-        },
-    };
+    let pool = super::stock::Pool::read(balance)?;
+    let (in_stock, available) = pool.totals();
     let rows: Vec<Document> = preview::reservations(db)
         .find(waiting_filter(stock, false))
         .limit(500)
@@ -656,6 +691,19 @@ async fn warehouse_stock(
     let view = (|| {
         Ok(WarehouseStock {
             warehouse_id,
+            versions: pool
+                .layers()
+                .iter()
+                .filter_map(|layer| {
+                    layer.version.as_ref().map(|version| {
+                        Ok(VersionBalance {
+                            article_version: version.into(),
+                            in_stock: layer.on_hand.map(quantity).transpose()?,
+                            available: quantity(layer.available)?,
+                        })
+                    })
+                })
+                .collect::<Result<_, StatusCode>>()?,
             in_stock: in_stock.map(quantity).transpose()?,
             available: quantity(available)?,
             reserved: quantity(reserved)?,
@@ -685,6 +733,7 @@ mod tests {
             parse(command(serde_json::json!([line("2")]))).unwrap(),
             [ReceivedQuantity {
                 line_id: Uuid::from_u128(6),
+                version_id: None,
                 quantity: 2
             }]
         );

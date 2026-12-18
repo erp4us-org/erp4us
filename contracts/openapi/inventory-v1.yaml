@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.7.0
+  version: 1.16.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -428,6 +428,47 @@ paths:
         '413': { description: Body exceeds 1024 bytes }
         '415': { description: JSON content type required }
         '503': { description: Warehouse storage or provisioned indexes unavailable }
+  /v1/inventory/warehouses/{warehouse_id}/bin-usage:
+    parameters:
+      - $ref: '#/components/parameters/ReceiptTenant'
+      - $ref: '#/components/parameters/ReceiptOrganization'
+      - $ref: '#/components/parameters/WarehouseId'
+    get:
+      operationId: readBinUsage
+      description: >
+        Requires inventory.warehouse.read and inventory.warehouse-stock.directory.read.
+        Active bins, fullest first by actual ratio, then bins without a capacity. Counts
+        physical pieces including reservations, not unplaced stock or stock in child bins.
+      responses:
+        '200':
+          description: Layout and bin balances from one snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [warehouse_revision, rows]
+                properties:
+                  warehouse_revision: { $ref: '#/components/schemas/LayoutRevision' }
+                  rows:
+                    type: array
+                    maxItems: 256
+                    items:
+                      type: object
+                      required: [warehouse, location_id, code, used, capacity]
+                      properties:
+                        warehouse: { $ref: '#/components/schemas/WarehouseCode' }
+                        location_id: { $ref: '#/components/schemas/CanonicalId' }
+                        code: { $ref: '#/components/schemas/WarehouseCode' }
+                        used:
+                          description: Pieces in the capacity unit; null when no capacity is set.
+                          type: [string, 'null']
+                          pattern: '^(0|[1-9][0-9]*)$'
+                        capacity: { $ref: '#/components/schemas/BinCapacity' }
+        '400': { description: Invalid scope or warehouse ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing scoped grant }
+        '404': { description: No layout in this scope }
+        '503': { description: Warehouse storage unavailable }
   /v1/inventory/warehouses/{warehouse_id}/locations:
     parameters:
       - $ref: '#/components/parameters/ReceiptTenant'
@@ -1087,9 +1128,52 @@ paths:
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing receipt grant or no actor }
         '404': { description: No issued purchase order known in the authorized scope }
-        '409': { description: 'The order was cancelled, or command_id was used for other lines' }
+        '409': { description: 'Cancelled order, unverified article version, ambiguous stock, or command_id already used for other lines' }
         '422': { description: 'More than is still open on a line, or a line not on the order' }
         '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
+  /v1/inventory/stock-versions/migrate:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: migrateStockVersions
+      description: >
+        Requires inventory.stock-correction.write and master-data.article.read. Assigns the original
+        v1.0 to unversioned whole-piece warehouse balances and active reservations for up to 50
+        article numbers in order. Quantities are preserved. Missing articles and conflicting
+        receipt evidence are reported as unresolved. Continue with next_after_sku as after_sku
+        and a new command_id until null. The same command by the same actor replays the saved result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command_id]
+              properties:
+                command_id: { $ref: '#/components/schemas/CanonicalId' }
+                after_sku: { $ref: '#/components/schemas/ReceiptSku' }
+            example: { command_id: 'fa224a26-09d6-4e8e-afbf-170e89f78c91' }
+      responses:
+        '200':
+          description: Counts of newly assigned records and article numbers still needing attention.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [balances, reservations, unresolved, next_after_sku]
+                properties:
+                  balances: { type: integer, minimum: 0 }
+                  reservations: { type: integer, minimum: 0 }
+                  unresolved: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/ReceiptSku' } }
+                  next_after_sku: { oneOf: [{ $ref: '#/components/schemas/ReceiptSku' }, { type: 'null' }] }
+              example: { balances: 49, reservations: 6, unresolved: [NM-0030], next_after_sku: NM-0050 }
+        '400': { description: Invalid command or cursor }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing permission or actor }
+        '409': { description: No warehouse or conflicting retry }
+        '503': { description: Stock or article versions unavailable or inconsistent }
   /v1/inventory/stock-corrections/preview:
     get:
       operationId: previewStockCorrection
@@ -1106,6 +1190,7 @@ paths:
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
         - { in: query, name: product_revision, schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' } }
+        - { in: query, name: version_id, description: Select one stocked version. Required for mixed stock., schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: counted, required: true, schema: { type: string, pattern: '^(?:0|[1-9][0-9]{0,5}|1000000)$' } }
       responses:
         '200':
@@ -1116,7 +1201,7 @@ paths:
         '400': { description: Invalid scope or query }
         '401': { description: Missing or invalid bearer token }
         '403': { description: Missing reservation read grant }
-        '409': { description: 'The company has no warehouse, or reserved pieces held by warehouse work would have to be taken back' }
+        '409': { description: 'No warehouse, unknown or ambiguous stock version, or reserved pieces held by warehouse work would have to be taken back' }
         '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/stock-corrections:
     parameters:
@@ -1171,6 +1256,7 @@ paths:
                 command_id: { $ref: '#/components/schemas/CanonicalId' }
                 sku: { $ref: '#/components/schemas/ReceiptSku' }
                 product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
+                version_id: { $ref: '#/components/schemas/CanonicalId', description: Select one stocked version. Required for mixed stock. All quantities refer to this version. }
                 counted: { $ref: '#/components/schemas/ReceiptQuantity' }
                 expected: { $ref: '#/components/schemas/ReceiptQuantity' }
                 reason: { type: string, minLength: 1, maxLength: 200 }
@@ -1317,7 +1403,14 @@ paths:
         (trimmed, 1-64 characters, unique within the shipment); other articles ship without
         (problem+json 422 with the rule). A serial number that already shipped for the same
         article is a conflict (problem+json 409). Master Data is read with the caller's token,
-        so the caller also needs master-data.article.read.
+        so the caller also needs master-data.article.read. Each serial creates one immutable
+        delivery record in the shipment transaction. When different versions ship on one line,
+        supply serials instead of serial_numbers, pairing each number with its actual version.
+        Counts must match the oldest-first picks from reserved_versions or the whole shipment fails.
+        For known installations only, provide components on the corresponding serial. This also
+        requires inventory.instance.read. Up to 50 components per shipment. An instance reference
+        must identify a unit of that article and version in this company; otherwise the version
+        is checked with Master Data. No parts are inferred from plans or other shipped lines.
       requestBody:
         required: true
         content:
@@ -1873,7 +1966,7 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (article_stock, stock_age). An authenticated caller without any of their permissions gets an empty list.
+        scope (article_stock, stock_age, bin_usage, delivered_instances, instance_components). An authenticated caller without any of their permissions gets an empty list.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -1892,6 +1985,16 @@ paths:
       description: >
         Runs one read tool with the caller's own credentials and the permission its catalog entry
         names. Arguments are checked against the tool's parameters; nothing is written.
+        bin_usage requires both grants of readBinUsage. Optional warehouse code and limit
+        (1–100, default 25). Lists active bins of active warehouses, fullest first;
+        unset bins have status "No capacity set" instead of used and capacity quantities.
+        delivered_instances requires inventory.instance.read; filter by exact serial_number,
+        customer_id or shipped version_id. Returns up to 50 units (default 25), newest first,
+        with instance_id, serial_number, sku, article_id, version_id, version, shipment_id,
+        customer_id and shipped_at. Missing legacy evidence is omitted.
+        contains_article_id and contains_version_id filter by the same installed part at delivery.
+        instance_components requires inventory.instance.read and instance_id; it returns recorded
+        parts at delivery. An empty list means no recorded components, not proof of absence.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -2173,12 +2276,13 @@ components:
               sku: { type: string, pattern: '^[A-Z0-9-]{1,32}$' }
               product_revision: { oneOf: [{ type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' }, { type: 'null' }] }
               needed: { $ref: '#/components/schemas/CoverageQuantity' }
+              offered_version: { $ref: '#/components/schemas/OrderedArticleVersion', description: Minimum release agreed on this order line. }
               reserved: { $ref: '#/components/schemas/CoverageQuantity' }
               outstanding: { $ref: '#/components/schemas/CoverageQuantity' }
               in_stock:
-                description: Physical stock of the article; null where the pool does not track it.
+                description: Physical stock compatible with this line; null where the pool does not track it.
                 oneOf: [{ $ref: '#/components/schemas/CoverageQuantity' }, { type: 'null' }]
-              available: { $ref: '#/components/schemas/CoverageQuantity' }
+              available: { $ref: '#/components/schemas/CoverageQuantity', description: Free pieces of the offered release or a newer minor of the same article and major. }
     ReceiptQuantity:
       description: Whole pieces in the count unit.
       $ref: '../schemas/business-values-v1.json#/$defs/Quantity'
@@ -2272,6 +2376,7 @@ components:
       additionalProperties: false
       required: [sku, product_revision, warehouse_id, expected, counted, difference, available, allocations, withdrawals]
       properties:
+        article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
         sku: { $ref: '#/components/schemas/ReceiptSku' }
         product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
         warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
@@ -2301,6 +2406,7 @@ components:
       required: [correction_id, sku, product_revision, warehouse_id, expected, counted, difference, available, allocations, withdrawals, reason, recorded_at, recorded_by]
       properties:
         correction_id: { $ref: '#/components/schemas/CanonicalId' }
+        article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
         sku: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/sku' }
         product_revision: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/product_revision' }
         warehouse_id: { $ref: '#/components/schemas/StockCorrectionOutcome/properties/warehouse_id' }
@@ -2329,14 +2435,24 @@ components:
           type: array
           minItems: 1
           maxItems: 50
-          description: Each purchase order line at most once, with a positive quantity.
+          description: Each purchase order line at most once, with a positive quantity. The ordered release is the default.
           items:
             type: object
             additionalProperties: false
             required: [line_id, quantity]
             properties:
               line_id: { $ref: '#/components/schemas/CanonicalId' }
+              version_id: { $ref: '#/components/schemas/CanonicalId', description: Actual release when the delivery differs. Requires read access to the ordered article in Master Data. }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
+    OrderedArticleVersion:
+      description: Exact article release, independent of the Manufacturing product revision.
+      type: object
+      additionalProperties: false
+      required: [article_id, version_id, label]
+      properties:
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        version_id: { $ref: '#/components/schemas/CanonicalId' }
+        label: { type: string, maxLength: 16, pattern: '^v[1-9][0-9]*\.(0|[1-9][0-9]*)$' }
     PurchaseReceipt:
       type: object
       additionalProperties: false
@@ -2357,6 +2473,7 @@ components:
             additionalProperties: false
             required: [line_id, sku, product_revision, quantity, received_total, ordered]
             properties:
+              article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               sku: { $ref: '#/components/schemas/ReceiptSku' }
               product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
@@ -2399,6 +2516,7 @@ components:
             additionalProperties: false
             required: [line_id, sku, product_revision, ordered, received, open]
             properties:
+              article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               sku: { $ref: '#/components/schemas/ReceiptSku' }
               product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
@@ -2425,6 +2543,29 @@ components:
               line_id: { $ref: '#/components/schemas/CanonicalId' }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
               serial_numbers: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/SerialNumber' }, description: One per unit of a serial-numbered article. }
+              serials:
+                type: array
+                maxItems: 200
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [serial_number, version_id]
+                  properties:
+                    serial_number: { $ref: '#/components/schemas/SerialNumber' }
+                    version_id: { $ref: '#/components/schemas/CanonicalId' }
+                    components:
+                      type: array
+                      maxItems: 50
+                      items: { $ref: '#/components/schemas/InstalledComponent' }
+    InstalledComponent:
+      type: object
+      additionalProperties: false
+      required: [article_id, version_id, quantity]
+      properties:
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        version_id: { $ref: '#/components/schemas/CanonicalId' }
+        quantity: { $ref: '../schemas/business-values-v1.json#/$defs/Quantity', description: Positive quantity; one piece if instance_id is set. }
+        instance_id: { $ref: '#/components/schemas/CanonicalId' }
     SerialNumber: { type: string, minLength: 1, maxLength: 64 }
     ShippedSerial:
       type: object
@@ -2457,6 +2598,17 @@ components:
               sku: { $ref: '#/components/schemas/ReceiptSku' }
               product_revision: { $ref: '#/components/schemas/ReceiptRevision' }
               quantity: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped now. }
+              versions:
+                description: Quantities actually shipped by release, in picking order. Absent where release evidence is unavailable.
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [article_version, quantity]
+                  properties:
+                    article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+                    quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
               shipped_total: { $ref: '#/components/schemas/ReceivedQuantity', description: Shipped for the line so far. }
               ordered: { $ref: '#/components/schemas/ReceivedQuantity' }
               serials: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/ShippedSerial' }, description: 'Shipped now, one per unit; only for a serial-numbered article.' }
@@ -2482,6 +2634,15 @@ components:
               ready: { $ref: '#/components/schemas/ReceiptQuantity', description: Reserved for the line; this much can ship now. }
               outstanding: { $ref: '#/components/schemas/ReceiptQuantity', description: Still waiting for stock. }
               serial_numbered: { type: boolean, enum: [true], description: Ship one serial number per unit. }
+              reserved_versions:
+                description: Versions ready to ship in picking order, when known.
+                type: array
+                items:
+                  type: object
+                  required: [article_version, quantity]
+                  properties:
+                    article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+                    quantity: { $ref: '#/components/schemas/ReceivedQuantity' }
         shipments: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/Shipment' } }
     ArticleStock:
       type: object
@@ -2500,6 +2661,18 @@ components:
             required: [warehouse_id, in_stock, available, reserved, outstanding, on_order, orders, purchase_orders]
             properties:
               warehouse_id: { $ref: '#/components/schemas/CanonicalId' }
+              versions:
+                description: Exact releases in ascending major and minor order. Warehouse totals include all releases.
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [article_version, in_stock, available]
+                  properties:
+                    article_version: { $ref: '#/components/schemas/OrderedArticleVersion' }
+                    in_stock: { oneOf: [{ $ref: '#/components/schemas/ReceiptQuantity' }, { type: 'null' }] }
+                    available: { $ref: '#/components/schemas/ReceiptQuantity' }
               in_stock:
                 description: Physical stock; null where the pool does not track it.
                 oneOf: [{ $ref: '#/components/schemas/ReceiptQuantity' }, { type: 'null' }]
@@ -2785,6 +2958,16 @@ components:
         revision: { $ref: '#/components/schemas/LayoutRevision' }
         active: { type: boolean }
         linked_existing: { type: boolean, description: This layout was attached to an existing warehouse UUID. }
+    BinCapacity:
+      description: Advisory maximum in whole pieces, not a restriction on stock movements.
+      oneOf:
+        - type: 'null'
+        - type: object
+          additionalProperties: false
+          required: [value, unit]
+          properties:
+            value: { type: string, pattern: '^[1-9][0-9]{0,9}$', description: At most 2147483647 pieces. }
+            unit: { type: string, description: Configured count unit (default EA). }
     LocationDetails:
       type: object
       required: [id, code, name, parent_id, active]
@@ -2794,6 +2977,7 @@ components:
         name: { $ref: '#/components/schemas/WarehouseName' }
         parent_id: { $ref: '#/components/schemas/NullableLocationId' }
         active: { type: boolean }
+        capacity: { $ref: '#/components/schemas/BinCapacity' }
     WarehouseCursor:
       description: Last returned code when another page exists; null at the end.
       oneOf:
@@ -2837,6 +3021,7 @@ components:
         code: { $ref: '#/components/schemas/WarehouseCode' }
         name: { $ref: '#/components/schemas/WarehouseName' }
         parent_id: { $ref: '#/components/schemas/NullableLocationId', description: Null or omitted creates a root. }
+        capacity: { $ref: '#/components/schemas/BinCapacity' }
     UpdateLocation:
       type: object
       additionalProperties: false
@@ -2845,6 +3030,7 @@ components:
         expected_revision: { $ref: '#/components/schemas/LayoutRevision' }
         name: { $ref: '#/components/schemas/WarehouseName' }
         parent_id: { $ref: '#/components/schemas/NullableLocationId', description: Null or omitted makes the location a root. }
+        capacity: { $ref: '#/components/schemas/BinCapacity', description: Omit to keep the current limit or send null to clear it. }
         active: { type: boolean }
     WarehouseStockQuantity:
       type: string

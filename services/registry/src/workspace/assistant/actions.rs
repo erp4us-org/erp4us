@@ -48,19 +48,32 @@ pub(in crate::workspace) enum Kind {
     StockPurchaseOrder,
     /// Send an issued quotation to the customer by mail.
     QuotationMail,
+    InvoiceMail,
     /// Send an issued purchase order to the supplier by mail.
     PurchaseOrderMail,
+    AddUser,
+    SetUserRoles,
+    SupplierConfirmation,
 }
 
 impl Kind {
+    pub(in crate::workspace) fn method(self) -> axum::http::Method {
+        if self == Self::SetUserRoles {
+            axum::http::Method::PUT
+        } else {
+            axum::http::Method::POST
+        }
+    }
+
     /// The commands a model may propose.
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::SalesQuotation,
         Self::SalesOrderFromQuotation,
         Self::PurchaseOrderDrafts,
         Self::GoodsReceipt,
         Self::Shipment,
         Self::QuotationMail,
+        Self::InvoiceMail,
         Self::PurchaseOrderMail,
     ];
 
@@ -78,7 +91,10 @@ impl Kind {
             Self::OrderDeliveryDate => Catalog::OrderDeliveryDate,
             Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => Catalog::StockPurchase,
             Self::QuotationMail => Catalog::QuotationMail,
+            Self::InvoiceMail => Catalog::InvoiceMail,
             Self::PurchaseOrderMail => Catalog::PurchaseOrderMail,
+            Self::AddUser | Self::SetUserRoles => Catalog::ManageUsers,
+            Self::SupplierConfirmation => Catalog::SupplierConfirmation,
         }
     }
 
@@ -89,14 +105,16 @@ impl Kind {
             | Self::SalesOrderFromQuotation
             | Self::OrderRemainderCancellation
             | Self::OrderDeliveryDate => Owner::Sales,
-            Self::PurchaseOrderDrafts | Self::ReorderPurchaseOrders | Self::StockPurchaseOrder => {
-                Owner::Procurement
-            }
+            Self::SupplierConfirmation
+            | Self::PurchaseOrderDrafts
+            | Self::ReorderPurchaseOrders
+            | Self::StockPurchaseOrder => Owner::Procurement,
             Self::GoodsReceipt | Self::Shipment | Self::StockCorrection | Self::StockImport => {
                 Owner::Inventory
             }
             Self::MasterDataImport => Owner::MasterData,
-            Self::QuotationMail | Self::PurchaseOrderMail => Owner::Documents,
+            Self::QuotationMail | Self::InvoiceMail | Self::PurchaseOrderMail => Owner::Documents,
+            Self::AddUser | Self::SetUserRoles => Owner::Registry,
         }
     }
 
@@ -120,8 +138,12 @@ impl Kind {
             Self::OrderDeliveryDate => &[Owner::Sales, Owner::Procurement],
             Self::ReorderPurchaseOrders => &[Owner::Procurement],
             Self::StockPurchaseOrder => &[Owner::MasterData, Owner::Procurement],
-            Self::QuotationMail => &[Owner::Sales, Owner::MasterData, Owner::Documents],
+            Self::QuotationMail | Self::InvoiceMail => {
+                &[Owner::Sales, Owner::MasterData, Owner::Documents]
+            }
             Self::PurchaseOrderMail => &[Owner::Procurement, Owner::MasterData, Owner::Documents],
+            Self::AddUser | Self::SetUserRoles => &[],
+            Self::SupplierConfirmation => &[Owner::Procurement, Owner::Documents],
         };
         needed.iter().all(|owner| owners.serves(*owner))
     }
@@ -134,8 +156,12 @@ impl Kind {
             Self::GoodsReceipt => "propose_goods_receipt",
             Self::Shipment => "propose_shipment",
             Self::QuotationMail => "propose_quotation_mail",
+            Self::InvoiceMail => "propose_invoice_mail",
             Self::PurchaseOrderMail => "propose_purchase_order_mail",
-            Self::MasterDataImport
+            Self::AddUser
+            | Self::SetUserRoles
+            | Self::SupplierConfirmation
+            | Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
             | Self::OrderRemainderCancellation
@@ -168,7 +194,13 @@ impl Kind {
             Self::QuotationMail => {
                 r#"propose_quotation_mail {"quotation_number": text}: send an issued quotation with its PDF to the customer's contact mail address (SQ-00000012, or just 12)."#
             }
-            Self::MasterDataImport
+            Self::InvoiceMail => {
+                r#"propose_invoice_mail {"invoice_number": text}: send an issued invoice PDF to the customer's contact mail address (INV-00000012, or just 12)."#
+            }
+            Self::AddUser
+            | Self::SetUserRoles
+            | Self::SupplierConfirmation
+            | Self::MasterDataImport
             | Self::StockCorrection
             | Self::StockImport
             | Self::OrderRemainderCancellation
@@ -180,6 +212,11 @@ impl Kind {
 
     fn action(self) -> (&'static str, &'static str) {
         match self {
+            Self::AddUser | Self::SetUserRoles => ("manage users", "Benutzer verwalten"),
+            Self::SupplierConfirmation => (
+                "record supplier confirmations",
+                "Auftragsbestätigungen erfassen",
+            ),
             Self::SalesQuotation => ("create quotations", "Angebote anlegen"),
             Self::SalesOrderFromQuotation => (
                 "turn quotations into orders",
@@ -204,6 +241,7 @@ impl Kind {
                 "Lagerbestellungen anlegen",
             ),
             Self::QuotationMail => ("send quotations by mail", "Angebote per E-Mail senden"),
+            Self::InvoiceMail => ("send invoices by mail", "Rechnungen per E-Mail senden"),
             Self::PurchaseOrderMail => (
                 "send purchase orders by mail",
                 "Bestellungen per E-Mail senden",
@@ -215,7 +253,7 @@ impl Kind {
 /// The exact owner request a confirmation sends, with what it does in words.
 pub(in crate::workspace) struct Prepared {
     pub(in crate::workspace) kind: Kind,
-    /// A `POST` path of the owner's public API.
+    /// A path of the owner's public API.
     pub(in crate::workspace) path: String,
     /// The request body, with a fresh command or record ID as its idempotency key.
     pub(in crate::workspace) body: Value,
@@ -285,6 +323,7 @@ pub(super) enum Command {
     },
     /// "Send quotation SQ-12 to the customer".
     QuotationMail(String),
+    InvoiceMail(String),
     /// "Send purchase order PO-7 to the supplier".
     PurchaseOrderMail(String),
 }
@@ -305,6 +344,7 @@ impl Command {
             Self::Reorder => Kind::ReorderPurchaseOrders,
             Self::StockPurchase { .. } => Kind::StockPurchaseOrder,
             Self::QuotationMail(_) => Kind::QuotationMail,
+            Self::InvoiceMail(_) => Kind::InvoiceMail,
             Self::PurchaseOrderMail(_) => Kind::PurchaseOrderMail,
         }
     }
@@ -346,6 +386,10 @@ pub(super) fn quotation_number(text: &str) -> Option<String> {
 
 fn purchase_order_number(text: &str) -> Option<String> {
     number(text, "PO-")
+}
+
+fn invoice_number(text: &str) -> Option<String> {
+    number(text, "INV-")
 }
 
 pub(super) type Shape = (&'static str, &'static str, Language);
@@ -769,6 +813,10 @@ pub(in crate::workspace) fn recognize(text: &str) -> Option<Recognized> {
         let command = Command::PurchaseOrderMail(purchase_order_number(token)?);
         return Some(Recognized { command, language });
     }
+    if let Some((token, language)) = shaped(&lower, mail::INVOICE_SHAPES) {
+        let command = Command::InvoiceMail(invoice_number(token)?);
+        return Some(Recognized { command, language });
+    }
     if let Some((token, language)) = shaped(&lower, mail::SHAPES) {
         let command = Command::QuotationMail(quotation_number(token)?);
         return Some(Recognized { command, language });
@@ -890,10 +938,14 @@ pub(super) fn validate(
         Kind::QuotationMail => {
             Command::QuotationMail(number_of("quotation_number", quotation_number)?)
         }
+        Kind::InvoiceMail => Command::InvoiceMail(number_of("invoice_number", invoice_number)?),
         Kind::PurchaseOrderMail => {
             Command::PurchaseOrderMail(number_of("purchase_order_number", purchase_order_number)?)
         }
-        Kind::MasterDataImport
+        Kind::AddUser
+        | Kind::SetUserRoles
+        | Kind::SupplierConfirmation
+        | Kind::MasterDataImport
         | Kind::StockCorrection
         | Kind::StockImport
         | Kind::OrderRemainderCancellation
@@ -964,6 +1016,7 @@ pub(super) async fn prepare(command: Command, run: &mut Run<'_>) -> Result<(), S
             prepare_stock_purchase(run, supplier, lines).await
         }
         Command::QuotationMail(number) => mail::prepare(run, &number).await,
+        Command::InvoiceMail(number) => mail::prepare_invoice(run, &number).await,
         Command::PurchaseOrderMail(number) => mail::prepare_purchase_order(run, &number).await,
     }
 }

@@ -9,7 +9,7 @@ use super::{
     tools::{Outcome, compact},
     typed::{self, Offered},
 };
-use crate::workspace::{intent::Clarification, owner::Owners};
+use crate::workspace::{attention, intent::Clarification, owner::Owners};
 use axum::http::{HeaderValue, StatusCode};
 use erp4us_assistant_tools::{Column, ColumnType, Table};
 use erp4us_identity::Scope;
@@ -22,10 +22,17 @@ pub(in crate::workspace) enum Question {
     Prices(String),
     Cheapest,
     InStock,
+    AttentionToday,
+    BinUsage,
     ArrivingTomorrow,
     /// Words or the SKU of an article on order.
     Arrival(String),
     TopCustomers,
+    OpenQuotations,
+    Invoices {
+        overdue: bool,
+    },
+    MonthlyRevenue,
     Users,
     AiSpend,
 }
@@ -37,6 +44,10 @@ pub(in crate::workspace) struct Lookup {
 }
 
 impl Lookup {
+    pub(in crate::workspace) fn attention_today(&self) -> bool {
+        self.question == Question::AttentionToday
+    }
+
     /// Whether it narrows the conversation's last result.
     pub(in crate::workspace) fn follows_up(&self) -> bool {
         matches!(self.question, Question::Cheapest | Question::InStock)
@@ -192,6 +203,111 @@ const ARRIVAL_SHAPES: &[(&str, &str, Language)] = &[
 /// Exact questions without an argument.
 const FIXED: &[(&str, Question, Language)] = &[
     (
+        "offene rechnungen",
+        Question::Invoices { overdue: false },
+        Language::German,
+    ),
+    (
+        "welche rechnungen sind offen",
+        Question::Invoices { overdue: false },
+        Language::German,
+    ),
+    (
+        "open invoices",
+        Question::Invoices { overdue: false },
+        Language::English,
+    ),
+    (
+        "which invoices are open",
+        Question::Invoices { overdue: false },
+        Language::English,
+    ),
+    (
+        "überfällige rechnungen",
+        Question::Invoices { overdue: true },
+        Language::German,
+    ),
+    (
+        "welche rechnungen sind überfällig",
+        Question::Invoices { overdue: true },
+        Language::German,
+    ),
+    (
+        "overdue invoices",
+        Question::Invoices { overdue: true },
+        Language::English,
+    ),
+    (
+        "which invoices are overdue",
+        Question::Invoices { overdue: true },
+        Language::English,
+    ),
+    (
+        "umsatz diesen monat",
+        Question::MonthlyRevenue,
+        Language::German,
+    ),
+    (
+        "wie hoch ist der umsatz diesen monat",
+        Question::MonthlyRevenue,
+        Language::German,
+    ),
+    (
+        "revenue this month",
+        Question::MonthlyRevenue,
+        Language::English,
+    ),
+    (
+        "what is our revenue this month",
+        Question::MonthlyRevenue,
+        Language::English,
+    ),
+    (
+        "was steht heute an",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was ist heute wichtig",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was braucht heute meine aufmerksamkeit",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "was erfordert heute meine aufmerksamkeit",
+        Question::AttentionToday,
+        Language::German,
+    ),
+    (
+        "what needs my attention today",
+        Question::AttentionToday,
+        Language::English,
+    ),
+    (
+        "do we still have room in the warehouse",
+        Question::BinUsage,
+        Language::English,
+    ),
+    (
+        "how full is the warehouse",
+        Question::BinUsage,
+        Language::English,
+    ),
+    (
+        "haben wir noch platz im lager",
+        Question::BinUsage,
+        Language::German,
+    ),
+    (
+        "wie voll ist das lager",
+        Question::BinUsage,
+        Language::German,
+    ),
+    (
         "was kommt morgen",
         Question::ArrivingTomorrow,
         Language::German,
@@ -343,6 +459,12 @@ pub(in crate::workspace) fn examples(offered: &[Offered]) -> Vec<&'static str> {
     if has("article_stock") {
         examples.extend(["Nur die mit Bestand", "Only those in stock"]);
     }
+    if has("bin_usage") {
+        examples.extend([
+            "Haben wir noch Platz im Lager?",
+            "Do we still have room in the warehouse?",
+        ]);
+    }
     if has("article_prices") {
         examples.extend([
             "Was kostet NM-1000 bei welchem Lieferanten?",
@@ -352,8 +474,20 @@ pub(in crate::workspace) fn examples(offered: &[Offered]) -> Vec<&'static str> {
     if has("bom_components") {
         examples.extend(["Woraus besteht NM-1000?", "What is NM-1000 made of?"]);
     }
+    if has(attention::TOOL) {
+        examples.extend(["Was steht heute an?", "What needs my attention today?"]);
+    }
     if has("open_po_lines") {
         examples.extend(["Was kommt morgen?", "When do the motors arrive?"]);
+    }
+    if has("open_invoices") {
+        examples.extend(["Welche Rechnungen sind offen?", "Which invoices are open?"]);
+    }
+    if has("overdue_invoices") {
+        examples.extend(["Überfällige Rechnungen", "Overdue invoices"]);
+    }
+    if has("monthly_revenue") {
+        examples.extend(["Umsatz diesen Monat", "Revenue this month"]);
     }
     if has("top_customers") {
         examples.extend([
@@ -398,6 +532,26 @@ fn words(text: &str) -> Option<String> {
     .then(|| text.to_owned())
 }
 
+/// A simple list/count request with no other criteria. Leave names, dates, supplier
+/// offers, commands and compound questions to the regular routing.
+fn open_offers(text: &str) -> Option<Language> {
+    let mut noun = None;
+    let mut open = false;
+    for word in text.split_whitespace() {
+        match word {
+            "angebote" | "verkaufsangebote" | "kundenangebote" => noun = Some(Language::German),
+            "quotations" | "quotes" => noun = Some(Language::English),
+            "offen" | "offene" | "offenen" | "open" | "outstanding" => open = true,
+            "bitte" | "welche" | "wie" | "viele" | "sind" | "noch" | "zeige" | "zeig" | "mir"
+            | "alle" | "unsere" | "die" | "liste" | "auf" | "wir" | "haben" | "aktuell"
+            | "which" | "how" | "many" | "are" | "still" | "list" | "show" | "me" | "our"
+            | "all" | "the" | "sales" | "customer" | "please" => {}
+            _ => return None,
+        }
+    }
+    noun.filter(|_| open)
+}
+
 pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
     let lower = question
         .split_whitespace()
@@ -407,6 +561,9 @@ pub(in crate::workspace) fn recognize(question: &str) -> Option<Lookup> {
     let text = lower.trim_end_matches(['?', '!', '.', ' ']);
     let exact = |list: &[&str]| list.contains(&text);
     let found = |question, language| Some(Lookup { question, language });
+    if let Some(language) = open_offers(text) {
+        return found(Question::OpenQuotations, language);
+    }
     if exact(CHEAPEST_DE) {
         return found(Question::Cheapest, Language::German);
     }
@@ -461,6 +618,23 @@ pub(in crate::workspace) async fn answer(
     };
     let english = lookup.language == Language::English;
     let (text, table) = match lookup.question {
+        Question::OpenQuotations => {
+            let Some(table) = run.call("open_quotations", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let count = table.total;
+            let mut text = pick(
+                english,
+                format!("Open sales quotations: {count}."),
+                format!("Offene Verkaufsangebote: {count}."),
+            );
+            let numbers = table.texts("quotation_number");
+            if !numbers.is_empty() {
+                text.push(' ');
+                text.push_str(&numbers.join(", "));
+            }
+            (text, table)
+        }
         Question::WhereUsed(sku) => {
             let Some(table) = run.call("bom_where_used", json!({"sku": sku})).await? else {
                 return Ok(Err(Clarification::Unsupported));
@@ -551,6 +725,45 @@ pub(in crate::workspace) async fn answer(
             };
             (text, table)
         }
+        Question::BinUsage => {
+            let Some(table) = run.call("bin_usage", json!({"limit": 100})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let mut known = 0;
+            let mut room = 0;
+            for row in &table.rows {
+                let count = |key: &str| row.get(key)?.get("value")?.as_str()?.parse::<u64>().ok();
+                if let Some((used, capacity)) = count("used").zip(count("capacity")) {
+                    known += 1;
+                    room += usize::from(used < capacity);
+                }
+            }
+            let unset = table.rows.len() - known;
+            let text = if table.total == 0 {
+                pick(
+                    english,
+                    "There are no active bins.".into(),
+                    "Es gibt keine aktiven Lagerplätze.".into(),
+                )
+            } else if known == 0 {
+                pick(
+                    english,
+                    "No capacity set. I cannot tell how much room is left.".into(),
+                    "Ohne Kapazitätsangaben lässt sich der freie Platz nicht bestimmen.".into(),
+                )
+            } else {
+                pick(
+                    english,
+                    format!(
+                        "Bins shown with room left: {room} of {known} with known capacity. No capacity set: {unset}."
+                    ),
+                    format!(
+                        "Von den angezeigten Lagerplätzen mit Kapazität haben {room} von {known} noch Platz. Ohne Kapazitätsangabe: {unset}."
+                    ),
+                )
+            };
+            (text, table)
+        }
         Question::InStock => {
             let Some(previous) = previous.filter(|table| !table.texts("sku").is_empty()) else {
                 return Ok(Err(Clarification::FollowUp));
@@ -587,6 +800,31 @@ pub(in crate::workspace) async fn answer(
                     ),
                 )
             };
+            (text, table)
+        }
+        Question::AttentionToday => {
+            let Some(table) = run.call(attention::TOOL, json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let count = |key| {
+                table
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(key))
+                    .and_then(Value::as_u64)
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+            };
+            let late = count("overdue_purchase_orders")?;
+            let waiting = count("unconfirmed_purchase_orders")?;
+            let text = pick(
+                english,
+                format!(
+                    "Open purchase orders today: {late} overdue, {waiting} awaiting supplier confirmation."
+                ),
+                format!(
+                    "Offene Bestellungen heute: {late} überfällig, {waiting} ohne Lieferantenbestätigung."
+                ),
+            );
             (text, table)
         }
         Question::ArrivingTomorrow => {
@@ -632,6 +870,62 @@ pub(in crate::workspace) async fn answer(
                 )
             };
             (text, table)
+        }
+        Question::Invoices { overdue } => {
+            let tool = if overdue {
+                "overdue_invoices"
+            } else {
+                "open_invoices"
+            };
+            let Some(table) = run.call(tool, json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let label = match (english, overdue) {
+                (true, true) => "Overdue invoices",
+                (true, false) => "Open invoices",
+                (false, true) => "Überfällige Rechnungen",
+                (false, false) => "Offene Rechnungen",
+            };
+            let mut text = format!("{label}: {}.", table.total);
+            for row in table.rows.iter().take(5) {
+                let hint = match (row.get("status").and_then(Value::as_str), english) {
+                    (Some("overdue"), true) => "overdue since",
+                    (Some("overdue"), false) => "überfällig, fällig am",
+                    (_, true) => "due",
+                    (_, false) => "fällig am",
+                };
+                let field = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("?");
+                text.push_str(&format!(
+                    " {} · {}: {}, {hint} {}.",
+                    field("invoice_number"),
+                    field("customer"),
+                    money(row.get("remaining").unwrap_or(&Value::Null)),
+                    field("due_date")
+                ));
+            }
+            if table.total > 5 {
+                text.push_str(&format!(" +{}", table.total - 5));
+            }
+            (text, table)
+        }
+        Question::MonthlyRevenue => {
+            let Some(table) = run.call("monthly_revenue", json!({})).await? else {
+                return Ok(Err(Clarification::Unsupported));
+            };
+            let net = table
+                .rows
+                .first()
+                .and_then(|row| row.get("net"))
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let amount = money(net);
+            (
+                pick(
+                    english,
+                    format!("Net revenue invoiced this month: {amount}."),
+                    format!("Nettoumsatz aus Rechnungen dieses Monats: {amount}."),
+                ),
+                table,
+            )
         }
         Question::TopCustomers => {
             let Some(table) = run.call("top_customers", json!({})).await? else {

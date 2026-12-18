@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Procurement drafts
-  version: 1.18.0
+  version: 1.21.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
   - AccessToken: []
@@ -1210,13 +1210,15 @@ paths:
         Requires procurement.purchase-order.read. Purchase orders raised for Sales orders and
         for stock, sorted by ascending purchase order ID. overdue=true selects issued or partly received
         orders whose due date (the confirmed delivery date, else the expected date; UTC) has
-        passed. purchase_order_number selects the issued order with that number. Pass
+        passed. unconfirmed=true selects issued or partly received orders without a supplier
+        confirmation. Filters intersect. purchase_order_number selects the issued order with that number. Pass
         next_cursor as after with the same filters.
       parameters:
         - { in: query, name: sales_order_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: supplier_id, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: state, schema: { $ref: '#/components/schemas/OrderPurchaseState' } }
         - { in: query, name: overdue, schema: { type: boolean, default: false } }
+        - { in: query, name: unconfirmed, schema: { type: boolean, default: false } }
         - { in: query, name: purchase_order_number, schema: { $ref: '#/components/schemas/PurchaseOrderNumber' } }
         - { in: query, name: after, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
@@ -1382,6 +1384,32 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
+  /v1/procurement/order-purchase-orders/attention-today:
+    get:
+      operationId: getOrderPurchaseAttentionToday
+      description: >
+        Requires procurement.purchase-order.read. Counts all orders matching each of the
+        listOrderPurchaseOrders filters overdue=true and unconfirmed=true independently, in
+        the verified scope. An open order may count in both. No paging or line limit.
+      parameters:
+        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      responses:
+        '200':
+          description: Both counts, including zeros.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [overdue, unconfirmed]
+                properties:
+                  overdue: { type: integer, minimum: 0 }
+                  unconfirmed: { type: integer, minimum: 0 }
+        '400': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/OrderPurchaseProblem' }
+        '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders/{id}:
     parameters: &orderPurchaseParameters
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1494,6 +1522,10 @@ paths:
         confirmation replaces the earlier one. The order is overdue once the latest confirmed
         date has passed. A retry of the same command by the same actor returns the order; a
         stale revision or an order that is not open is a conflict.
+        Amending quantities or prices also requires procurement.purchase-order.issue.
+        Each amendment names a dated article line once and retains currency and price basis.
+        Quantity changes after a receipt on that line conflict. A quantity change publishes
+        the revised expected lines to Inventory in the same transaction.
       requestBody:
         required: true
         content:
@@ -2732,6 +2764,7 @@ components:
       type: object
       required: [sku, product_revision]
       properties:
+        offered_version: { $ref: '#/components/schemas/OrderedArticleVersion', description: Minimum release agreed on the sales order. Open quantities are counted separately for each requirement. }
         sku: { $ref: '#/components/schemas/Sku' }
         product_revision: { $ref: '#/components/schemas/OptionalRevision' }
     SalesOrderAvailability:
@@ -2894,7 +2927,7 @@ components:
             name: { oneOf: [{ type: string }, { type: 'null' }] }
             missing: { $ref: '#/components/schemas/CountQuantity' }
             reason:
-              enum: [unknown_article, no_preferred_supplier, supplier_unavailable, no_purchase_price, price_unit_mismatch]
+              enum: [unknown_article, discontinued, incompatible_version, no_preferred_supplier, supplier_unavailable, no_purchase_price, price_unit_mismatch]
       unevaluatedProperties: false
     SalesOrderPurchaseProposal:
       type: object
@@ -3119,10 +3152,24 @@ components:
         expected_revision: { type: integer, minimum: 1 }
         delivery_date: { type: string, format: date, description: The date the supplier confirmed for the whole order. }
         supplier_reference: { $ref: '#/components/schemas/SupplierReference' }
+        amendments:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, quantity, unit_price]
+            properties:
+              line_id: { $ref: '#/components/schemas/CanonicalId' }
+              quantity:
+                $ref: '#/components/schemas/CountQuantity'
+                properties:
+                  value: { $ref: '#/components/schemas/Pieces' }
+              unit_price: { $ref: '../schemas/business-values-v1.json#/$defs/UnitPrice' }
         lines:
           type: array
           maxItems: 50
-          description: Line dates that differ from delivery_date; each line of this order at most once.
+          description: Confirmed line dates, including each amended line; each line of this order at most once.
           items: { $ref: '#/components/schemas/ConfirmedLineDate' }
     CancelOrderPurchaseOrder:
       type: object

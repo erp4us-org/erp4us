@@ -32,12 +32,14 @@ pub(super) enum Catalog {
     Shortage,
     /// Sales orders by business number.
     SalesOrder,
+    Quotations,
     /// What a confirmed Sales order still needs, from Procurement and Inventory.
     OrderAvailability,
     /// Purchase orders raised for Sales orders.
     PurchaseOrders,
     /// Stock of one article per warehouse, with waiting orders and open purchases.
     ArticleStock,
+    BinUsage,
     /// Prepare a draft Sales quotation for a customer.
     QuotationDraft,
     /// Prepare the conversion of an accepted quotation into a Sales order draft.
@@ -68,8 +70,13 @@ pub(super) enum Catalog {
     StockPurchase,
     /// Prepare sending an issued quotation to the customer from the company mailbox.
     QuotationMail,
+    InvoiceMail,
     /// Prepare sending an issued purchase order to the supplier from the company mailbox.
     PurchaseOrderMail,
+    ManageUsers,
+    ConfirmationReview,
+    SupplierConfirmation,
+    AmendPurchase,
 }
 
 /// What Procurement needs to propose a delivery date: the grants of the purchase proposal.
@@ -94,12 +101,17 @@ impl Catalog {
                 "master-data.article.read",
             ],
             Self::SalesOrder => &["sales.order.read"],
+            Self::Quotations => &["sales.quotation.read"],
             Self::OrderAvailability => &[
                 "procurement.purchase-order.read",
                 "inventory.reservation.read",
             ],
             Self::PurchaseOrders => &["procurement.purchase-order.read"],
             Self::ArticleStock => &["inventory.reservation.read"],
+            Self::BinUsage => &[
+                "inventory.warehouse.read",
+                "inventory.warehouse-stock.directory.read",
+            ],
             // The owner's write permission first, then the reads that prepare the command.
             Self::QuotationDraft => &[
                 "sales.quotation.draft.write",
@@ -148,6 +160,19 @@ impl Catalog {
                 "master-data.article.read",
                 "master-data.partner.read",
             ],
+            Self::ManageUsers => &[crate::access::MANAGE],
+            Self::ConfirmationReview => &["documents.mail.read", "procurement.purchase-order.read"],
+            Self::SupplierConfirmation => &[
+                "procurement.purchase-order.confirmation.write",
+                "documents.mail.read",
+                "procurement.purchase-order.read",
+            ],
+            Self::AmendPurchase => &[
+                "procurement.purchase-order.issue",
+                "procurement.purchase-order.confirmation.write",
+                "documents.mail.read",
+                "procurement.purchase-order.read",
+            ],
             Self::PurchaseOrderMail => &[
                 "documents.mail.send",
                 "procurement.purchase-order.read",
@@ -156,6 +181,11 @@ impl Catalog {
             Self::QuotationMail => &[
                 "documents.mail.send",
                 "sales.quotation.read",
+                "master-data.partner.read",
+            ],
+            Self::InvoiceMail => &[
+                "documents.mail.send",
+                "sales.invoice.read",
                 "master-data.partner.read",
             ],
             Self::OrderDeliveryDate => &[
@@ -182,9 +212,11 @@ impl Catalog {
             | Self::SavedQuotes
             | Self::Shortage
             | Self::SalesOrder
+            | Self::Quotations
             | Self::OrderAvailability
             | Self::PurchaseOrders
             | Self::ArticleStock
+            | Self::BinUsage
             | Self::QuotationDraft
             | Self::QuotationConversion
             | Self::PurchaseDrafts
@@ -200,6 +232,11 @@ impl Catalog {
             | Self::Reorder
             | Self::StockPurchase
             | Self::QuotationMail
+            | Self::InvoiceMail
+            | Self::ManageUsers
+            | Self::ConfirmationReview
+            | Self::SupplierConfirmation
+            | Self::AmendPurchase
             | Self::PurchaseOrderMail => None,
         }
     }

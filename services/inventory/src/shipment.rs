@@ -16,11 +16,13 @@
 //! stays equal to it; the line ordered `requested + shipped`. A line held by other warehouse
 //! work (admission, material plan, fulfillment) does not ship here.
 mod articles;
+pub(crate) mod components;
 pub(crate) mod events;
 pub(crate) mod http;
+pub(crate) mod instances;
 
 use crate::{
-    order_receipt::{MAX_LINES, MAX_PIECES, pieces},
+    order_receipt::{ArticleVersion, MAX_LINES, MAX_PIECES, pieces},
     preview, sales_order, stock_admission,
 };
 use futures_util::{FutureExt, TryStreamExt};
@@ -88,6 +90,11 @@ pub(crate) struct ShippedQuantity {
     pub quantity: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub serial_numbers: Vec<String>,
+    /// Parallel to serial_numbers only when the shipper supplied the pairing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<Vec<components::Component>>,
 }
 
 /// One shipped unit by its serial number; an object so later facts about the unit can join it.
@@ -115,6 +122,13 @@ pub(crate) fn serial_number(value: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Pick {
+    pub article_version: ArticleVersion,
+    pub quantity: i32,
+}
+
 /// One shipped line: this shipment's quantity, the line's running total and what it ordered.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +137,8 @@ struct ShipmentLine {
     line_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<Pick>,
     quantity: i32,
     shipped_total: i32,
     ordered: i32,
@@ -160,6 +176,7 @@ fn shipments(db: &Database) -> Collection<Shipment> {
 
 /// Indexes for an order's shipments and for the relay.
 pub(crate) async fn indexes(db: &Database) -> Result<()> {
+    instances::indexes(db).await?;
     shipments(db)
         .create_indexes([
             IndexModel::builder()
@@ -196,6 +213,7 @@ pub(crate) struct Command {
 /// what shipped before.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OpenLine {
+    pub reserved_versions: Vec<Pick>,
     pub line_id: Uuid,
     pub sku: String,
     pub product_revision: Option<String>,
@@ -229,6 +247,9 @@ impl OpenLine {
         }
         let stock = row.get_document("stock").ok()?;
         Some(Self {
+            reserved_versions: crate::order_receipt::stock::Hold::read(row)
+                .ok()?
+                .into_picks(),
             line_id: Uuid::parse_str(row.get_document("_id").ok()?.get_str("lineId").ok()?).ok()?,
             sku: stock.get_str("catalogSku").ok()?.to_owned(),
             product_revision: stock.get_str("productRevision").ok().map(str::to_owned),
@@ -284,13 +305,13 @@ pub(crate) async fn order_rows(
     }
 }
 
-/// Inventory's record of a Sales order: cancelled, or waiting for a change it could not apply.
-async fn order_held(
+/// Read the customer from the same order snapshot used to guard shipment.
+async fn shipping_customer(
     session: &mut ClientSession,
     db: &Database,
     scope: erp4us_identity::Scope,
     order_id: Uuid,
-) -> Result<bool> {
+) -> Result<Option<Uuid>> {
     let mut key = preview::scoped(scope.tenant, scope.organization);
     key.insert("orderId", order_id.to_string());
     let record = db
@@ -298,9 +319,22 @@ async fn order_held(
         .find_one(doc! {"_id": key})
         .session(&mut *session)
         .await?;
-    Ok(record.is_some_and(|record| {
-        record.get_str("state") == Ok("cancelled") || record.contains_key("blocked")
-    }))
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    if record.get_str("state") == Ok("cancelled") || record.contains_key("blocked") {
+        return Err(reject(Rejected::Conflict));
+    }
+    record
+        .get("customerId")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(|id| Uuid::try_parse(id).ok())
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| reject(Rejected::Inconsistent))
+        })
+        .transpose()
 }
 
 /// Records a shipment once. Returns the shipment and whether this call recorded it.
@@ -363,7 +397,7 @@ async fn book_out(
     row: &Document,
     line: &OpenLine,
     quantity: i32,
-) -> Result<()> {
+) -> Result<Vec<Pick>> {
     let stock = row
         .get_document("stock")
         .map_err(|_| reject(Rejected::Inconsistent))?;
@@ -382,25 +416,9 @@ async fn book_out(
         .session(&mut *session)
         .await?
         .ok_or_else(|| reject(Rejected::Inconsistent))?;
-    let available =
-        crate::legacy_stock::available(&balance).map_err(|_| reject(Rejected::Inconsistent))?;
-    // A pool that tracks physical stock loses the goods that leave.
-    if let Some(on_hand) = balance.get("onHand") {
-        let on_hand = on_hand
-            .as_i32()
-            .filter(|n| *n - quantity >= available)
-            .ok_or_else(|| reject(Rejected::Inconsistent))?;
-        let result = balances
-            .update_one(
-                doc! {"_id": stock, "available": available, "onHand": on_hand},
-                doc! {"$set": {"onHand": on_hand - quantity}},
-            )
-            .session(&mut *session)
-            .await?;
-        if result.matched_count != 1 {
-            return Err(Error::custom("stock balance changed during the shipment"));
-        }
-    }
+    let mut pool = crate::order_receipt::stock::Pool::read(&balance)?;
+    let (hold, shipped) = pool.ship(row, quantity)?;
+    pool.save(session, db, &balance).await?;
     let mut filter = doc! {"_id": row.get("_id")};
     for (field, value) in [
         ("requested", line.requested),
@@ -412,19 +430,18 @@ async fn book_out(
     let result = preview::reservations(db)
         .update_one(
             filter,
-            doc! {"$set": {
+            hold.update(doc! {
                 "requested": line.requested - quantity,
-                "reserved": line.reserved - quantity,
                 "shipped": line.shipped + quantity,
                 "updatedAt": DateTime::now(),
-            }},
+            })?,
         )
         .session(&mut *session)
         .await?;
     if result.matched_count != 1 {
         return Err(Error::custom("reservation changed during the shipment"));
     }
-    Ok(())
+    Ok(shipped)
 }
 
 async fn ship_once(
@@ -458,9 +475,8 @@ async fn ship_once(
     if rows.is_empty() {
         return Err(reject(Rejected::NotFound));
     }
-    if order_held(session, db, scope, command.order_id).await? {
-        return Err(reject(Rejected::Conflict));
-    }
+    let customer = shipping_customer(session, db, scope, command.order_id).await?;
+    let shipped_at = DateTime::now();
     let mut lines = Vec::with_capacity(command.lines.len());
     for shipped in &command.lines {
         let row = rows
@@ -487,9 +503,16 @@ async fn ship_once(
             shipped.quantity,
             &shipped.serial_numbers,
         )?;
-        book_out(session, db, scope, row, &line, shipped.quantity).await?;
-        claim_serial_numbers(session, db, command, &line, &shipped.serial_numbers).await?;
+        let versions = book_out(session, db, scope, row, &line, shipped.quantity).await?;
+        let delivery = instances::Delivery {
+            command,
+            customer,
+            shipped_at,
+            sku: &line.sku,
+        };
+        claim_serial_numbers(session, db, delivery, shipped, &versions).await?;
         lines.push(ShipmentLine {
+            versions,
             line_id: line.line_id,
             sku: line.sku.clone(),
             product_revision: line.product_revision.clone(),
@@ -500,7 +523,6 @@ async fn ship_once(
         });
     }
     let number = next_number(session, db, scope).await?;
-    let shipped_at = DateTime::now();
     let event = events::recorded(
         scope,
         events::ShipmentRecorded {
@@ -572,31 +594,17 @@ fn serials_match(serial_numbered: bool, quantity: i32, serials: &[String]) -> Re
 async fn claim_serial_numbers(
     session: &mut ClientSession,
     db: &Database,
-    command: &Command,
-    line: &OpenLine,
-    serials: &[String],
+    delivery: instances::Delivery<'_>,
+    line: &ShippedQuantity,
+    picks: &[Pick],
 ) -> Result<()> {
     let rows = db.collection::<Document>(SERIAL_NUMBERS);
-    for serial in serials {
-        let claimed = rows
-            .insert_one(doc! {
-                "_id": {
-                    "tenantId": command.scope.tenant.to_string(),
-                    "organizationId": command.scope.organization.to_string(),
-                    "sku": &line.sku,
-                    "serialNumber": serial,
-                },
-                "shipmentId": command.shipment_id.to_string(),
-                "salesOrderId": command.order_id.to_string(),
-                "lineId": line.line_id.to_string(),
-                "shippedAt": DateTime::now(),
-            })
-            .session(&mut *session)
-            .await;
+    for (serial, record) in delivery.records(line, picks)? {
+        let claimed = rows.insert_one(record).session(&mut *session).await;
         match claimed {
             Ok(_) => {}
             Err(error) if duplicate(&error) => {
-                return Err(reject(Rejected::SerialShipped(serial.clone())));
+                return Err(reject(Rejected::SerialShipped(serial)));
             }
             Err(error) => return Err(error),
         }
@@ -715,8 +723,11 @@ mod tests {
                 line_id: Uuid::from_u128(6),
                 quantity: 2,
                 serial_numbers: vec!["SN-1".into(), "SN-2".into()],
+                version_ids: vec![],
+                components: vec![],
             }],
             lines: vec![ShipmentLine {
+                versions: vec![],
                 line_id: Uuid::from_u128(6),
                 sku: "NM-1000".into(),
                 product_revision: Some("A".into()),

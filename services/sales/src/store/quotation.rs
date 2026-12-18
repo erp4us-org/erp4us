@@ -259,6 +259,34 @@ impl Store {
         }
     }
 
+    /// Only issued offers still awaiting a decision, evaluated at one instant.
+    pub(crate) async fn open_quotations(
+        &self,
+        scope: Scope,
+        now: OffsetDateTime,
+    ) -> Result<(Vec<Quotation>, u64), Error> {
+        let mut filter = scoped(scope);
+        filter.insert("issuance", doc! {"$exists": true});
+        filter.insert("decision", doc! {"$exists": false});
+        let mut cursor = self
+            .quotations
+            .find(filter)
+            .sort(doc! {"issuance.quotation_number": -1})
+            .await?;
+        let mut items = Vec::new();
+        let mut total = 0;
+        while cursor.advance().await? {
+            let quote = cursor.deserialize_current()?.view(now)?;
+            if quote.status == Status::Issued {
+                total += 1;
+                if items.len() < 50 {
+                    items.push(quote);
+                }
+            }
+        }
+        Ok((items, total))
+    }
+
     pub(crate) async fn quotation_page(
         &self,
         scope: Scope,

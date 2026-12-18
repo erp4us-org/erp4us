@@ -24,6 +24,7 @@ hyper-rustls = { version = "=0.27.10", default-features = false, features = ["ht
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 mongodb = "=3.10.2"
+num-bigint = "=0.4.8"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "=0.11.1"

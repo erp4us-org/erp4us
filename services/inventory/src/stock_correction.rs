@@ -17,9 +17,10 @@
 pub(crate) mod http;
 
 use crate::{
-    legacy_stock,
     order_receipt::{
-        MAX_PIECES, MAX_WAITING, Waiting, delivery_dates, priority, row_ids, share, waiting_filter,
+        ArticleVersion, MAX_PIECES, MAX_WAITING, Waiting, delivery_dates, priority, row_ids, share,
+        stock::{Hold, Pool},
+        waiting_filter,
     },
     preview::{self, Warehouse},
     sales_order, stock_admission,
@@ -47,6 +48,7 @@ pub(crate) enum Rejected {
     /// correction, the company has no warehouse, or reserved pieces held by warehouse work
     /// would have to be taken back.
     Conflict,
+    VersionRequired,
     /// A stored row does not have the shape Inventory writes.
     Inconsistent,
 }
@@ -60,6 +62,8 @@ fn reject(rule: Rejected) -> Error {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Request {
     pub sku: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<Uuid>,
     pub product_revision: Option<String>,
     pub counted: i32,
     /// The physical stock the person saw before counting, if the command names it.
@@ -118,6 +122,8 @@ pub(crate) struct Correction {
     key: CorrectionKey,
     pub sku: String,
     pub product_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    article_version: Option<ArticleVersion>,
     request: Request,
     pub outcome: Outcome,
     pub reason: String,
@@ -237,6 +243,8 @@ fn plan(
 /// What Inventory reads to plan a correction, within or outside a transaction.
 struct Stock {
     key: Document,
+    pool: Pool,
+    version: Option<ArticleVersion>,
     warehouse_id: Uuid,
     /// `None` before the article's first receipt, order or correction.
     balance: Option<Document>,
@@ -250,6 +258,7 @@ impl Stock {
         warehouse: Warehouse,
         sku: &str,
         revision: Option<&str>,
+        version_id: Option<Uuid>,
         mut session: Option<&mut ClientSession>,
     ) -> Result<Self> {
         let key = warehouse.stock_key(sku, revision);
@@ -290,6 +299,16 @@ impl Stock {
             session,
         )
         .await?;
+        let pool = Pool::read(
+            balance
+                .as_ref()
+                .unwrap_or(&doc! {"available": 0, "onHand": 0}),
+        )?;
+        let version = pool
+            .counted_layer(version_id)
+            .ok_or_else(|| reject(Rejected::VersionRequired))?
+            .version
+            .clone();
         let mut lines = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             let (order_id, line_id) = row_ids(row).ok_or_else(|| reject(Rejected::Inconsistent))?;
@@ -299,6 +318,8 @@ impl Stock {
                     .filter(|value| *value >= 0)
                     .ok_or_else(|| reject(Rejected::Inconsistent))
             };
+            let offered = ArticleVersion::read(row, "offeredVersion")?;
+            let reserved = pool.held(row)?.quantity(version.as_ref());
             lines.push(Line {
                 waiting: Waiting {
                     row: index,
@@ -311,12 +332,15 @@ impl Stock {
                         .unwrap_or(i64::MAX),
                     outstanding: amount("outstanding")?,
                 },
-                reserved: amount("reserved")?,
-                plain: sales_order::plain_or_shipped(row),
+                reserved,
+                plain: sales_order::plain_or_shipped(row)
+                    && ArticleVersion::satisfies(version.as_ref(), offered.as_ref()),
             });
         }
         Ok(Self {
             key,
+            pool,
+            version,
             warehouse_id: warehouse.id,
             balance,
             rows,
@@ -327,18 +351,16 @@ impl Stock {
     /// Free and physical stock. A pool that does not track physical stock holds what is free
     /// and what is reserved.
     fn amounts(&self) -> Result<(i32, i32)> {
-        let Some(balance) = &self.balance else {
-            return Ok((0, 0));
-        };
-        let available =
-            legacy_stock::available(balance).map_err(|_| reject(Rejected::Inconsistent))?;
-        let physical = match balance.get("onHand") {
-            Some(value) => value.as_i32(),
-            None => self
-                .lines
+        let layer = self
+            .pool
+            .counted_layer(self.version.as_ref().map(|v| v.version_id))
+            .ok_or_else(|| reject(Rejected::Inconsistent))?;
+        let available = layer.available;
+        let physical = layer.on_hand.or_else(|| {
+            self.lines
                 .iter()
-                .try_fold(available, |sum, line| sum.checked_add(line.reserved)),
-        };
+                .try_fold(available, |sum, line| sum.checked_add(line.reserved))
+        });
         let physical = physical
             .filter(|physical| *physical >= available)
             .ok_or_else(|| reject(Rejected::Inconsistent))?;
@@ -380,10 +402,11 @@ pub(crate) async fn preview(
     warehouse: Warehouse,
     sku: &str,
     revision: Option<&str>,
+    version_id: Option<Uuid>,
     counted: i32,
-) -> Result<Outcome> {
-    let stock = Stock::read(db, warehouse, sku, revision, None).await?;
-    Ok(stock.outcome(counted)?.0)
+) -> Result<(Outcome, Option<ArticleVersion>)> {
+    let stock = Stock::read(db, warehouse, sku, revision, version_id, None).await?;
+    Ok((stock.outcome(counted)?.0, stock.version))
 }
 
 /// A correction command, validated.
@@ -447,11 +470,12 @@ async fn correct_once(
     let stock_key = warehouse.stock_key(&request.sku, request.product_revision.as_deref());
     // Serializes this pool's writers before the read.
     stock_admission::legacy(db, &stock_key, session).await?;
-    let stock = Stock::read(
+    let mut stock = Stock::read(
         db,
         warehouse,
         &request.sku,
         request.product_revision.as_deref(),
+        request.version_id,
         Some(&mut *session),
     )
     .await?;
@@ -478,20 +502,10 @@ async fn correct_once(
                 .map_err(stock_admission::retry_first_write)?;
         }
         Some(balance) => {
-            let mut filter = doc! {"_id": &stock.key, "available": balance.get("available")};
-            if let Some(on_hand) = balance.get("onHand") {
-                filter.insert("onHand", on_hand);
-            }
-            let result = balances
-                .update_one(
-                    filter,
-                    doc! {"$set": {"available": plan.available, "onHand": request.counted}},
-                )
-                .session(&mut *session)
-                .await?;
-            if result.matched_count != 1 {
-                return Err(Error::custom("stock balance changed during the correction"));
-            }
+            stock
+                .pool
+                .correct(stock.version.as_ref(), plan.available, request.counted)?;
+            stock.pool.save(session, db, balance).await?;
         }
     }
     for (index, quantity) in &plan.changes {
@@ -505,15 +519,14 @@ async fn correct_once(
                     .map_err(|_| reject(Rejected::Inconsistent))?,
             );
         }
+        let set = doc! {
+            "outstanding": line.waiting.outstanding - quantity,
+            "updatedAt": DateTime::now(),
+        };
+        let mut hold = Hold::read(row)?;
+        hold.adjust(stock.version.as_ref(), *quantity)?;
         let result = preview::reservations(db)
-            .update_one(
-                filter,
-                doc! {"$set": {
-                    "reserved": line.reserved + quantity,
-                    "outstanding": line.waiting.outstanding - quantity,
-                    "updatedAt": DateTime::now(),
-                }},
-            )
+            .update_one(filter, hold.update(set)?)
             .session(&mut *session)
             .await?;
         if result.matched_count != 1 {
@@ -527,6 +540,7 @@ async fn correct_once(
             correction_id: command.correction_id,
         },
         sku: request.sku.clone(),
+        article_version: stock.version,
         product_revision: request.product_revision.clone(),
         request: request.clone(),
         outcome,

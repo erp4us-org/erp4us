@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from delivery import eventually
-from identity_fixture import ORGANIZATION, TENANT, token
+from identity_fixture import ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT, token
 from sales_drafts import ORDERS, ORIGIN as SALES, post
 from smoke import is_problem, mongo_eval, request, wait_until_ready
 
@@ -20,6 +20,7 @@ COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.delivery.ya
            "-f", "compose.manufacturing.yaml", "-f", "compose.sales.yaml", "-f", "compose.sales-events.yaml",
            "-f", "compose.inventory.yaml", "-f", "compose.procurement.yaml"]
 BUYER = "synthetic-order-buyer"
+ATTENTION = "/v1/procurement/order-purchase-orders/attention-today"
 
 
 def call(path, command=None, *, origin=PROCUREMENT, subject=BUYER, **options):
@@ -102,6 +103,12 @@ def orders_of(order_id, **query):
     status, _, page = call(path)
     assert status == 200, (status, page)
     return page["items"]
+
+
+def attention_today():
+    status, _, counts = call(ATTENTION)
+    assert status == 200 and set(counts) == {"overdue", "unconfirmed"}, counts
+    return counts
 
 
 def dated(body, today):
@@ -213,6 +220,13 @@ def main():
     assert [o["supplier"]["id"] for o in more["purchase_orders"]] == ([spares["id"]] if spare_missing else [])
 
     # Issue: the number comes from the shared purchase order sequence.
+    assert call(ATTENTION, bearer=None)[0] == 401
+    assert call(ATTENTION, subject="synthetic-reader")[0] == 403
+    for scope in ((OTHER_TENANT, ORGANIZATION), (TENANT, OTHER_ORGANIZATION)):
+        assert call(ATTENTION, scope=scope)[0] == 403
+    assert call(ATTENTION + "?tenant_id=" + TENANT)[0] == 400
+    assert orders_of(order["id"], unconfirmed="true") == []
+    baseline = attention_today()
     path = f"/v1/procurement/order-purchase-orders/{draft['purchase_order_id']}"
     issue = {"command_id": str(uuid4()), "expected_revision": 1}
     assert call(path + "/issue", issue, subject="synthetic-writer")[0] == 403
@@ -238,10 +252,14 @@ def main():
     # Overdue: issued, the expected date has passed, nothing received. Fault injection moves
     # the expected date into the past.
     assert orders_of(order["id"], overdue="true") == []
+    assert orders_of(order["id"], unconfirmed="true") == [issued]
+    assert attention_today() == {**baseline, "unconfirmed": baseline["unconfirmed"] + 1}
     key = {"_id": issued["purchase_order_id"], "tenantId": TENANT, "organizationId": ORGANIZATION}
     assert mongo_eval(COMPOSE, "print(db.getSiblingDB('procurement').order_purchase_orders.updateOne("
                       f"{json.dumps(key)}, {{$set: {{expectedDate: '2000-01-03'}}}}).modifiedCount)") == 1
     [late] = orders_of(order["id"], overdue="true")
+    assert orders_of(order["id"], overdue="true", unconfirmed="true") == [late]
+    assert attention_today() == {key: count + 1 for key, count in baseline.items()}
     assert late["purchase_order_id"] == issued["purchase_order_id"] and late["overdue"] is True
     status, _, page = call("/v1/procurement/order-purchase-orders?overdue=true&limit=50")
     assert status == 200 and issued["purchase_order_id"] in [row["purchase_order_id"] for row in page["items"]]
@@ -252,6 +270,8 @@ def main():
     assert call(path + "/cancellation", {**cancel, "reason": " padded"})[0] == 400
     status, _, cancelled = call(path + "/cancellation", cancel)
     assert status == 200 and cancelled["state"] == "cancelled" and not cancelled["overdue"], cancelled
+    assert orders_of(order["id"], unconfirmed="true") == []
+    assert attention_today() == baseline
     assert parts(order["id"])["NM-1000"]["missing"]["value"] == "2"
     stock_purchasing(spares)
     print("Order purchasing checks passed")
@@ -334,6 +354,10 @@ def article_versions(sku, issued, drafted):
     status, _, released = call(f"{versions}/{draft['id']}/release",
                                {"expected_revision": 1, "replaces_previous": True}, **master)
     assert status == 200 and released["label"] == "v1.1", released
+    status, _, initial = call(f"/v1/articles:initial-versions?skus={sku},UNKNOWN-753", **master)
+    assert status == 200 and initial["items"] == [
+        {"sku": sku, "article_id": article["id"], "version_id": first["id"]}], initial
+    assert call(f"/v1/articles:initial-versions?skus={sku},{sku}", **master)[0] == 400
     lines = "/v1/procurement/order-purchase-orders:other-version-lines"
     status, _, older = call(f"{lines}?sku={sku}&version_id={released['id']}")
     assert status == 200 and not older["truncated"], older

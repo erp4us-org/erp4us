@@ -17,7 +17,7 @@ use crate::{
     terms::Supplier,
     terms_store::{DB_TIMEOUT, TransactionError, WriteGuard, majority_collection},
 };
-use erp4us_values::{Currency, Money};
+use erp4us_values::{Currency, Money, Rounding, UnitPrice, line_net};
 use futures_util::TryStreamExt;
 use jiff::civil::Date;
 use mongodb::{
@@ -92,6 +92,9 @@ fn receipt_state(lines: &[Line]) -> State {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Issued {
+    /// Retain the original order when the buyer accepts revised terms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    original_lines: Vec<Line>,
     number: String,
     issued_at: DateTime,
     #[serde(with = "canonical_id")]
@@ -152,6 +155,8 @@ struct Cancelled {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Confirmed {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    amendments: Vec<Amendment>,
     delivery_date: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     supplier_reference: Option<String>,
@@ -434,6 +439,30 @@ fn scoped(scope: Scope) -> Document {
     }
 }
 
+fn open_orders(scope: Scope) -> Document {
+    let mut filter = scoped(scope);
+    filter.insert("state", doc! {"$in": ["issued", "partly_received"]});
+    filter
+}
+
+fn overdue(today: Date) -> Document {
+    let today = today.to_string();
+    doc! {"$or": [
+        {"confirmedDate": {"$exists": false}, "expectedDate": {"$lt": &today}},
+        {"confirmedDate": {"$lt": &today}},
+    ]}
+}
+
+fn unconfirmed() -> Document {
+    doc! {"confirmed": {"$exists": false}}
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Attention {
+    overdue: u64,
+    unconfirmed: u64,
+}
+
 /// What a draft creation compares, inside its transaction, with what the proposal subtracted.
 pub(crate) enum Basis {
     /// The open purchase quantities of this Sales order, per part.
@@ -500,6 +529,7 @@ pub(crate) struct Selection {
     pub supplier_id: Option<Uuid>,
     pub state: Option<State>,
     pub overdue: bool,
+    pub unconfirmed: bool,
     pub purchase_order_number: Option<String>,
     pub after: Option<Uuid>,
     pub limit: usize,
@@ -508,9 +538,63 @@ pub(crate) struct Selection {
 /// A supplier's order confirmation as a command states it; dates are valid calendar dates.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SupplierConfirmation {
+    pub amendments: Vec<Amendment>,
     pub delivery_date: Date,
     pub supplier_reference: Option<String>,
     pub lines: Vec<(Uuid, Date)>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Amendment {
+    #[serde(with = "canonical_id")]
+    line_id: Uuid,
+    quantity: Pieces,
+    unit_price: UnitPrice,
+}
+
+fn revised_lines(
+    record: &Record,
+    confirmation: &SupplierConfirmation,
+) -> Result<(Vec<Line>, Money, bool), Failure> {
+    let mut lines = record.lines.clone();
+    let mut changed_count = false;
+    for (i, change) in confirmation.amendments.iter().enumerate() {
+        let line = lines
+            .iter_mut()
+            .find(|line| line.line_id == change.line_id)
+            .ok_or(Failure::Invalid)?;
+        let price = &change.unit_price;
+        if line.line.part.is_none()
+            || !(1..=1_000_000).contains(&change.quantity.0)
+            || price.currency != record.currency
+            || price.amount.is_negative()
+            || price.per != line.line.unit_price.per
+            || !confirmation
+                .lines
+                .iter()
+                .any(|(id, _)| *id == change.line_id)
+            || confirmation.amendments[..i]
+                .iter()
+                .any(|a| a.line_id == change.line_id)
+        {
+            return Err(Failure::Invalid);
+        }
+        if line.line.quantity != change.quantity {
+            if line.received.0 > 0 {
+                return Err(Failure::Conflict);
+            }
+            changed_count = true;
+        }
+        line.line.quantity = change.quantity;
+        line.line.unit_price = price.clone();
+        let quantity = change.quantity.quantity().map_err(|_| Failure::Invalid)?;
+        line.line.net =
+            line_net(&quantity, price, Rounding::COMMERCIAL).map_err(|_| Failure::Invalid)?;
+    }
+    let total = Money::sum(record.currency, lines.iter().map(|l| &l.line.net))
+        .map_err(|_| Failure::Invalid)?;
+    Ok((lines, total, changed_count))
 }
 
 pub(crate) enum Change {
@@ -907,11 +991,9 @@ impl Store {
     /// The article lines of open purchase orders that still wait for goods, at most
     /// [`MAX_OPEN_ORDERS`] orders with the earliest expected dates.
     pub(crate) async fn open_lines(&self, scope: Scope) -> Result<Vec<OpenLine>, Failure> {
-        let mut filter = scoped(scope);
-        filter.insert("state", doc! {"$in": ["issued", "partly_received"]});
         let records: Vec<Record> = self
             .orders
-            .find(filter)
+            .find(open_orders(scope))
             .sort(doc! {"expectedDate": 1, "_id": 1})
             .limit(MAX_OPEN_ORDERS)
             .max_time(DB_TIMEOUT)
@@ -951,6 +1033,31 @@ impl Store {
         Ok(open)
     }
 
+    /// Count orders, not lines. Both facets see the same open orders, without a page or
+    /// assistant row limit. MongoDB's $count emits an empty array for a facet with no matches.
+    pub(crate) async fn attention(&self, scope: Scope, today: Date) -> Result<Attention, Failure> {
+        self.orders
+            .aggregate([
+                doc! {"$match": open_orders(scope)},
+                doc! {"$facet": {
+                    "overdue": [{"$match": overdue(today)}, {"$count": "n"}],
+                    "unconfirmed": [{"$match": unconfirmed()}, {"$count": "n"}],
+                }},
+                doc! {"$project": {
+                    "overdue": {"$ifNull": [{"$first": "$overdue.n"}, 0]},
+                    "unconfirmed": {"$ifNull": [{"$first": "$unconfirmed.n"}, 0]},
+                }},
+            ])
+            .with_type::<Attention>()
+            .max_time(DB_TIMEOUT)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .try_next()
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            .ok_or(Failure::Unavailable)
+    }
+
     /// One page, ordered by purchase order ID, plus one more row if there is a next page.
     pub(crate) async fn list(
         &self,
@@ -958,7 +1065,14 @@ impl Store {
         selection: &Selection,
         today: Date,
     ) -> Result<Vec<PurchaseOrder>, Failure> {
-        let mut filter = scoped(scope);
+        let mut filter = if selection.overdue || selection.unconfirmed {
+            if selection.state.is_some_and(|state| !state.open()) {
+                return Ok(Vec::new());
+            }
+            open_orders(scope)
+        } else {
+            scoped(scope)
+        };
         if let Some(id) = selection.sales_order_id {
             filter.insert("salesOrderId", id.to_string());
         }
@@ -969,22 +1083,12 @@ impl Store {
             filter.insert("issued.number", number);
         }
         if selection.overdue {
-            let states = match selection.state {
-                None => vec!["issued", "partly_received"],
-                Some(State::Issued) => vec!["issued"],
-                Some(State::PartlyReceived) => vec!["partly_received"],
-                Some(_) => return Ok(Vec::new()),
-            };
-            let today = today.to_string();
-            filter.insert("state", doc! {"$in": states});
-            filter.insert(
-                "$or",
-                vec![
-                    doc! {"confirmedDate": {"$exists": false}, "expectedDate": {"$lt": &today}},
-                    doc! {"confirmedDate": {"$lt": &today}},
-                ],
-            );
-        } else if let Some(state) = selection.state {
+            filter.extend(overdue(today));
+        }
+        if selection.unconfirmed {
+            filter.extend(unconfirmed());
+        }
+        if let Some(state) = selection.state {
             filter.insert(
                 "state",
                 bson::to_bson(&state).map_err(|_| Failure::Unavailable)?,
@@ -1160,6 +1264,21 @@ impl Store {
             if applied_actor != *actor_id {
                 return Err(rule(Failure::Conflict));
             }
+            if let (Change::Confirm(request), Some(saved)) = (change, &record.confirmed)
+                && (saved.amendments != request.amendments
+                    || saved.delivery_date != request.delivery_date.to_string()
+                    || saved.supplier_reference != request.supplier_reference
+                    || saved.lines.len() != request.lines.len()
+                    || saved
+                        .lines
+                        .iter()
+                        .zip(&request.lines)
+                        .any(|(line, (id, date))| {
+                            line.line_id != *id || line.delivery_date != date.to_string()
+                        }))
+            {
+                return Err(rule(Failure::Conflict));
+            }
             return record.view(*today).map_err(rule);
         }
         if record.revision != *expected_revision {
@@ -1215,6 +1334,7 @@ impl Store {
                     )
                 };
                 let issued = Issued {
+                    original_lines: Vec::new(),
                     number,
                     issued_at: now,
                     actor_id: *actor_id,
@@ -1256,10 +1376,49 @@ impl Store {
                     .chain([confirmation.delivery_date])
                     .max()
                     .unwrap_or(confirmation.delivery_date);
-                doc! {"$set": {
+                let mut set = doc! {
                     "revision": revision, "confirmedDate": latest.to_string(),
                     "confirmed": bson::to_bson(&confirmed).map_err(|_| rule(Failure::Unavailable))?,
-                }}
+                };
+                let mut update = Document::new();
+                if !confirmation.amendments.is_empty() {
+                    let issued = record.issued.as_ref().ok_or(rule(Failure::Conflict))?;
+                    let (lines, total, changed_count) =
+                        revised_lines(&record, confirmation).map_err(rule)?;
+                    if issued.original_lines.is_empty() {
+                        set.insert(
+                            "issued.originalLines",
+                            bson::to_bson(&record.lines).map_err(|_| rule(Failure::Unavailable))?,
+                        );
+                    }
+                    set.insert(
+                        "lines",
+                        bson::to_bson(&lines).map_err(|_| rule(Failure::Unavailable))?,
+                    );
+                    set.insert(
+                        "total",
+                        bson::to_bson(&total).map_err(|_| rule(Failure::Unavailable))?,
+                    );
+                    if changed_count {
+                        let event = events::amended(
+                            *scope,
+                            *actor_id,
+                            events::PurchaseOrderIssued {
+                                purchase_order_id: record.purchase_order_id,
+                                purchase_order_number: issued.number.clone(),
+                                revision,
+                                sales_order_id: record.sales_order_id,
+                                supplier_id: record.supplier.id,
+                                expected_date: latest.to_string(),
+                                lines: lines.iter().filter_map(events::IssuedLine::of).collect(),
+                            },
+                        )
+                        .map_err(|_| rule(Failure::Invalid))?;
+                        update.insert("$push", doc! {"events":outbox(event).map_err(rule)?});
+                    }
+                }
+                update.insert("$set", set);
+                update
             }
             Change::Cancel(reason) => {
                 if matches!(record.state, State::Cancelled | State::Received) {
@@ -1470,6 +1629,7 @@ fn confirm(
         });
     }
     Ok(Confirmed {
+        amendments: confirmation.amendments.clone(),
         delivery_date: confirmation.delivery_date.to_string(),
         supplier_reference: confirmation.supplier_reference.clone(),
         lines,
@@ -1537,6 +1697,7 @@ mod tests {
             created_at: DateTime::from_millis(0),
             created_by: actor,
             issued: (state != State::Draft).then(|| Issued {
+                original_lines: Vec::new(),
                 number: "PO-00000042".into(),
                 issued_at: DateTime::from_millis(1000),
                 actor_id: actor,
@@ -1632,6 +1793,7 @@ mod tests {
     #[test]
     fn received_quantities_set_the_state_and_leave_the_open_remainder_on_order() {
         let part = Part {
+            offered_version: None,
             sku: "MB-GUIDE".into(),
             product_revision: Some("A".into()),
         };
@@ -1673,9 +1835,44 @@ mod tests {
     }
 
     #[test]
+    fn amendments_reprice_exactly_and_do_not_rewrite_received_quantities() {
+        let mut order = record(State::Issued);
+        let mut change = SupplierConfirmation {
+            delivery_date: Date::constant(2027, 1, 7),
+            supplier_reference: None,
+            lines: vec![(Uuid::from_u128(6), Date::constant(2027, 1, 7))],
+            amendments: vec![Amendment {
+                line_id: Uuid::from_u128(6),
+                quantity: Pieces(3),
+                unit_price: serde_json::from_value(
+                    json!({"amount":"7.225","currency":"EUR","per":{"value":"1","unit":"EA"}}),
+                )
+                .unwrap(),
+            }],
+        };
+        let (lines, total, notify) = revised_lines(&order, &change).unwrap();
+        assert!(notify);
+        assert_eq!(lines[0].line.quantity, Pieces(3));
+        assert_eq!(total, Money::parse("21.68", "EUR").unwrap());
+        assert_eq!(order.lines[0].line.quantity, Pieces(5));
+        order.lines[0].received = Pieces(1);
+        assert_eq!(revised_lines(&order, &change), Err(Failure::Conflict));
+        change.amendments[0].quantity = Pieces(5);
+        assert!(!revised_lines(&order, &change).unwrap().2);
+        change.amendments.push(change.amendments[0].clone());
+        assert_eq!(revised_lines(&order, &change), Err(Failure::Invalid));
+        change.amendments.pop();
+        for invalid in [0, 1_000_001] {
+            change.amendments[0].quantity = Pieces(invalid);
+            assert_eq!(revised_lines(&order, &change), Err(Failure::Invalid));
+        }
+    }
+
+    #[test]
     fn a_confirmed_delivery_date_replaces_the_expected_date_for_overdue() {
         let mut confirmed = record(State::Issued);
         let supplier = SupplierConfirmation {
+            amendments: Vec::new(),
             delivery_date: Date::constant(2027, 1, 10),
             supplier_reference: Some("AB-778".into()),
             lines: vec![(Uuid::from_u128(6), Date::constant(2027, 1, 12))],
@@ -1783,6 +1980,7 @@ mod tests {
         ];
         let open = Store::sum(&records).unwrap();
         let part = Part {
+            offered_version: None,
             sku: "MB-GUIDE".into(),
             product_revision: Some("A".into()),
         };

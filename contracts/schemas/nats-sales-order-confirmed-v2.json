@@ -2,13 +2,33 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "An order was confirmed. Carries the order revision and all its lines with exact quantities. Replaces the per-line v1 event for orders; partial-delivery orders still publish v1.",
   "$ref": "nats-envelope-v1.json",
+  "allOf": [{ "$ref": "#/$defs/releaseSnapshot" }],
   "required": [
     "tenantId",
     "organizationId",
     "actor"
   ],
   "$defs": {
+    "releaseSnapshot": {
+      "if": { "properties": { "schemaVersion": { "enum": ["2.1.0", "1.1.0"] } } },
+      "then": { "properties": { "payload": { "required": ["customerId"] } } },
+      "else": { "properties": { "payload": {
+        "not": { "required": ["customerId"] },
+        "properties": { "lines": { "items": { "not": { "required": ["articleVersion"] } } } }
+      } } }
+    },
+    "articleVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["articleId", "versionId", "label"],
+      "properties": {
+        "articleId": { "$ref": "nats-envelope-v1.json#/$defs/id" },
+        "versionId": { "$ref": "nats-envelope-v1.json#/$defs/id" },
+        "label": { "type": "string", "maxLength": 16, "pattern": "^v[1-9][0-9]*\\.(0|[1-9][0-9]*)$" }
+      }
+    },
     "orderLine": {
+      "not": { "required": ["productRevision", "articleVersion"] },
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -17,6 +37,7 @@
         "quantity"
       ],
       "properties": {
+        "articleVersion": { "$ref": "#/$defs/articleVersion" },
         "lineId": {
           "$ref": "nats-envelope-v1.json#/$defs/id"
         },
@@ -60,7 +81,7 @@
       "const": "1.0.0"
     },
     "schemaVersion": {
-      "const": "2.0.0"
+      "enum": ["2.0.0", "2.1.0"]
     },
     "sourceService": {
       "const": "erp4us.sales"
@@ -74,6 +95,7 @@
         "lines"
       ],
       "properties": {
+        "customerId": { "$ref": "nats-envelope-v1.json#/$defs/id" },
         "orderId": {
           "$ref": "nats-envelope-v1.json#/$defs/id"
         },

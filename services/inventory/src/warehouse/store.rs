@@ -365,12 +365,14 @@ pub(super) enum Edit {
         code: String,
         name: String,
         parent_id: Option<Uuid>,
+        capacity: Option<super::usage::Capacity>,
     },
     UpdateLocation {
         id: Uuid,
         name: String,
         parent_id: Option<Uuid>,
         active: bool,
+        capacity: Option<Option<super::usage::Capacity>>,
     },
 }
 
@@ -401,6 +403,7 @@ pub(super) async fn edit(
                     code,
                     name,
                     parent_id,
+                    capacity,
                 } => {
                     layout
                         .put_location(Location {
@@ -409,6 +412,7 @@ pub(super) async fn edit(
                             name: name.clone(),
                             parent_id: *parent_id,
                             active: true,
+                            capacity: *capacity,
                         })
                         .map_err(Error::custom)?;
                 }
@@ -417,6 +421,7 @@ pub(super) async fn edit(
                     name,
                     parent_id,
                     active,
+                    capacity,
                 } => {
                     let mut location = layout.location(*id).map_err(Error::custom)?.clone();
                     if !active && has_stock(db, key, Some(*id), Some(session)).await? {
@@ -425,6 +430,9 @@ pub(super) async fn edit(
                     location.name.clone_from(name);
                     location.parent_id = *parent_id;
                     location.active = *active;
+                    if let Some(value) = capacity {
+                        location.capacity = *value;
+                    }
                     layout.put_location(location).map_err(Error::custom)?;
                 }
             }

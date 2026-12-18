@@ -2,7 +2,8 @@
 //! is still outstanding, next to the warehouse stock of its article. Procurement reads this to
 //! show what is missing for the order. A read only; nothing is written.
 use crate::{
-    legacy_stock, preview,
+    order_receipt::{ArticleVersion, http::VersionView, stock::Pool},
+    preview,
     query::{Inventory, authorize},
     values::count_unit,
 };
@@ -44,6 +45,8 @@ struct Line {
     warehouse_id: Uuid,
     sku: String,
     product_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offered_version: Option<VersionView>,
     needed: Quantity,
     reserved: Quantity,
     outstanding: Quantity,
@@ -89,18 +92,15 @@ fn line(row: &Document, balance: Option<&Document>) -> Result<Option<Line>, ()> 
     if reserved.checked_add(outstanding) != Some(needed) {
         return Err(());
     }
+    let offered = ArticleVersion::read(row, "offeredVersion").map_err(|_| ())?;
     let (in_stock, available) = match balance {
-        Some(balance) => {
-            let available = legacy_stock::available(balance).map_err(|_| ())?;
-            let on_hand = match balance.get("onHand") {
-                None => None,
-                Some(value) => Some(value.as_i32().filter(|n| *n >= available).ok_or(())?),
-            };
-            (on_hand, available)
-        }
+        Some(balance) => Pool::read(balance)
+            .map_err(|_| ())?
+            .compatible(offered.as_ref()),
         None => (None, 0),
     };
     Ok(Some(Line {
+        offered_version: offered.as_ref().map(Into::into),
         line_id,
         warehouse_id: stock
             .get_str("warehouseId")

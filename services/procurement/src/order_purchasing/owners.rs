@@ -238,16 +238,21 @@ struct Article {
 
 #[derive(Deserialize)]
 struct CurrentVersion {
+    state: Option<String>,
     #[serde(with = "canonical_id")]
     id: Uuid,
     label: String,
 }
 
 /// `v1.1`: a short label Procurement can print.
-fn valid_label(label: &str) -> bool {
-    (2..=16).contains(&label.len())
-        && label.starts_with('v')
-        && label[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+pub(super) fn valid_label(label: &str) -> bool {
+    numbers(label).is_some()
+}
+
+pub(super) fn numbers(label: &str) -> Option<(u32, u32)> {
+    let (line, order) = label.strip_prefix('v')?.split_once('.')?;
+    let (line, order) = (line.parse::<u32>().ok()?, order.parse::<u32>().ok()?);
+    (label.len() <= 16 && line > 0 && label == format!("v{line}.{order}")).then_some((line, order))
 }
 
 #[derive(Deserialize)]
@@ -279,6 +284,15 @@ fn decode_article(body: &[u8], scope: Scope, sku: &str) -> Result<ArticleFacts, 
     }
     let commercial = article.commercial;
     Ok(ArticleFacts {
+        discontinued: match article
+            .current_version
+            .as_ref()
+            .and_then(|v| v.state.as_deref())
+        {
+            None | Some("released" | "spare_parts_only") => false,
+            Some("discontinued") => true,
+            Some(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        },
         version: article.current_version.map(|version| ArticleVersion {
             article_id: article.id,
             version_id: version.id,
@@ -471,6 +485,10 @@ mod tests {
                 label: "v1.1".into(),
             })
         );
+        versioned["current_version"]["state"] = json!("spare_parts_only");
+        assert!(!decode(&versioned, "MB-GUIDE").unwrap().discontinued);
+        versioned["current_version"]["state"] = json!("discontinued");
+        assert!(decode(&versioned, "MB-GUIDE").unwrap().discontinued);
         versioned["current_version"]["label"] = json!("rev. <b>");
         assert_eq!(
             decode(&versioned, "MB-GUIDE"),

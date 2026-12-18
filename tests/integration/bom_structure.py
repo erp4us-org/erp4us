@@ -244,6 +244,51 @@ def where_used_checks(call):
     return paths
 
 
+def requirement_checks(call, md):
+    root = register(md, "VERSION-KIT", "Kit")
+    part = register(md, "VERSION-PIN", "Pin")
+    path = f"/v1/articles/{part['id']}/versions"
+    first = md.ok(200, "GET", path)["current_version_id"]
+    draft = author(call, root["sku"], "A", [(part["sku"], 1, None)], release=False)
+    assert draft["lines"][0]["requirement"] == {"kind": "compatible", "version_id": first}
+
+    def release(replaces):
+        new = md.ok(201, "POST", path, {"reason": "Synthetic pin change"})
+        return md.ok(200, "POST", f"{path}/{new['id']}/release",
+                     {"expected_revision": new["revision"], "replaces_previous": replaces})["id"]
+
+    second, third, major = release(True), release(True), release(False)
+    bom = f"{BOMS}/{root['sku']}/A"
+    line = f"{bom}/lines/{part['sku']}"
+
+    def matches():
+        return expect(call, 200, "GET", f"{bom}?include=article-status")["lines"][0]["article"]["matching_version_ids"]
+
+    assert matches() == [first, second, third]
+    expect(call, 422, "PUT", line, {"expected_version": 1, "pieces": 2,
+           "requirement": {"kind": "exact", "version_id": root["id"]}}, error="version_not_usable")
+    for number, (kind, allowed) in enumerate([("at_least", [second, third]), ("exact", [second])], 1):
+        requirement = {"kind": kind, "version_id": second}
+        expect(call, 200, "PUT", line, {"expected_version": number, "pieces": 2, "requirement": requirement})
+        assert matches() == allowed and major not in allowed
+    edit = expect(call, 200, "PUT", line, {"expected_version": 3, "pieces": 3})
+    assert edit["lines"][0]["requirement"] == requirement
+    expect(call, 200, "POST", f"{bom}/release", {"expected_version": 4})
+    copy = author(call, root["sku"], "B", None, based_on="A", release=False)
+    assert copy["lines"][0]["requirement"] == requirement
+    plan = expect(call, 200, "POST", PLAN, {"sku": root["sku"], "revision": "A", "pieces": "3"})
+    assert plan["materials"][0]["requirement"] == requirement
+    md.ok(200, "POST", f"{path}/{second}/change-lifecycle",
+          {"expected_revision": 2, "state": "spare_parts_only", "reason": "For existing machines"})
+    assert matches() == []
+    copied = f"{BOMS}/{root['sku']}/B"
+    expect(call, 422, "PUT", f"{copied}/lines/{part['sku']}",
+           {"expected_version": copy["version"], "pieces": 1, "requirement": requirement},
+           error="version_not_usable")
+    expect(call, 422, "POST", f"{copied}/release", {"expected_version": copy["version"]},
+           error="release_blocked")
+
+
 def authoring_checks(call, md):
     register_articles(md, A, {"CLIP": "Clip", "OLD-PART": "Old part", "KIT": "Kit"})
     expect(call, 404, "GET", f"{BOMS}/KIT/A")
@@ -302,7 +347,8 @@ def authoring_checks(call, md):
     } == {"article_not_usable", "replacement_available"}, blocked
     detail = expect(call, 200, "GET", f"{BOMS}/KIT/A?include=article-status", subject=AUTHOR)
     old_line = next(line for line in detail["lines"] if line["sku"] == "OLD-USE")
-    assert old_line["article"] == {"lifecycle": "blocked", "new_document_use": "denied", "replacement_count": 1}
+    assert old_line["article"] == {"lifecycle": "blocked", "new_document_use": "denied", "replacement_count": 1,
+                                   "matching_version_ids": []}
     assert old_line["pieces"] == 1 and old_line["unit"] == "EA"
     released_blocked = expect(call, 422, "POST", f"{BOMS}/KIT/A/release", {"expected_version": 6}, error="release_blocked")
     assert any(i["code"] == "article_not_usable" for i in released_blocked["issues"])
@@ -335,6 +381,7 @@ def authoring_checks(call, md):
     assert recipe["article_id"] == output["id"] and recipe["name"] == output["name"]
     assert recipe["components"] == [{
         "sku": "KIT", "revision": "A", "pieces": 2, "article_id": component["id"], "name": component["name"],
+        "requirement": {"kind": "compatible", "version_id": component["current_version"]["id"]},
     }]
     expect(call, 409, "POST", BOMS, {"sku": "CASE", "revision": "A"}, error="pin_exists")
     case = expect(call, 200, "GET", "/v1/manufacturing/explosions?sku=CASE&revision=A&quantity=5")
@@ -807,6 +854,7 @@ def main():
                 directory_checks(call)
                 article_read_checks(call, md)
                 sdk_reads(sdk_reader, port, directory)
+                requirement_checks(call, md)
                 for code in ("EA", "KG"):
                     md.ok(201, "POST", "/v1/units:register", {"code": code}, subject="synthetic-writer")
                 for sku in ("RAW-BAR", "Z-CAP", "CUT-BLANK", "FINISHED-SHAFT", "MASS-ONLY"):

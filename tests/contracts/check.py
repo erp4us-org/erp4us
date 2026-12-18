@@ -839,6 +839,12 @@ def check_sales_values(sales):
     assert not order.is_valid({**example["order"], "total": "7471.50"})
     check_sales_order_changes(sales)
     check_sales_quotations(sales)
+    invoice = load(ROOT / "examples/sales/invoice-v1.json")
+    api_validator(sales, "IssueInvoice", path=path).validate(invoice["issue"])
+    api_validator(sales, "Invoice", path=path).validate(invoice["invoice"])
+    api_validator(sales, "RecordPayment", path=path).validate(invoice["payment"])
+    for event in ("sales-invoice-issued-v1.json", "sales-payment-recorded-v1.json"):
+        validator("nats-" + event).validate(load(ROOT / "examples/nats" / event))
 
 
 def check_sales_order_changes(sales):
@@ -904,6 +910,15 @@ def check_sales_order_changes(sales):
     assert events["confirmed-v2"]["messageId"] == confirmed["confirmation_event_id"]
     assert events["confirmed-v2"]["payload"]["deliveryDate"] == confirmed["delivery_date"]
     assert events["cancelled-v1"]["payload"]["reason"] == example["cancel"]["reason"]
+    versioned = load(ROOT / "examples/nats/sales-order-confirmed-v2.1.json")
+    for event_name, minor in (("confirmed-v2", "2.1.0"), ("changed-v1", "1.1.0")):
+        original = events[event_name]
+        wire = validator(f"nats-sales-order-{event_name}.json")
+        payload = {**versioned["payload"], "revision": original["payload"]["revision"]}
+        wire.validate({**original, "schemaVersion": minor, "payload": payload})
+        assert not wire.is_valid({**original, "payload": payload})
+        invalid = {**payload["lines"][0], "productRevision": "B"}
+        assert not wire.is_valid({**original, "schemaVersion": minor, "payload": {**payload, "lines": [invalid]}})
     assert not validator("nats-sales-order-confirmed-v1.json").is_valid(events["confirmed-v2"])
     assert not validator("nats-sales-order-confirmed-v2.json").is_valid(
         load(ROOT / "examples/nats/sales-order-confirmed-v1.json"))
@@ -1290,6 +1305,13 @@ def check_order_purchasing(procurement, inventory):
     confirm = api_validator(procurement, "ConfirmOrderPurchaseOrder", path=path)
     coverage.validate(example["stock_coverage"])
     confirm.validate(example["confirm"])
+    change = {"line_id": example["confirm"]["lines"][0]["line_id"],
+              "unit_price": example["issued"]["lines"][0]["unit_price"]}
+    def amended(value):
+        return {**example["confirm"], "amendments": [{**change, "quantity": {"value": value, "unit": "EA"}}]}
+    confirm.validate(amended("1000000"))
+    for invalid in ("0", "1.5", "1000001"):
+        assert not confirm.is_valid(amended(invalid))
     availability.validate(example["availability"])
     proposal.validate(example["proposal"])
     create.validate(example["create_drafts"])
@@ -1452,6 +1474,21 @@ def check_goods_receipt(inventory):
     cancelled_wire = validator("nats-procurement-purchase-order-cancelled-v1.json")
     recorded_wire = validator("nats-inventory-purchase-receipt-recorded-v1.json")
     issued_wire.validate(issued)
+    amended = load(ROOT / "examples/nats/procurement-purchase-order-amended-v1.json")
+    amended_wire = validator("nats-procurement-purchase-order-amended-v1.json")
+    amended_wire.validate(amended)
+    versioned = load(ROOT / "examples/nats/procurement-purchase-order-issued-v1.1.json")
+    issued_wire.validate(versioned)
+    assert not issued_wire.is_valid({**versioned, "schemaVersion": "1.0.0"})
+    version = versioned["payload"]["lines"][0]["articleVersion"]
+    amended["payload"]["lines"][0]["articleVersion"] = version
+    assert not amended_wire.is_valid(amended)
+    amended_wire.validate({**amended, "schemaVersion": "1.1.0"})
+    expected = example["receipts"]["lines"][0]["article_version"]
+    assert expected == example["receipt"]["lines"][0]["article_version"]
+    assert expected == {"article_id": version["articleId"], "version_id": version["versionId"], "label": version["label"]}
+    assert not amended_wire.is_valid({**amended, "payload": issued["payload"]})
+    assert not amended_wire.is_valid(issued)
     cancelled_wire.validate(cancelled)
     recorded_wire.validate(recorded)
 
@@ -1614,7 +1651,30 @@ validate_url(manufacturing_v2_path.as_uri())
 check_measured_planning_contract(yaml.safe_load(manufacturing_v2_path.read_text()))
 validate_url((ROOT / "openapi/diagnostics-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-observer-v1.yaml").as_uri())
+validate_url((ROOT / "openapi/registry-workspace-attention-v1.yaml").as_uri())
 validate_url((ROOT / "openapi/registry-workspace-notifications-v1.yaml").as_uri())
+preferences_path = ROOT / "openapi/registry-workspace-preferences-v1.yaml"
+validate_url(preferences_path.as_uri())
+preferences = yaml.safe_load(preferences_path.read_text())
+layout_change = api_validator(preferences, "Change")
+layout_example = preferences["components"]["schemas"]["Change"]["example"]
+layout_change.validate(layout_example)
+layout_key = api_validator(preferences, "ListKey")
+category_id, attribute_id = str(uuid4()), str(uuid4())
+for revision in (1, 999999999, 1000000000, 2147483647):
+    layout_key.validate(f"articles.{category_id}.{revision}")
+for key in ("unknown", "articles.foo.1", "articles.00000000-0000-0000-0000-000000000000.1",
+            f"articles.{category_id}.01", f"articles.{category_id}.0", f"articles.{category_id}.1.more",
+            f"articles.{category_id}.2147483648", f"articles.{category_id}.9999999999"):
+    assert not layout_key.is_valid(key)
+for columns in (layout_example["columns"], [], [attribute_id]):
+    layout_change.validate(layout_example | {"columns": columns})
+    api_validator(preferences, "Layout").validate({"revision": 1, "columns": columns})
+for invalid in ({"actor": str(uuid4())}, {"expected_revision": -1}, {"expected_revision": 2147483647},
+                {"columns": [attribute_id, attribute_id]},
+                {"columns": ["sku", "sku"]}, {"columns": ["a" * 65]}, {"columns": ["sku\n"]},
+                {"columns": ["price $"]}, {"columns": [f"field{i}" for i in range(65)]}):
+    assert not layout_change.is_valid(layout_example | invalid)
 validate_url((ROOT / "openapi/registry-workspace-proposals-v1.yaml").as_uri())
 access_path = ROOT / "openapi/registry-access-v1.yaml"
 validate_url(access_path.as_uri())

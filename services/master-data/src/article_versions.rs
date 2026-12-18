@@ -33,20 +33,27 @@ use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+mod initial;
+mod lifecycle;
+
 const VERSIONS: &str = "article_versions";
 const READ: &str = "master-data.article.read";
 /// Drafting and releasing a version is an Article lifecycle decision.
 const WRITE: &str = "master-data.article-lifecycle.write";
+const CONFIRM: &str = "master-data.article-version.confirm";
 const DEADLINE: Duration = Duration::from_secs(10);
 const READ_LIMIT: i64 = 200;
 const MAX_FILES: usize = 5;
 const MAX_REASON: usize = 500;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum VersionState {
     Draft,
+    #[default]
     Released,
+    SparePartsOnly,
+    Discontinued,
 }
 
 /// A file of a version, such as its drawing: one stored Documents version.
@@ -77,6 +84,8 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     state: VersionState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<lifecycle::Change>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(default)]
@@ -119,6 +128,7 @@ impl Record {
             order: Some(current.order),
             label: Some(current.label.clone()),
             state: VersionState::Released,
+            changes: Vec::new(),
             reason: None,
             files: Vec::new(),
             revision: 1,
@@ -133,6 +143,7 @@ impl Record {
     fn current(&self) -> Option<CurrentVersion> {
         Some(CurrentVersion {
             id: self.id,
+            state: self.state,
             line: self.line?,
             order: self.order?,
             label: self.label.clone()?,
@@ -182,6 +193,10 @@ pub(crate) fn routes(auth: &Auth) -> Router<Store> {
     let named = auth.clone();
     Router::new()
         .route(
+            "/v1/articles:initial-versions",
+            get(initial::lookup).layer(permit(READ)),
+        )
+        .route(
             "/v1/articles/{id}/versions",
             get(list).layer(permit(READ)).merge(
                 post(draft)
@@ -193,6 +208,13 @@ pub(crate) fn routes(auth: &Auth) -> Router<Store> {
             "/v1/articles/{id}/versions/{version_id}/files",
             post(set_files)
                 .layer(DefaultBodyLimit::max(4096))
+                .layer(permit(WRITE)),
+        )
+        .route(
+            "/v1/articles/{id}/versions/{version_id}/change-lifecycle",
+            post(lifecycle::change)
+                .layer(DefaultBodyLimit::max(4096))
+                .layer(permit(CONFIRM))
                 .layer(permit(WRITE)),
         )
         .route(
@@ -212,6 +234,7 @@ pub(crate) fn routes(auth: &Auth) -> Router<Store> {
                 },
             )
             .layer(DefaultBodyLimit::max(4096))
+            .layer(permit(CONFIRM))
             .layer(permit(WRITE)),
         )
 }
@@ -264,6 +287,8 @@ fn duplicate(error: &Error) -> bool {
 
 #[derive(Serialize)]
 struct View {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<lifecycle::Change>,
     id: Uuid,
     article_id: Uuid,
     line: Option<u32>,
@@ -283,6 +308,7 @@ struct View {
 impl From<Record> for View {
     fn from(record: Record) -> Self {
         Self {
+            changes: record.changes,
             id: record.id,
             article_id: record.article_id,
             line: record.line,
@@ -322,9 +348,16 @@ async fn list(
         if !store.article_exists_in(scope, article).await? {
             return Ok(None);
         }
+        // Keep the draft and the newest numbers even when older releases change state.
         let mut cursor = collection(store.database())
-            .find(scoped(scope, article))
-            .limit(READ_LIMIT)
+            .aggregate([
+                doc! {"$match": scoped(scope, article)},
+                doc! {"$set": {"isDraft": {"$eq": ["$state", "draft"]}}},
+                doc! {"$sort": {"isDraft": -1, "line": -1, "order": -1}},
+                doc! {"$limit": READ_LIMIT},
+                doc! {"$unset": "isDraft"},
+            ])
+            .with_type::<Record>()
             .await?;
         let mut items = Vec::new();
         while cursor.advance().await? {
@@ -332,22 +365,15 @@ async fn list(
         }
         Ok::<_, Error>(Some(items))
     };
-    let mut items = match timeout(DEADLINE, run).await {
+    let items = match timeout(DEADLINE, run).await {
         Ok(Ok(Some(items))) => items,
         Ok(Ok(None)) => return problem(StatusCode::NOT_FOUND, "Article not found"),
         Ok(Err(error)) => return unavailable("list_article_versions", error),
         Err(error) => return unavailable("list_article_versions", Error::custom(error)),
     };
-    items.sort_by_key(|record: &Record| {
-        std::cmp::Reverse((
-            record.state == VersionState::Draft,
-            record.line.unwrap_or(0),
-            record.order.unwrap_or(0),
-        ))
-    });
     let current_version_id = items
         .iter()
-        .find(|record| record.state == VersionState::Released)
+        .find(|record| record.line.is_some())
         .map(|record| record.id);
     Json(Versions {
         article_id: article,
@@ -397,6 +423,7 @@ async fn draft(
         order: None,
         label: None,
         state: VersionState::Draft,
+        changes: Vec::new(),
         reason: Some(reason),
         files: command.files,
         revision: 1,
@@ -613,6 +640,9 @@ async fn release(
     name: Option<String>,
     body: Result<Json<Release>, JsonRejection>,
 ) -> Response {
+    if scope.actor.is_nil() {
+        return problem(StatusCode::FORBIDDEN, "A person must confirm this release");
+    }
     let (Some(article), Some(version)) = (article_id(&id), article_id(&version)) else {
         return problem(StatusCode::BAD_REQUEST, "Invalid ID");
     };

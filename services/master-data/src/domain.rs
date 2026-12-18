@@ -67,6 +67,8 @@ pub(crate) struct Article {
 /// The highest released version of an Article, kept on the Article for its readers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CurrentVersion {
+    #[serde(default)]
+    pub(crate) state: crate::article_versions::VersionState,
     #[serde(with = "uuid::serde::hyphenated")]
     pub(crate) id: Uuid,
     pub(crate) line: u32,
@@ -78,6 +80,7 @@ impl CurrentVersion {
     /// v1.0, which every Article starts with.
     pub(crate) fn first() -> Self {
         Self {
+            state: crate::article_versions::VersionState::Released,
             id: Uuid::new_v4(),
             line: 1,
             order: 0,

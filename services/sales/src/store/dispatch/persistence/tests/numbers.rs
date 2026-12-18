@@ -49,6 +49,157 @@ async fn lookup(orders: &Store, scope: Scope, number: &str) -> Vec<Uuid> {
 
 #[tokio::test]
 #[ignore = "requires SALES_DISPATCH_TEST_MONGO_URI for a fresh database on a dedicated loopback replica set"]
+async fn concurrent_invoice_commands_bill_a_delivery_once() {
+    use crate::{
+        domain::{
+            invoice::{Issue, Rate},
+            shipment_fixture,
+        },
+        store::invoice::ResultOfIssue,
+    };
+    let uri = std::env::var("SALES_DISPATCH_TEST_MONGO_URI").unwrap();
+    let db = Client::with_options(fixture_options(&uri).await.unwrap())
+        .unwrap()
+        .default_database()
+        .unwrap();
+    assert!(db.list_collection_names().await.unwrap().is_empty());
+    let orders = Store::open(db.clone()).await.unwrap();
+    let caller = scope(fixture().1);
+    let id = draft(&orders, caller).await;
+    confirm(&orders, caller, id, Uuid::new_v4()).await;
+    let order = orders.get(caller, id).await.unwrap().unwrap().current();
+    let line_id = order.offer().lines()[0].id;
+    let note = shipment_fixture(100, "DN-00000001", &[(line_id, "10", "10")]);
+    orders.record_shipment(caller, id, &note).await.unwrap();
+    let first = Issue {
+        command_id: Uuid::new_v4(),
+        expected_revision: order.revision(),
+        shipment_ids: vec![note.shipment_id],
+        payment_days: None,
+        vat_rates: vec![Rate {
+            line_id,
+            percent: "19".parse().unwrap(),
+        }],
+    };
+    let other = Issue {
+        command_id: Uuid::new_v4(),
+        ..first.clone()
+    };
+    let (a, b) = tokio::join!(
+        orders.issue(caller, id, &first, None),
+        orders.issue(caller, id, &other, None)
+    );
+    let winner = match (a.unwrap(), b.unwrap()) {
+        (ResultOfIssue::Created(_), ResultOfIssue::Conflict) => first,
+        (ResultOfIssue::Conflict, ResultOfIssue::Created(_)) => other,
+        _ => panic!("expected exactly one invoice"),
+    };
+    let ResultOfIssue::Replay(saved) = orders.issue(caller, id, &winner, Some(3)).await.unwrap()
+    else {
+        panic!("same command must return its original snapshot");
+    };
+    assert_eq!(saved.invoice_number, "INV-00000001");
+    assert_eq!(saved.letterhead_revision, None);
+    assert!(saved.final_invoice);
+    assert!(
+        orders
+            .invoice(
+                Scope {
+                    organization: Uuid::new_v4(),
+                    ..caller
+                },
+                winner.command_id
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    use crate::{domain::payment::RecordPayment, store::invoice::PaymentResult};
+    let today = time::OffsetDateTime::now_utc().date();
+    assert_eq!(orders.outstanding(caller, today, false).await.unwrap().1, 1);
+    assert_eq!(orders.outstanding(caller, today, true).await.unwrap().1, 0);
+    assert_eq!(
+        orders.monthly_revenue(caller, today).await.unwrap(),
+        saved.net
+    );
+    let pay = RecordPayment {
+        command_id: Uuid::new_v4(),
+        amount: saved.total,
+        payment_date: today.to_string(),
+        reference: "Synthetic receipt".into(),
+    };
+    let again = RecordPayment {
+        command_id: Uuid::new_v4(),
+        ..pay.clone()
+    };
+    let (a, b) = tokio::join!(
+        orders.record_payment(caller, saved.id, pay),
+        orders.record_payment(caller, saved.id, again)
+    );
+    let receipt = match (a.unwrap(), b.unwrap()) {
+        (PaymentResult::Saved(p), PaymentResult::Conflict)
+        | (PaymentResult::Conflict, PaymentResult::Saved(p)) => p,
+        _ => panic!("a second payment cannot exceed the balance"),
+    };
+    assert!(matches!(
+        orders
+            .record_payment(caller, saved.id, receipt.payment)
+            .await
+            .unwrap(),
+        PaymentResult::Saved(_)
+    ));
+    assert!(
+        orders
+            .items(caller, None, 10, today, true, false)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        orders
+            .invoice(caller, saved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .payments
+            .len(),
+        1
+    );
+    use crate::delivery::BillingEvent;
+    assert_eq!(
+        orders.monthly_revenue(caller, today).await.unwrap(),
+        saved.net
+    );
+    assert_eq!(
+        orders
+            .monthly_revenue(caller, today + time::Duration::days(40))
+            .await
+            .unwrap()
+            .minor_units(),
+        0
+    );
+    let issue = orders.pending_billing().await.unwrap().unwrap();
+    let BillingEvent::Issued(event) = &issue.event else {
+        panic!("expected issuance before payment")
+    };
+    assert_eq!(event.payload.invoice_id, saved.id);
+    let retry = orders.pending_billing().await.unwrap().unwrap();
+    assert!(
+        matches!(retry.event, BillingEvent::Issued(ref e) if e.message_id == event.message_id && e.timestamp == event.timestamp)
+    );
+    orders.mark_billing_sent(&issue).await.unwrap();
+    let payment = orders.pending_billing().await.unwrap().unwrap();
+    assert!(
+        matches!(payment.event, BillingEvent::Recorded(ref e) if e.payload.invoice_id == saved.id)
+    );
+    orders.mark_billing_sent(&payment).await.unwrap();
+    assert!(orders.pending_billing().await.unwrap().is_none());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires SALES_DISPATCH_TEST_MONGO_URI for a fresh database on a dedicated loopback replica set"]
 async fn mongo_allocates_scoped_order_numbers_atomically() {
     let uri = std::env::var("SALES_DISPATCH_TEST_MONGO_URI").expect("dedicated test Mongo URI");
     let db = Client::with_options(

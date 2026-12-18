@@ -21,12 +21,15 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 mod actions;
+mod confirmation;
 mod documents;
+mod events;
 mod process;
 mod retrieval;
 mod shared_budget;
 mod support;
 mod typed;
+mod users;
 
 #[path = "../../../../../tests/integration/receipt_identity.rs"]
 mod identity_fixture;
@@ -576,7 +579,7 @@ async fn invalid_unknown_and_unoffered_tool_calls_are_rejected_before_the_owner_
     for (name, arguments) in calls {
         let ((status, body), _, owner) = run(
             Setup::new(),
-            vec![tool(name, &arguments)],
+            vec![tool(name, &arguments), tool(name, &arguments)],
             default_owner().await,
         )
         .await;
@@ -594,6 +597,10 @@ async fn malformed_model_output_is_rejected_without_guessing() {
         "[]".to_owned(),
         "{\"action\":\"call_tool\"}".to_owned(),
         "{\"action\":\"rm_rf\"}".to_owned(),
+        r#"{"action":"call_tool","tool":"article_search","arguments":{"query":"a","query":"b"}}"#
+            .to_owned(),
+        r#"{"action":"call_tool","tool":"article_search","arguments":{"query":"motor"},"extra":1}"#
+            .to_owned(),
         format!(
             "{} trailing",
             action("article_search", &json!({"query": "motor"}))
@@ -604,18 +611,22 @@ async fn malformed_model_output_is_rejected_without_guessing() {
     for text in outputs {
         let ((status, body), _, owner) = run(
             Setup::new(),
-            vec![completion(&text, Some((10, 10)))],
+            vec![
+                completion(&text, Some((10, 10))),
+                completion(&text, Some((10, 10))),
+            ],
             default_owner().await,
         )
         .await;
         assert_eq!((status, reason(&body)), (200, "model_invalid"), "{text}");
         assert_eq!(owner.count(), 0);
     }
-    for evidence in [&[][..], &[0], &[2]] {
+    for evidence in [&[][..], &[0], &[2], &[1, 1]] {
         let ((_, body), ..) = run(
             Setup::new(),
             vec![
                 tool("article_search", &json!({"query": "motor"})),
+                done("Motor 24V.", evidence),
                 done("Motor 24V.", evidence),
             ],
             default_owner().await,
@@ -631,6 +642,39 @@ async fn malformed_model_output_is_rejected_without_guessing() {
     )
     .await;
     assert_eq!(reason(&body), "model_invalid");
+}
+
+#[tokio::test]
+async fn correction_uses_the_original_request_budget_and_never_repeats_a_read() {
+    for (limits, expected) in [
+        (json!({"max_model_calls":1}), "model_invalid"),
+        (json!({"max_request_tokens":4608}), "model_budget"),
+        (json!({"model_calls_per_minute":1}), "model_budget"),
+    ] {
+        let ((_, body), model, owner) = run(
+            Setup::new().limits(limits),
+            vec![
+                completion("{}", Some((10, 10))),
+                tool("article_search", &json!({"query":"motor"})),
+            ],
+            default_owner().await,
+        )
+        .await;
+        assert_eq!(reason(&body), expected);
+        assert_eq!((model.count(), owner.count()), (1, 0));
+    }
+    let ((_, body), model, owner) = run(
+        Setup::new(),
+        vec![
+            tool("article_search", &json!({"query":"motor"})),
+            done("Motor 24V.", &[2]),
+            done("Motor 24V.", &[1]),
+        ],
+        default_owner().await,
+    )
+    .await;
+    assert_eq!(body["grounding"], "verified", "{body}");
+    assert_eq!((model.count(), owner.count()), (3, 1));
 }
 
 async fn owner_with_name(name: &str) -> Mock {

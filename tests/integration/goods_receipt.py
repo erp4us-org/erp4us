@@ -8,7 +8,8 @@ from uuid import uuid4
 
 from delivery import eventually
 from identity_fixture import TENANT
-from order_purchasing import INVENTORY, PROCUREMENT, call, price, set_commercial, supplier
+from order_purchasing import (INVENTORY, PROCUREMENT, attention_today, call, orders_of, price,
+                              set_commercial, supplier)
 from sales_drafts import ORDERS, ORIGIN as SALES, post
 from smoke import is_problem, request, wait_until_ready
 
@@ -105,6 +106,8 @@ def main():
     assert status == 200 and issued["state"] == "issued", issued
 
     # Supplier confirmation: idempotent per command, guarded by the revision.
+    waiting = attention_today()["unconfirmed"]
+    assert orders_of(later["id"], unconfirmed="true") == [issued]
     confirmed_date = (today + timedelta(days=10)).isoformat()
     confirm = {"command_id": str(uuid4()), "expected_revision": 2, "delivery_date": confirmed_date,
                "supplier_reference": "AB-4711",
@@ -117,12 +120,15 @@ def main():
     assert status == 200 and confirmed["revision"] == 3 and confirmed["state"] == "issued", confirmed
     assert confirmed["confirmation"]["delivery_date"] == confirmed_date
     assert confirmed["confirmation"]["supplier_reference"] == "AB-4711"
+    assert orders_of(later["id"], unconfirmed="true") == []
+    assert attention_today()["unconfirmed"] == waiting - 1
     assert call(path + "/supplier-confirmation", confirm)[2] == confirmed
     assert call(path + "/supplier-confirmation", {**confirm, "command_id": str(uuid4())})[0] == 409
 
     # The issued order reaches Inventory through its durable event.
     expected = eventually(lambda: expected_in_inventory(draft["purchase_order_id"]), "issued order in Inventory")
     assert expected["purchase_order_number"] == issued["purchase_order_number"]
+    assert expected["lines"][0]["article_version"] == po_line["article_version"]
     assert expected["sales_order_id"] == later["id"] and expected["receipts"] == []
     assert [(row["line_id"], row["ordered"], row["open"]) for row in expected["lines"]] == [
         (po_line["line_id"], each(5), each(5))]
@@ -143,6 +149,7 @@ def main():
     status, _, first = inventory(receipts, receive)
     assert status == 201, (status, first)
     assert [(row["quantity"], row["received_total"]) for row in first["lines"]] == [(each(3), each(3))]
+    assert first["lines"][0]["article_version"] == po_line["article_version"]
     assert [(row["sales_order_id"], row["line_id"], row["quantity"], row["delivery_date"])
             for row in first["allocations"]] == [
         (sooner["id"], sooner_line, each(2), sooner_date), (later["id"], later_line, each(1), later_date)]
@@ -208,8 +215,11 @@ def stock_receipt(works):
     assert status == 201 and draft["sales_order_id"] is None, draft
     article_line = draft["lines"][0]["line_id"]
     path = f"/v1/procurement/order-purchase-orders/{draft['purchase_order_id']}"
+    waiting = attention_today()["unconfirmed"]
     status, _, issued = call(path + "/issue", {"command_id": str(uuid4()), "expected_revision": 1})
     assert status == 200 and issued["state"] == "issued", issued
+    # One order for stock, not two lines. Receiving it closes the task without confirmation.
+    assert attention_today()["unconfirmed"] == waiting + 1
     expected = eventually(lambda: expected_in_inventory(draft["purchase_order_id"]), "stock order in Inventory")
     assert expected.get("sales_order_id") is None, expected
     assert [row["line_id"] for row in expected["lines"]] == [article_line], expected
@@ -218,6 +228,7 @@ def stock_receipt(works):
         {"line_id": article_line, "quantity": each(5)}]})
     assert status == 201 and receipt["allocations"] == [], (status, receipt)
     eventually(lambda: procurement_state(path, "received"), "stock order received in Procurement")
+    assert attention_today()["unconfirmed"] == waiting
     status, _, proposal = call("/v1/procurement/reorder-proposal")
     assert status == 200, proposal
     [row] = [row for row in proposal["articles"] if row["sku"] == sku]

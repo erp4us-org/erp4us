@@ -4,7 +4,7 @@
 //! sender line above the address window, the information block to its right, the logo top
 //! right, fold marks on the left edge and the company details in a three-column footer. Text
 //! uses the standard Helvetica fonts in WinAnsi encoding; characters outside it print as `?`.
-use super::{Customer, DeliveryNote, Draft, Letterhead, Line, Offer, Status};
+use super::{Customer, DeliveryNote, Draft, Letterhead, Line, Offer, Status, invoice::Invoice};
 use erp4us_letter::{
     BOLD, Document, LEFT, Letter, REGULAR, RIGHT, Recipient, amount, date, fit, width, win_ansi,
 };
@@ -247,9 +247,10 @@ fn table_head(pages: &mut Document) {
     pages.y = y - 20.0;
 }
 
-fn row(pages: &mut Document, position: usize, line: &Line) {
+fn row(pages: &mut Document, position: usize, line: &Line, detail: Option<&str>) {
     let name = wrap(line.name(), REGULAR, 9.0, QUANTITY - ARTICLE - 60.0);
-    if pages.reserve(ROW + NAME_LEADING * (name.len() - 1) as f32) {
+    let height = ROW + if detail.is_some() { NAME_LEADING } else { 0.0 };
+    if pages.reserve(height + NAME_LEADING * (name.len() - 1) as f32) {
         table_head(pages);
     }
     let y = pages.y;
@@ -258,9 +259,15 @@ fn row(pages: &mut Document, position: usize, line: &Line) {
     pages.grey(true);
     let reference = match line.product_revision() {
         Some(revision) => format!("{} rev. {revision}", line.sku()),
-        None => line.sku().to_owned(),
+        None => match &line.article_version {
+            Some(version) => format!("{} {}", line.sku(), version.label),
+            None => line.sku().to_owned(),
+        },
     };
     pages.left(REGULAR, 7.5, ARTICLE, y - 10.0 - grown, &reference);
+    if let Some(detail) = detail {
+        pages.left(REGULAR, 8.0, ARTICLE, y - 21.0 - grown, detail);
+    }
     if let Some(basis) = basis(line.unit_price()) {
         pages.right(REGULAR, 7.5, UNIT_PRICE, y - 10.0, &basis);
     }
@@ -271,7 +278,7 @@ fn row(pages: &mut Document, position: usize, line: &Line) {
         pages.right(REGULAR, 9.0, DISCOUNT, y, &percent(discount));
     }
     pages.right(REGULAR, 9.0, RIGHT, y, &money(line.net()));
-    pages.y = y - ROW - grown;
+    pages.y = y - height - grown;
 }
 
 fn totals(pages: &mut Document, heading: &Heading, offer: &Offer) {
@@ -307,10 +314,118 @@ pub(crate) fn render(heading: &Heading, offer: &Offer, letterhead: Option<&Lette
     let mut pages = Document::new(heading.letter(offer.customer()), letterhead);
     table_head(&mut pages);
     for (index, line) in offer.lines().iter().enumerate() {
-        row(&mut pages, index + 1, line);
+        row(&mut pages, index + 1, line, None);
     }
     totals(&mut pages, heading, offer);
     pages.finish()
+}
+
+pub(crate) fn render_invoice(invoice: &Invoice, letterhead: Option<&Letterhead>) -> Vec<u8> {
+    let heading = Heading {
+        title: if invoice.final_invoice {
+            "Final invoice"
+        } else {
+            "Partial invoice"
+        },
+        number: invoice.invoice_number.clone(),
+        facts: vec![
+            ("Invoice", invoice.invoice_number.clone()),
+            ("Date", date(&invoice.issued_at, false)),
+            ("Order", invoice.order_number.clone()),
+            ("Due date", invoice.due_date.clone()),
+        ],
+        notice: None,
+        terms: Vec::new(),
+        ship_to: false,
+    };
+    let mut pages = Document::new(heading.letter(&invoice.customer), letterhead);
+    for note in &invoice.delivery_notes {
+        pages.reserve(15.0);
+        pages.left(
+            REGULAR,
+            9.0,
+            LEFT,
+            pages.y,
+            &format!(
+                "Delivery note {} dated {}",
+                note.delivery_note_number,
+                date(&note.shipped_at, false)
+            ),
+        );
+        pages.y -= 13.0;
+    }
+    pages.reserve(65.0);
+    pages.y -= 10.0;
+    table_head(&mut pages);
+    for (index, item) in invoice.lines.iter().enumerate() {
+        // Print the frozen net, including the discount already allocated to this delivery.
+        let line = Line {
+            id: item.line_id,
+            sku: item.sku.clone(),
+            product_revision: None,
+            article_version: None,
+            name: item.name.clone(),
+            quantity: item.quantity.clone(),
+            unit_price: item.unit_price.clone(),
+            discount_percent: item.discount_percent,
+            net: item.net,
+            shipment_terms: None,
+        };
+        let mut detail = format!("VAT {}", percent(&item.vat_percent));
+        if item.order_discount.minor_units() > 0 {
+            detail.push_str(&format!(
+                "   Order discount deducted: {}",
+                money(&item.order_discount)
+            ));
+        }
+        row(&mut pages, index + 1, &line, Some(&detail));
+    }
+    pages.reserve(60.0);
+    pages.rule(pages.y + 6.0, 0.5);
+    pages.y -= 10.0;
+    pages.left(REGULAR, 10.0, LEFT, pages.y, "Total net");
+    pages.right(REGULAR, 10.0, RIGHT, pages.y, &money(&invoice.net));
+    for tax in &invoice.taxes {
+        pages.reserve(20.0);
+        pages.y -= 16.0;
+        let label = format!("VAT {} on {}", percent(&tax.percent), money(&tax.taxable));
+        pages.left(REGULAR, 10.0, LEFT, pages.y, &label);
+        pages.right(REGULAR, 10.0, RIGHT, pages.y, &money(&tax.amount));
+    }
+    pages.reserve(55.0);
+    pages.y -= 20.0;
+    pages.left(BOLD, 11.0, LEFT, pages.y, "Invoice total");
+    pages.right(BOLD, 11.0, RIGHT, pages.y, &money(&invoice.total));
+    let terms = format!(
+        "Payment due by {} ({} days). Please quote {}.",
+        invoice.due_date, invoice.payment_days, invoice.invoice_number
+    );
+    pages.left(REGULAR, 9.0, LEFT, pages.y - 25.0, &terms);
+    pages.finish()
+}
+
+#[test]
+fn invoice_prints_frozen_amounts_delivery_dates_and_terms() {
+    let example: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../contracts/examples/sales/invoice-v1.json"
+    ))
+    .unwrap();
+    let invoice = serde_json::from_value(example["invoice"].clone()).unwrap();
+    let profile = super::letterhead_fixture();
+    let pdf = render_invoice(&invoice, Some(&profile));
+    assert_eq!(pdf, render_invoice(&invoice, Some(&profile)));
+    let text = String::from_utf8_lossy(&pdf);
+    for expected in [
+        "INV-00000001",
+        "DN-00000001 dated 2026-12-16",
+        "2027-01-16",
+        "VAT 19 % on 8.14 EUR",
+        "1.55 EUR",
+        "9.69 EUR",
+        &profile.legal_name,
+    ] {
+        assert!(text.contains(expected), "{expected}");
+    }
 }
 
 /// Delivery note columns: right edges of the quantities.
@@ -499,8 +614,14 @@ mod tests {
             json!({"amount": "23.78", "currency": "EUR", "per": {"value": "100", "unit": "EA"}}),
         )
         .unwrap();
-        let screws =
+        let mut screws =
             Product::article("PRT-3028".into(), "Synthetic screw".into(), price, false).unwrap();
+        let version = crate::domain::ArticleVersion {
+            article_id: uuid::Uuid::from_u128(10),
+            version_id: uuid::Uuid::from_u128(11),
+            label: "v1.2".into(),
+        };
+        screws.article_version = Some(version.clone());
         let input: OfferInput = serde_json::from_value(json!({
             "customer_id": "1a6f4c0e-2b1f-4f55-9c64-6a8f6d3c2b10",
             "lines": [{"sku": "PRT-3028", "quantity": {"value": "250", "unit": "EA"}}],
@@ -508,9 +629,21 @@ mod tests {
         .unwrap();
         let offer = Offer::new(&input, one.customer().clone(), &[screws]).unwrap();
         let text = String::from_utf8_lossy(&render(&heading(), &offer, None)).into_owned();
-        for expected in ["(250 EA)", "(23.78)", "(per 100 EA)", "(59.45 EUR)"] {
+        for expected in [
+            "(PRT-3028 v1.2)",
+            "(250 EA)",
+            "(23.78)",
+            "(per 100 EA)",
+            "(59.45 EUR)",
+        ] {
             assert!(text.contains(expected), "{expected}");
         }
+        let saved: Offer = serde_json::from_value(serde_json::to_value(&offer).unwrap()).unwrap();
+        let order = saved.copy_for_order();
+        let changed = order.lines()[0]
+            .with_quantity(erp4us_values::Quantity::parse("300", "EA").unwrap())
+            .unwrap();
+        assert_eq!(changed.article_version, Some(version));
         let text = String::from_utf8_lossy(&render(&heading(), &one, None)).into_owned();
         assert!(!text.contains("(per "), "no basis for a price per one EA");
     }

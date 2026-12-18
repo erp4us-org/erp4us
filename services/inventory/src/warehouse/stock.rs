@@ -14,6 +14,10 @@ use uuid::Uuid;
 
 pub(super) const SCHEMA: i32 = 1;
 
+pub(super) fn located_pieces(row: &Document) -> Result<i32> {
+    Ok(Balance::read(row, true)?.count_state()?.physical)
+}
+
 #[derive(Clone, Copy)]
 struct Balance {
     available: i32,

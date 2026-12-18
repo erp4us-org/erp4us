@@ -1,11 +1,183 @@
 openapi: 3.1.0
 info:
   title: erp4us Sales
-  version: 4.5.0
+  version: 4.13.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
   - AccessToken: []
 paths:
+  /v1/sales/invoices/{id}/xml:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: exportSalesInvoiceXml
+      description: Requires sales.invoice.read. Standalone ZUGFeRD EN 16931 XML alongside the PDF. Prices are net per billed lot. A zero rate denotes zero-rated supply.
+      responses:
+        '200':
+          description: Cross Industry Invoice
+          content:
+            application/xml:
+              schema: {type: string}
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '422': {description: The issued snapshot lacks required details such as the seller VAT ID}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoices/by-number/{number}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: number, in: path, required: true, schema: {type: string, pattern: '^INV-[0-9]{8,19}$'}}
+    get:
+      operationId: findSalesInvoice
+      description: Requires sales.invoice.read. Exact invoice number within the verified organization.
+      responses:
+        '200': { $ref: '#/components/responses/Invoice' }
+        '400': {description: Invalid scope}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoices/{id}/pdf:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: printSalesInvoice
+      description: Requires sales.invoice.read. Prints the issued snapshot and its saved letterhead revision. Documents uses this route for printable sales-invoice mail attachments.
+      responses:
+        '200':
+          description: Invoice PDF
+          content:
+            application/pdf:
+              schema: {type: string, format: binary}
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoices:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+    get:
+      operationId: listSalesInvoices
+      description: Requires sales.invoice.read. Sorted by invoice ID. Overdue means a balance remains after the due date (UTC), including on partially paid invoices.
+      parameters:
+        - {name: after, in: query, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 25}}
+        - {name: unpaid, in: query, description: Only invoices with a balance., schema: {type: boolean, default: false}}
+        - {name: overdue, in: query, description: Only overdue invoices., schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: Invoice balances
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_after]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/InvoiceItem'}}
+                  next_after: {type: [string, 'null'], format: uuid}
+        '400': {description: Invalid scope or query}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '503': {description: Storage unavailable}
+  /v1/sales/invoices/{id}/payments:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: getInvoicePayments
+      description: Requires sales.invoice.read.
+      responses:
+        '200':
+          description: Current balance and payments in recording order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item, payments]
+                properties:
+                  item: {$ref: '#/components/schemas/InvoiceItem'}
+                  payments: {type: array, items: {$ref: '#/components/schemas/Payment'}}
+        '400': {description: Invalid scope or ID}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '503': {description: Storage unavailable}
+    post:
+      operationId: recordInvoicePayment
+      description: Confirm an incoming payment. Requires sales.payment.record and sales.invoice.read.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RecordPayment'}
+      responses:
+        '200':
+          description: Saved receipt including the balance at recording time. An identical retry by the same actor returns this receipt.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Payment'}
+        '400': {description: Invalid scope or request}
+        '401': {description: Missing or invalid bearer token}
+        '403': {description: Missing permission in this scope}
+        '404': {description: No such invoice}
+        '409': {description: 'Payment exceeds balance, command ID reused or balance changed concurrently'}
+        '413': {description: Command body over 16 KiB}
+        '415': {description: Unsupported command media type}
+        '422': {description: Invalid reference or amount or payment date in the future}
+        '503': {description: Storage unavailable}
+  /v1/sales/orders/{id}/invoices:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    post:
+      operationId: issueSalesInvoice
+      description: >-
+        Confirm issuance for whole delivery notes of this order. Requires sales.invoice.issue,
+        sales.order.read and master-data.company-profile.read. Uses the order's prices, discounts
+        and customer payment days unless payment_days is supplied. Include one VAT rate for
+        each distinct delivered line. A new invoice takes its ID from command_id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssueInvoice' }
+      responses:
+        '201': { $ref: '#/components/responses/Invoice' }
+        '200': { $ref: '#/components/responses/Invoice' }
+        '400': { description: 'Invalid scope, ID or command shape' }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing permission in this scope }
+        '404': { description: No such order }
+        '409': { description: Only an identical retry by the same actor succeeds for a used command ID. The order must be confirmed at the expected revision and the deliveries must be unbilled. }
+        '413': { description: Command body over 16 KiB }
+        '415': { description: Unsupported command media type }
+        '422': { description: 'Invalid terms, VAT, amounts or delivery selection' }
+        '503': { description: Storage or company profile unavailable }
+  /v1/sales/invoices/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/Organization'
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/DirectoryUuid'}}
+    get:
+      operationId: getSalesInvoice
+      description: Requires sales.invoice.read.
+      responses:
+        '200': { $ref: '#/components/responses/Invoice' }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing permission in this scope }
+        '404': { description: No such invoice }
+        '503': { description: Storage unavailable }
   /v1/sales/quotations:
     parameters:
       - $ref: '#/components/parameters/Tenant'
@@ -739,7 +911,12 @@ paths:
       tags: [Assistant]
       description: >
         The assistant's typed read tools of this owner that the caller may run in the requested
-        scope (top_customers). An authenticated caller without any of their permissions gets an empty list.
+        scope (top_customers with sales.order.read; open_quotations with sales.quotation.read;
+        open_invoices, overdue_invoices and
+        monthly_revenue with sales.invoice.read). Invoice reads take no arguments. Revenue is
+        the net value of invoices issued this calendar month to date in UTC. An authenticated
+        caller without any of their permissions gets an empty list. open_quotations takes no
+        arguments and lists up to 50 issued, unexpired quotations awaiting a decision, with the full count.
       parameters:
         - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
         - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
@@ -795,6 +972,11 @@ components:
   headers:
     DispatchNoStore: { required: true, schema: { type: string, const: no-store } }
   responses:
+    Invoice:
+      description: Issued invoice as saved, including on an exact replay.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Invoice' }
     DocumentAttachmentAllowed:
       description: This saved record may be linked by the caller. The decision applies only to this request.
       headers:
@@ -840,6 +1022,121 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Dispatch' }
   schemas:
+    InvoiceItem:
+      type: object
+      required: [invoice_id, invoice_number, customer, due_date, total, remaining, status]
+      properties:
+        invoice_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        invoice_number: { type: string }
+        customer: { type: string }
+        due_date: { type: string, format: date }
+        total: { $ref: '#/components/schemas/Money' }
+        remaining: { $ref: '#/components/schemas/Money' }
+        status: { type: string, enum: [open, partly_paid, paid, overdue] }
+    RecordPayment:
+      type: object
+      additionalProperties: false
+      required: [command_id, amount, payment_date, reference]
+      properties:
+        command_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        amount:
+          $ref: '#/components/schemas/Money'
+          properties:
+            amount: { not: { const: '0.00' } }
+        payment_date: { type: string, format: date, description: No later than today in UTC. }
+        reference: { type: string, minLength: 1, maxLength: 140, description: Trimmed text without control characters. }
+    Payment:
+      type: object
+      required: [payment, recorded_by, recorded_at, remaining]
+      properties:
+        payment: { $ref: '#/components/schemas/RecordPayment' }
+        recorded_by: { $ref: '#/components/schemas/DirectoryUuid' }
+        recorded_at: { type: string, format: date-time }
+        remaining: { $ref: '#/components/schemas/Money' }
+    IssueInvoice:
+      type: object
+      additionalProperties: false
+      required: [command_id, expected_revision, shipment_ids, vat_rates]
+      properties:
+        command_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        expected_revision: { type: integer, minimum: 1, maximum: 4294967295 }
+        payment_days: { type: integer, minimum: 0, maximum: 365 }
+        shipment_ids:
+          type: array
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/DirectoryUuid' }
+        vat_rates:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            additionalProperties: false
+            required: [line_id, percent]
+            properties:
+              line_id: { $ref: '#/components/schemas/DirectoryUuid' }
+              percent: { $ref: '#/components/schemas/Percent' }
+    Invoice:
+      type: object
+      required: [id, invoice_number, order_id, order_number, issued_at, issued_by, letterhead_revision, customer, payment_days, due_date, final_invoice, delivery_notes, lines, taxes, net, vat, total]
+      properties:
+        id: { $ref: '#/components/schemas/DirectoryUuid' }
+        invoice_number: { type: string, pattern: '^INV-[0-9]{8,19}$' }
+        order_id: { $ref: '#/components/schemas/DirectoryUuid' }
+        order_number: { type: string }
+        issued_at: { type: string, format: date-time }
+        issued_by: { $ref: '#/components/schemas/DirectoryUuid' }
+        letterhead_revision: { type: [integer, 'null'], minimum: 1 }
+        customer: { $ref: '#/components/schemas/CommercialSnapshot/properties/customer' }
+        payment_days: { type: integer, minimum: 0, maximum: 365 }
+        due_date: { type: string, format: date, description: UTC issue date plus payment days. }
+        final_invoice: { type: boolean, description: All goods on the order have now been billed. }
+        delivery_notes:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [shipment_id, delivery_note_number, shipped_at]
+            properties:
+              shipment_id: { $ref: '#/components/schemas/DirectoryUuid' }
+              delivery_note_number: { type: string }
+              shipped_at: { type: string, format: date-time }
+        lines:
+          description: The difference in cumulative rounded line nets less the incremental order discount, allocated in order line order.
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [line_id, sku, name, quantity, unit_price, discount_percent, order_discount, net, vat_percent]
+            properties:
+              line_id: { $ref: '#/components/schemas/DirectoryUuid' }
+              sku: { type: string }
+              name: { type: string }
+              quantity: { $ref: '#/components/schemas/LineQuantity', properties: { unit: { const: EA } } }
+              unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }
+              discount_percent:
+                oneOf:
+                  - { type: 'null' }
+                  - { $ref: '#/components/schemas/DiscountPercent' }
+              order_discount: { $ref: '#/components/schemas/Money' }
+              net: { $ref: '#/components/schemas/Money' }
+              vat_percent: { $ref: '#/components/schemas/Percent' }
+        taxes:
+          description: VAT rounded once per rate per invoice, half-up.
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [percent, taxable, amount]
+            properties:
+              percent: { $ref: '#/components/schemas/Percent' }
+              taxable: { $ref: '#/components/schemas/Money' }
+              amount: { $ref: '#/components/schemas/Money' }
+        net: { $ref: '#/components/schemas/Money' }
+        vat: { $ref: '#/components/schemas/Money' }
+        total: { $ref: '#/components/schemas/Money' }
     PartialLineInput:
       type: object
       additionalProperties: false
@@ -918,6 +1215,8 @@ components:
     ExpectedQuotationRevision: { type: integer, minimum: 1, maximum: 4294967295 }
     DiscountPercent:
       description: Percent off, canonical decimal text from 0 through 100 with at most two fractional digits, e.g. "2.5". Outside the range is 422.
+      $ref: '#/components/schemas/Percent'
+    Percent:
       type: string
       pattern: '^(?:100|[1-9]?[0-9](?:\.[0-9]?[1-9])?)(?![\s\S])'
     QuotationUnitPrice:
@@ -959,6 +1258,15 @@ components:
         discount_percent:
           description: Document discount on the sum of the line nets.
           $ref: '#/components/schemas/DiscountPercent'
+    OfferedArticleVersion:
+      description: Master Data release when the goods line was priced. Retained on conversion and quantity changes. Absent for services, Manufacturing revisions and older lines.
+      type: object
+      required: [article_id, version_id, label]
+      properties:
+        article_id: { type: string, format: uuid }
+        version_id: { type: string, format: uuid }
+        label: { type: string, pattern: '^v[1-9][0-9]*\.(0|[1-9][0-9]*)$' }
+      example: { article_id: 'bc8d3c28-4953-410f-af87-d06e3cdab042', version_id: 'da79df37-5119-4bf8-a911-bbb2626170e0', label: v1.2 }
     QuotationLine:
       type: object
       required: [id, sku, name, quantity, unit_price, net]
@@ -966,6 +1274,7 @@ components:
         id: { type: string, format: uuid }
         sku: { type: string }
         product_revision: { type: string, description: Absent for a Master Data article sold without a Manufacturing product revision. }
+        article_version: { $ref: '#/components/schemas/OfferedArticleVersion' }
         name: { type: string }
         quantity: { $ref: '#/components/schemas/LineQuantity' }
         unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }
@@ -1390,6 +1699,7 @@ components:
         id: { type: string, format: uuid }
         sku: { type: string }
         product_revision: { type: string, description: Absent for a Master Data article sold without a Manufacturing product revision. }
+        article_version: { $ref: '#/components/schemas/OfferedArticleVersion' }
         name: { type: string }
         quantity: { $ref: '#/components/schemas/LineQuantity' }
         unit_price: { $ref: '#/components/schemas/QuotationUnitPrice' }

@@ -11,8 +11,8 @@ use crate::{
     order_purchasing::{
         Availability, Proposal, UnresolvedPart, availability, document, owners, propose,
         store::{
-            Basis, Change, Failure, LineDate, MAX_PAGE, OtherVersionLine, Printed, PurchaseOrder,
-            Selection, State as OrderState, SupplierConfirmation,
+            Amendment, Attention, Basis, Change, Failure, LineDate, MAX_PAGE, OtherVersionLine,
+            Printed, PurchaseOrder, Selection, State as OrderState, SupplierConfirmation,
         },
     },
     partners,
@@ -62,6 +62,10 @@ pub(super) fn routes() -> Router<Api> {
                 )),
         )
         .route(
+            "/v1/procurement/order-purchase-orders/attention-today",
+            get(attention_today),
+        )
+        .route(
             "/v1/procurement/order-purchase-orders/{id}",
             get(read_order),
         )
@@ -84,8 +88,8 @@ pub(super) fn routes() -> Router<Api> {
         )
 }
 
-/// A confirmation can name a delivery date for each of up to 50 lines.
-const CONFIRMATION_BODY_LIMIT: usize = 8 * 1024;
+/// Up to 50 dates and 50 reviewed quantity and price changes.
+const CONFIRMATION_BODY_LIMIT: usize = 24 * 1024;
 
 impl From<Failure> for StatusCode {
     fn from(error: Failure) -> Self {
@@ -302,6 +306,7 @@ struct ListQuery {
     supplier_id: Option<String>,
     state: Option<OrderState>,
     overdue: Option<bool>,
+    unconfirmed: Option<bool>,
     purchase_order_number: Option<String>,
     after: Option<String>,
     limit: Option<usize>,
@@ -318,6 +323,23 @@ fn purchase_order_number(number: &str) -> bool {
 struct Page {
     items: Vec<PurchaseOrder>,
     next_cursor: Option<Uuid>,
+}
+
+async fn attention_today(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Result<Json<Attention>, StatusCode> {
+    let scope = purchase_identity(&api.auth, &headers, false)?.into();
+    if uri.query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    bounded(
+        &api.operations.clone(),
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move { Ok(Json(api.order_purchases.attention(scope, today()).await?)) },
+    )
+    .await
 }
 
 async fn list(
@@ -342,6 +364,7 @@ async fn list(
         supplier_id: query.supplier_id.as_deref().map(id).transpose()?,
         state: query.state,
         overdue: query.overdue.unwrap_or(false),
+        unconfirmed: query.unconfirmed.unwrap_or(false),
         after: query.after.as_deref().map(id).transpose()?,
         limit,
     };
@@ -446,6 +469,8 @@ struct Confirm {
     supplier_reference: Option<String>,
     #[serde(default)]
     lines: Vec<LineDate>,
+    #[serde(default)]
+    amendments: Vec<Amendment>,
 }
 
 /// A calendar date in its canonical `YYYY-MM-DD` form.
@@ -466,6 +491,7 @@ fn valid_reference(reference: &str) -> bool {
 impl Confirm {
     fn confirmation(self) -> Result<(Uuid, i32, SupplierConfirmation), StatusCode> {
         if self.lines.len() > MAX_LINES
+            || self.amendments.len() > MAX_LINES
             || self
                 .supplier_reference
                 .as_deref()
@@ -484,6 +510,7 @@ impl Confirm {
             SupplierConfirmation {
                 delivery_date: date(&self.delivery_date)?,
                 supplier_reference: self.supplier_reference,
+                amendments: self.amendments,
                 lines,
             },
         ))
@@ -545,7 +572,11 @@ async fn change(
             )
         }
         Kind::Confirm => {
+            let headers = request.headers().clone();
             let command: Confirm = body(&api, request).await?;
+            if !command.amendments.is_empty() {
+                authorize(&api.auth, &headers, ISSUE_PURCHASE_PERMISSION)?;
+            }
             let (command_id, expected_revision, confirmation) = command.confirmation()?;
             (command_id, expected_revision, Change::Confirm(confirmation))
         }
@@ -685,6 +716,8 @@ mod tests {
         };
         assert!(parse("overdue=true&state=issued&limit=5"));
         assert!(parse("state=partly_received&overdue=true"));
+        assert!(parse("state=partly_received&unconfirmed=true&overdue=true"));
+        assert!(!parse("unconfirmed=yes"));
         assert!(parse("state=received"));
         assert!(!parse("state=delivered"));
         assert!(!parse("tenant_id=x"));

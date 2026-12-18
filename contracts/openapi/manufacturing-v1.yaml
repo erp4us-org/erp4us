@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Manufacturing planning
-  version: 1.4.0
+  version: 1.6.0
   description: Gross planning against a stored, revisioned manufacturing structure, plus proposed synthetic run release and measurement contracts, plus revision-aware BOM authoring, multi-level explosion and where-used navigation (additive in 1.1.0). Manufacturing does not post stock.
 security:
   - AccessToken: []
@@ -173,6 +173,7 @@ paths:
                       type: object
                       required: [sku, name, pieces, unit]
                       properties:
+                        requirement: { $ref: '#/components/schemas/VersionRequirement' }
                         sku: { type: string }
                         name: { type: string }
                         pieces: { type: string, pattern: '^[1-9][0-9]*$' }
@@ -756,10 +757,19 @@ components:
     BomRevisionCode:
       $ref: '#/components/schemas/RunRevision'
       not: { enum: ['.', '..'] }
+    VersionRequirement:
+      type: object
+      additionalProperties: false
+      required: [version_id]
+      description: An article release, independent of the assembly revision. Compatible accepts any minor of that major, at_least the named minor or later in that major, exact only this release.
+      properties:
+        kind: { enum: [compatible, at_least, exact], default: compatible }
+        version_id: { type: string, format: uuid }
     BomComponentPin:
       type: object
       required: [sku, pieces]
       properties:
+        requirement: { $ref: '#/components/schemas/VersionRequirement' }
         sku: { $ref: '#/components/schemas/ArticleSku' }
         revision:
           oneOf:
@@ -900,6 +910,7 @@ components:
       type: object
       required: [sku, name, pieces, revision, children]
       properties:
+        requirement: { $ref: '#/components/schemas/VersionRequirement' }
         sku: { type: string }
         name: { type: string }
         pieces: { type: string, pattern: '^[1-9][0-9]*$' }
@@ -948,6 +959,7 @@ components:
       type: object
       required: [position, sku, name, pieces, unit, kind]
       properties:
+        requirement: { $ref: '#/components/schemas/VersionRequirement' }
         position: { type: integer }
         sku: { $ref: '#/components/schemas/ArticleSku' }
         name: { type: string }
@@ -961,6 +973,10 @@ components:
             lifecycle: { type: string, enum: [draft, active, phase_out, obsolete, blocked] }
             new_document_use: { type: string, enum: [allowed, discouraged, denied] }
             replacement_count: { type: integer }
+            matching_version_ids:
+              type: array
+              description: Released versions satisfying this line, oldest first, with include=article-status.
+              items: { type: string, format: uuid }
     StructureIssue:
       type: object
       required: [severity, code, detail]
@@ -1005,6 +1021,7 @@ components:
       additionalProperties: false
       required: [expected_version, pieces]
       properties:
+        requirement: { $ref: '#/components/schemas/VersionRequirement', description: When omitted preserve the requirement of an existing line. A new line defaults to compatible with the current release. }
         expected_version: { type: integer, minimum: 1 }
         pieces: { type: integer, minimum: 1, maximum: 1000000 }
         revision: { $ref: '#/components/schemas/BomRevisionCode' }
@@ -1054,6 +1071,7 @@ components:
       type: object
       required: [sku, name, quantity, unit]
       properties:
+        requirement: { $ref: '#/components/schemas/VersionRequirement' }
         sku: { type: string }
         name: { type: string }
         revision: { type: string }
@@ -1063,6 +1081,7 @@ components:
       type: object
       required: [sku, name, kind, level, path, pieces_per_parent, quantity, unit, children]
       properties:
+        requirement: { $ref: '#/components/schemas/VersionRequirement' }
         sku: { type: string }
         name: { type: string }
         revision: { type: string }
