@@ -229,6 +229,22 @@ def plan(data, stock):
         "missing": spares[9],
         "abroad": abroad[0],
     }
+    # The structure (demo_structure.py): bought parts of the machine's bill of materials, by family,
+    # and the parts whose lifecycle changes: a valve phased out for its successor, a blocked part.
+    def family(*names, skip=0):
+        found = [sku for sku in parts[22:] if any(data_names[sku].startswith(name) for name in names)]
+        if len(found) <= skip:
+            raise HistoryError(f"the profile has no {names[0]} for the bill of materials")
+        return found[skip]
+    data_names = {a["sku"]: a["name"] for a in data["articles"]}
+    valves = ("Solenoid valve", "Magnetventil")
+    result["lifecycle"] = [family(*valves), family(*valves, skip=1), family("Contactor", "Schütz")]
+    result["bom_parts"] = [
+        family("Servo motor", "Servoantrieb"), family("Servo drive", "Servoregler"),
+        family("Planetary gearbox", "Planetengetriebe"), family("Coupling", "Kupplung"),
+        family("Inductive sensor", "Induktiver Näherungsschalter"), result["lifecycle"][0],
+        family("PLC CPU", "SPS-Zentralbaugruppe"), family("Aluminium profile", "Aluminium-Strebenprofil"),
+        family("Protective fence panel", "Schutzzaun-Element"), family("Leveling foot", "Stellfuß")]
     # Enough stock for the orders, some for the bins and the versions, little below the minimum.
     extra = {sku: 30 for sku in result["order_spares"]}
     extra.update({sku: 400 for sku in result["order_parts"]})
@@ -242,6 +258,8 @@ def plan(data, stock):
 
 class History:
     def __init__(self, clients, data, partner_ids, today=None, profile="machine-builder", language="en"):
+        self.language = language
+        self.manufacturing = clients.get("manufacturing")
         self.master, self.sales = clients["master"], clients["sales"]
         self.inventory, self.procurement = clients["inventory"], clients["procurement"]
         self.documents = clients.get("documents")
@@ -774,11 +792,22 @@ class History:
         started = time.monotonic()
         self.master_data(roles)
         self.stock_versions()
+        # The structure is an extra like the supplier invoices below.
+        try:
+            import demo_structure
+            demo_structure.Structure(self, self.language, self.manufacturing).run(roles)
+        except Exception as error:  # noqa: BLE001 - reported in the summary
+            self.counts["structure_error"] = str(error)[:300]
         self.bins(placed)
         self.price_history(roles)
         self.purchase_states(roles)
         orders = self.sales_history(roles)
         self.release_version(roles["machines"][0], self.text["machine_version"])
+        try:
+            import demo_structure
+            demo_structure.Structure(self, self.language).spare_only(roles["machines"][0])
+        except Exception as error:  # noqa: BLE001 - reported in the summary
+            self.counts["spare_only_error"] = str(error)[:300]
         self.change_sales_prices([roles["order_spares"][0], roles["order_spares"][1], roles["order_parts"][0],
                                   roles["machines"][0], roles["machines"][1]])
         # Extras: a company without the permission, or an owner that refuses one, still gets the rest.
