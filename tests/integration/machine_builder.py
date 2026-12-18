@@ -503,6 +503,13 @@ def main():
     assert sales(payments, payment)[2] == receipt
     status, _, ledger = sales(payments)
     assert status == 200 and ledger["item"]["status"] == "paid" and ledger["payments"] == [receipt]
+    assert ledger["item"]["order_id"] == order["id"], ledger
+    status, _, read = sales(f"{ORDERS}/{order['id']}")
+    assert status == 200 and read["billed_shipment_ids"] == [first_id, second_id], read
+    assert [(i["invoice_id"], i["status"]) for i in read["invoices"]] == [(invoice["id"], "paid")], read
+    status, _, counted = sales("/v1/sales/invoices?paid=true&count_only=true")
+    assert status == 200 and counted["items"] == [] and counted["count"] >= 1, counted
+    assert sales("/v1/sales/invoices?paid=true&unpaid=true")[0] == 400
     spare_version = next(line["article_version"] for line in spare_po["lines"] if line["sku"] == SPARE)
     service_history(record, component, {"article_id": spare_version["article_id"],
                                         "version_id": spare_version["version_id"], "quantity": each(1)})

@@ -3,7 +3,8 @@
 //! optional minimum stock that Procurement proposes to reorder below. The preferred supplier
 //! may carry the supplier's own article number; it is a plain text, so the same number at two
 //! suppliers never collides. A serial-numbered article ships only with one serial number per
-//! unit; Inventory records the numbers at shipment.
+//! unit; Inventory records the numbers at shipment. The VAT rate (19, 7 or 0 percent; absent
+//! means 19) is the default rate on the article's invoice lines.
 //!
 //! The facts live inside the Article document, so one revision-checked write changes
 //! them together with the Article revision. Articles without them read as before.
@@ -23,7 +24,7 @@ use axum::{
     routing::post,
 };
 use erp4us_identity::Auth;
-use erp4us_values::{Quantity, UnitPrice};
+use erp4us_values::{Decimal, Quantity, UnitPrice};
 use mongodb::bson::{doc, to_bson};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -98,6 +99,14 @@ pub(crate) struct Facts {
     /// Each unit ships with its own serial number.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) serial_numbered: bool,
+    /// The VAT rate invoices default to for this article; absent means the standard 19%.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vat_percent: Option<Decimal>,
+}
+
+/// German VAT: the standard (19), reduced (7) or zero rate, in whole percent.
+pub(crate) fn valid_vat_percent(percent: &Decimal) -> bool {
+    percent.scale() == 0 && matches!(percent.units(), 0 | 7 | 19)
 }
 
 /// A minimum stock in whole pieces, from 1 to 1,000,000 EA.
@@ -155,6 +164,13 @@ impl Facts {
             }
         }
         if self
+            .vat_percent
+            .as_ref()
+            .is_some_and(|percent| !valid_vat_percent(percent))
+        {
+            return Err("VAT rate must be 19, 7 or 0 percent");
+        }
+        if self
             .minimum_stock
             .as_ref()
             .is_some_and(|minimum| !valid_minimum_stock(minimum))
@@ -197,12 +213,15 @@ struct SetCommercial {
     /// Absent keeps the stored flag, like `minimum_stock`.
     #[serde(default)]
     serial_numbered: Option<bool>,
+    /// Absent keeps the stored rate; `null` resets it to the standard rate.
+    #[serde(default, deserialize_with = "present")]
+    vat_percent: Option<Option<Decimal>>,
 }
 
-fn present<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     input: D,
-) -> Result<Option<Option<Quantity>>, D::Error> {
-    Option::<Quantity>::deserialize(input).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(input).map(Some)
 }
 
 async fn set(
@@ -224,7 +243,10 @@ async fn set(
             "Invalid expected revision",
         );
     }
-    let stored = if command.minimum_stock.is_none() || command.serial_numbered.is_none() {
+    let stored = if command.minimum_stock.is_none()
+        || command.serial_numbered.is_none()
+        || command.vat_percent.is_none()
+    {
         match store.get(scope, id).await {
             Ok(Some(article)) => article.commercial.map(|commercial| commercial.facts),
             Ok(None) => return problem(StatusCode::NOT_FOUND, "Article not found"),
@@ -246,6 +268,9 @@ async fn set(
         serial_numbered: command
             .serial_numbered
             .unwrap_or_else(|| stored.as_ref().is_some_and(|stored| stored.serial_numbered)),
+        vat_percent: command
+            .vat_percent
+            .unwrap_or_else(|| stored.as_ref().and_then(|stored| stored.vat_percent)),
     };
     if let Err(detail) = facts.validate() {
         return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
@@ -365,6 +390,26 @@ mod tests {
         ] {
             assert!(facts(invalid.clone()).validate().is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn a_vat_rate_is_19_7_or_0_percent() {
+        let rate =
+            |percent: &str| facts(json!({"kind": "spare_part", "vat_percent": percent})).validate();
+        for valid in ["19", "7", "0"] {
+            assert_eq!(rate(valid), Ok(()), "{valid}");
+        }
+        for wrong in ["16", "7.5", "100"] {
+            assert!(rate(wrong).is_err(), "{wrong}");
+        }
+        let standard = facts(json!({"kind": "machine"}));
+        assert_eq!(standard.vat_percent, None);
+        assert!(
+            serde_json::to_value(&standard)
+                .unwrap()
+                .get("vat_percent")
+                .is_none()
+        );
     }
 
     #[test]

@@ -109,6 +109,7 @@ impl Patch {
                 .minimum_stock
                 .over(stored.and_then(|stored| stored.minimum_stock.as_ref())),
             serial_numbered: stored.is_some_and(|stored| stored.serial_numbered),
+            vat_percent: stored.and_then(|stored| stored.vat_percent),
         };
         facts.validate().map_err(str::to_owned)?;
         Ok(Some(facts))
