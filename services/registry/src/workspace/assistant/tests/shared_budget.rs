@@ -2,8 +2,8 @@
 //! the assistant draw on the same monthly cap, and no route runs unbudgeted.
 use super::*;
 
-// Worst case of one fast call at the metered test price: 2048 input and 128 output tokens.
-const FAST_WORST: u64 = 2048 + 2 * 128;
+// Worst case of one fast call at the metered test price: 2048 input and 256 output tokens.
+const FAST_WORST: u64 = 2048 + 2 * 256;
 const LEGACY_QUESTION: &str = "Could you pull up SKU NM-1000 for me?";
 
 fn fast_reply(usage: Option<(u32, u32)>) -> Reply {

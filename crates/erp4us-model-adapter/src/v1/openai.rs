@@ -22,7 +22,7 @@ use super::{
     ProviderResponse, TokenUsage,
 };
 
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 

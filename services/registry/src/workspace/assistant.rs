@@ -158,18 +158,22 @@ pub(in crate::workspace) fn may_prepare(granted: &[Catalog], owners: &Owners) ->
 }
 
 const WINDOW: Duration = Duration::from_secs(60);
-const MAX_ANSWER_BYTES: usize = 2000;
-/// A token is at least one byte, so input bytes bound input tokens up to template overhead.
+const MAX_ANSWER_BYTES: usize = 4000;
+/// Chat template overhead of one call, in tokens.
 const TEMPLATE_TOKENS: u32 = 64;
+/// Input bytes allowed per declared input token: 5/2, below the roughly three bytes a token
+/// of this JSON holds, as a safety margin.
+const BYTES_PER_TOKEN_NUMERATOR: usize = 5;
+const BYTES_PER_TOKEN_DENOMINATOR: usize = 2;
 
 fn default_model_calls() -> u8 {
     6
 }
 fn default_tool_calls() -> u8 {
-    4
+    5
 }
 fn default_deadline_ms() -> u64 {
-    25_000
+    60_000
 }
 fn default_request_tokens() -> u32 {
     65_536
@@ -183,11 +187,8 @@ fn default_concurrent() -> u32 {
 fn default_per_minute() -> u16 {
     30
 }
-fn default_input_bytes() -> usize {
-    32 * 1024
-}
 fn default_output_tokens() -> u32 {
-    512
+    1536
 }
 
 /// Operator limits. Every value has a hard ceiling so a typo cannot lift a bound.
@@ -208,8 +209,10 @@ pub(super) struct Limits {
     max_concurrent: u32,
     #[serde(default = "default_per_minute")]
     model_calls_per_minute: u16,
-    #[serde(default = "default_input_bytes")]
-    max_input_bytes: usize,
+    /// An optional extra cap on prompt bytes. Without it the lane's configured input
+    /// tokens alone bound the prompt.
+    #[serde(default)]
+    max_input_bytes: Option<usize>,
     #[serde(default = "default_output_tokens")]
     max_output_tokens: u32,
 }
@@ -224,7 +227,7 @@ impl Default for Limits {
             session_token_limit: default_session_tokens(),
             max_concurrent: default_concurrent(),
             model_calls_per_minute: default_per_minute(),
-            max_input_bytes: default_input_bytes(),
+            max_input_bytes: None,
             max_output_tokens: default_output_tokens(),
         }
     }
@@ -239,7 +242,9 @@ impl Limits {
             && (1..=4_194_304).contains(&self.session_token_limit)
             && (1..=16).contains(&self.max_concurrent)
             && (1..=600).contains(&self.model_calls_per_minute)
-            && (2048..=48 * 1024).contains(&self.max_input_bytes)
+            && self
+                .max_input_bytes
+                .is_none_or(|bytes| (2048..=1024 * 1024).contains(&bytes))
             && (16..=4096).contains(&self.max_output_tokens)
     }
 }
@@ -258,13 +263,15 @@ impl<P> Lane<P> {
         max_input_tokens: u32,
         cost: Cost,
     ) -> Option<Self> {
-        // Metered input is bounded by bytes, so the prompt must fit the token ceiling.
-        let max_input_bytes = if cost.is_metered() {
-            let bound = usize::try_from(max_input_tokens.checked_sub(TEMPLATE_TOKENS)?).ok()?;
-            limits.max_input_bytes.min(bound)
-        } else {
-            limits.max_input_bytes
-        };
+        // The prompt must fit the provider's configured context: its input tokens, less the
+        // template, as an estimate of 2.5 bytes per token (a token of this JSON and text
+        // holds about three). The configured tokens decide; a byte cap applies only when the
+        // operator sets one.
+        let bound = usize::try_from(max_input_tokens.checked_sub(TEMPLATE_TOKENS)?)
+            .ok()?
+            .saturating_mul(BYTES_PER_TOKEN_NUMERATOR)
+            / BYTES_PER_TOKEN_DENOMINATOR;
+        let max_input_bytes = limits.max_input_bytes.map_or(bound, |cap| cap.min(bound));
         (max_input_bytes >= 2048).then(|| Self {
             adapter: ModelAdapter::Enabled(provider),
             budget: CallBudget {
@@ -1047,7 +1054,11 @@ impl<P: ModelProvider> Assistant<P> {
         // other route, after the adapter's local checks and before the provider is contacted.
         let worst = lane
             .cost
-            .charge(lane.budget.max_input_tokens, lane.budget.max_output_tokens)
+            .charge(
+                u32::try_from(tokens - u64::from(lane.budget.max_output_tokens))
+                    .unwrap_or(u32::MAX),
+                lane.budget.max_output_tokens,
+            )
             .unwrap_or(u64::MAX);
         usage.request_tokens += tokens;
         usage.model_calls += 1;

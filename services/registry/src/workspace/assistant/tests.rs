@@ -49,8 +49,9 @@ const ALL: [&str; 5] = [
     "inventory.material-plan.read",
     "manufacturing.plan.read",
 ];
-// Worst case of one call at the metered test price: 4096 input and 512 output tokens.
-const WORST: u64 = 4096 + 2 * 512;
+// One call's reservation at the metered test price: every prompt here is longer than the
+// 1024 input tokens metered setups declare, so it reserves all of them, and 512 output tokens.
+const WORST: u64 = 1024 + 2 * 512;
 
 fn metered_cost() -> Value {
     json!({"metered": {
@@ -135,6 +136,7 @@ impl Setup {
     fn metered(mut self, monthly: u64, ledger: &Path) -> Self {
         self.cost = metered_cost();
         self.monthly = monthly;
+        self.max_input_tokens = 1024;
         self.ledger = Some(ledger.join("ledger.json"));
         self
     }
@@ -191,7 +193,12 @@ impl Setup {
             model["budget"] = budget;
         }
         if self.assistant {
-            model["assistant"] = json!({"limits": self.limits});
+            // The budget figures here assume 512 output tokens per call.
+            let mut limits = self.limits.clone();
+            if limits.get("max_output_tokens").is_none() {
+                limits["max_output_tokens"] = json!(512);
+            }
+            model["assistant"] = json!({"limits": limits});
         }
         model
     }
@@ -1011,7 +1018,7 @@ async fn scope_and_actor_identifiers_in_owner_data_reach_neither_the_model_nor_t
 async fn a_prompt_the_adapter_would_reject_locally_consumes_no_budget() {
     let directory = temp();
     let mut setup = Setup::new().metered(3136 + 340 * 5, &directory);
-    setup.max_input_tokens = 2112;
+    setup.max_input_tokens = 904;
     let long = "m".repeat(200);
     let matches: Vec<_> = (0..10)
         .map(|index| {
@@ -1040,6 +1047,19 @@ async fn a_prompt_the_adapter_would_reject_locally_consumes_no_budget() {
         assert_eq!(reason(&gateway.ask(QUESTION).await.1), "assistant_limit");
     }
     assert_eq!(model.count(), 5);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn a_large_context_reserves_only_what_the_call_can_use() {
+    let directory = temp();
+    // Far below one call over the whole 100,000-token context, enough for this prompt.
+    let mut setup = Setup::new().metered(20_000, &directory);
+    setup.max_input_tokens = 100_000;
+    let model = scripted(vec![unsupported(Some((900, 10)))]).await;
+    let gateway = Gateway::start(&setup, Some(&model), &default_owner().await).await;
+    assert_eq!(reason(&gateway.ask(QUESTION).await.1), "unsupported");
+    assert_eq!(model.count(), 1);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1270,9 +1290,9 @@ fn operator_budget_configuration_fails_closed() {
             Some(Err(ConfigError::InvalidLimits))
         );
     }
-    // A metered prompt must be bounded by bytes below the token ceiling.
+    // A context too small for a 2 KiB prompt is refused.
     let mut small = metered(5_000_000, Setup::new());
-    small.max_input_tokens = 2000;
+    small.max_input_tokens = 800;
     assert_eq!(build(&small), Some(Err(ConfigError::InvalidLimits)));
 
     // Without an assistant section the capability is simply off.
