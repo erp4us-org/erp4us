@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: erp4us Inventory
-  version: 1.18.0
+  version: 1.19.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
   - AccessToken: []
@@ -1361,6 +1361,34 @@ paths:
         '404': { description: No such import in the authorized scope }
         '409': { description: The company has no warehouse }
         '503': { description: Inventory storage unavailable; applying again continues }
+  /v1/inventory/instances:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: findDeliveredInstances
+      description: >
+        Requires inventory.instance.read. Delivered units with exactly this serial number,
+        newest delivery first, at most 50. Version, article and customer are omitted where
+        the delivery recorded no evidence for them.
+      parameters:
+        - { in: query, name: serial_number, required: true, schema: { $ref: '#/components/schemas/SerialNumber' } }
+        - { in: query, name: sku, schema: { $ref: '#/components/schemas/ReceiptSku' } }
+      responses:
+        '200':
+          description: Matching delivered units; empty when none.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items]
+                properties:
+                  items: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/DeliveredInstance' } }
+        '400': { description: 'Invalid scope or query' }
+        '401': { description: Authentication required }
+        '403': { description: Missing read permission }
+        '503': { description: Storage unavailable }
   /v1/inventory/instances/{instance_id}/changes:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
@@ -2660,6 +2688,22 @@ components:
       required: [serial_number]
       properties:
         serial_number: { $ref: '#/components/schemas/SerialNumber' }
+        instance_id: { $ref: '#/components/schemas/CanonicalId', description: The delivered unit; absent for units shipped before delivery records. }
+    DeliveredInstance:
+      type: object
+      additionalProperties: false
+      required: [instance_id, serial_number, sku, shipment_id, sales_order_id, shipped_at]
+      properties:
+        instance_id: { $ref: '#/components/schemas/CanonicalId' }
+        serial_number: { $ref: '#/components/schemas/SerialNumber' }
+        sku: { $ref: '#/components/schemas/ReceiptSku' }
+        article_id: { $ref: '#/components/schemas/CanonicalId' }
+        version_id: { $ref: '#/components/schemas/CanonicalId' }
+        version: { type: string, description: Shipped version label, for example v1.1. }
+        shipment_id: { $ref: '#/components/schemas/CanonicalId' }
+        sales_order_id: { $ref: '#/components/schemas/CanonicalId' }
+        customer_id: { $ref: '#/components/schemas/CanonicalId' }
+        shipped_at: { type: string, format: date-time }
     DeliveryNoteNumber: { type: string, pattern: '^DN-[0-9]{8}$' }
     Shipment:
       type: object

@@ -29,7 +29,7 @@ const BODY_LIMIT: usize = 64 * 1024;
 const DB_TIME: Duration = Duration::from_secs(8);
 
 pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
-    super::changes::routes(router).route(
+    super::instances::routes(super::changes::routes(router)).route(
         "/v1/inventory/sales-orders/{order_id}/shipments",
         get(read_order)
             .post(ship)
@@ -102,6 +102,9 @@ struct PickView {
 #[derive(Debug, PartialEq, Serialize)]
 struct SerialView {
     serial_number: String,
+    /// The delivered unit; absent for units shipped before delivery records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_id: Option<String>,
 }
 
 /// A recorded shipment: its delivery note number and what left per line.
@@ -118,6 +121,26 @@ pub(crate) struct ShipmentView {
 }
 
 impl ShipmentView {
+    /// Names the delivered unit of each shipped serial number.
+    pub(super) async fn with_instances(
+        mut self,
+        db: &mongodb::Database,
+        scope: erp4us_identity::Scope,
+    ) -> mongodb::error::Result<Self> {
+        if self.lines.iter().all(|line| line.serials.is_empty()) {
+            return Ok(self);
+        }
+        let ids = super::instances::of_shipment(db, scope, &self.shipment_id.to_string()).await?;
+        for line in &mut self.lines {
+            for serial in &mut line.serials {
+                serial.instance_id = ids
+                    .get(&(line.sku.clone(), serial.serial_number.clone()))
+                    .cloned();
+            }
+        }
+        Ok(self)
+    }
+
     pub(super) fn of(shipment: &Shipment) -> Option<Self> {
         Some(Self {
             shipment_id: shipment.key.shipment_id,
@@ -152,6 +175,7 @@ impl ShipmentView {
                             .iter()
                             .map(|serial| SerialView {
                                 serial_number: serial.serial_number.clone(),
+                                instance_id: None,
                             })
                             .collect(),
                     })
@@ -354,7 +378,12 @@ async fn read_order(
     let db = &state.db;
     let (rows, recorded) = bounded(async {
         let rows = super::order_rows(db, scope.tenant, scope.organization, order_id, None).await?;
-        let recorded = super::of_order(db, scope, order_id).await?;
+        let mut recorded = Vec::new();
+        for shipment in super::of_order(db, scope, order_id).await? {
+            let view =
+                ShipmentView::of(&shipment).ok_or_else(|| super::reject(Rejected::Inconsistent))?;
+            recorded.push(view.with_instances(db, scope).await?);
+        }
         Ok((rows, recorded))
     })
     .await?;
@@ -383,15 +412,10 @@ async fn read_order(
         .map(|line| line_view(line, &serial_numbered))
         .collect::<Option<Vec<_>>>()
         .ok_or(broken)?;
-    let shipments = recorded
-        .iter()
-        .map(ShipmentView::of)
-        .collect::<Option<Vec<_>>>()
-        .ok_or(broken)?;
     Ok(Json(OrderShipments {
         sales_order_id: order_id,
         lines,
-        shipments,
+        shipments: recorded,
     }))
 }
 
