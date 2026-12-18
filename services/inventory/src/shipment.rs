@@ -354,7 +354,10 @@ pub(crate) async fn ship(db: &Database, command: &Command) -> Result<(http::Ship
             ship_once(session, db, command).boxed()
         })
         .await?;
-    let view = http::ShipmentView::of(&shipment).ok_or_else(|| reject(Rejected::Inconsistent))?;
+    let view = http::ShipmentView::of(&shipment)
+        .ok_or_else(|| reject(Rejected::Inconsistent))?
+        .with_instances(db, command.scope)
+        .await?;
     Ok((view, created))
 }
 

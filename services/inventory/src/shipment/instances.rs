@@ -2,6 +2,13 @@
 //! still prevents shipping a number again, including numbers claimed before versioning.
 use super::components::Component;
 use super::{ArticleVersion, Command, Pick, Rejected, SERIAL_NUMBERS, ShippedQuantity, reject};
+use crate::query::{Inventory, authorize};
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
 use erp4us_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table};
 use erp4us_identity::Scope;
 use mongodb::{
@@ -12,7 +19,10 @@ use mongodb::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
+
+const READ: &str = "inventory.instance.read";
 
 pub(super) async fn indexes(db: &Database) -> Result<()> {
     let by = |field: &str| {
@@ -176,12 +186,27 @@ pub(crate) async fn search(
     spec: &Spec,
     args: Map<String, Value>,
 ) -> Result<Table> {
+    let (mut rows, total) = find(db, scope, &args).await?;
+    for row in &mut rows {
+        row.remove("sales_order_id");
+    }
+    Ok(Table::new(spec, args, rows, total))
+}
+
+/// Delivered units matching the tool arguments, newest first, with the total match count.
+/// Rows omit customer and version where the delivery recorded no evidence.
+async fn find(
+    db: &Database,
+    scope: Scope,
+    args: &Map<String, Value>,
+) -> Result<(Vec<Map<String, Value>>, u64)> {
     let mut filter = doc! {
         "_id.tenantId": scope.tenant.to_string(), "_id.organizationId": scope.organization.to_string(),
         "instanceId": {"$exists": true},
     };
     for (param, field) in [
         ("serial_number", "_id.serialNumber"),
+        ("sku", "_id.sku"),
         ("instance_id", "instanceId"),
         ("customer_id", "customerId"),
         ("version_id", "articleVersion.versionId"),
@@ -244,6 +269,7 @@ pub(crate) async fn search(
             ("sku".into(), instance.key.sku.into()),
             ("instance_id".into(), instance.instance_id.into()),
             ("shipment_id".into(), instance.shipment_id.into()),
+            ("sales_order_id".into(), instance.sales_order_id.into()),
             (
                 "shipped_at".into(),
                 instance
@@ -263,5 +289,89 @@ pub(crate) async fn search(
         }
         rows.push(row);
     }
-    Ok(Table::new(spec, args, rows, total))
+    Ok((rows, total))
+}
+
+/// The delivered unit of each serial number a shipment recorded, keyed by SKU and serial number.
+/// Units shipped before delivery records have none.
+pub(super) async fn of_shipment(
+    db: &Database,
+    scope: Scope,
+    shipment_id: &str,
+) -> Result<HashMap<(String, String), String>> {
+    let mut cursor = db
+        .collection::<Instance>(SERIAL_NUMBERS)
+        .find(doc! {
+            "_id.tenantId": scope.tenant.to_string(),
+            "_id.organizationId": scope.organization.to_string(),
+            "shipmentId": shipment_id,
+            "instanceId": {"$exists": true},
+        })
+        .projection(doc! {"_id": 1, "instanceId": 1})
+        .await?;
+    let mut ids = HashMap::new();
+    while cursor.advance().await? {
+        let unit = cursor.current();
+        let key = unit.get_document("_id").map_err(Error::custom)?;
+        ids.insert(
+            (
+                key.get_str("sku").map_err(Error::custom)?.to_owned(),
+                key.get_str("serialNumber")
+                    .map_err(Error::custom)?
+                    .to_owned(),
+            ),
+            unit.get_str("instanceId")
+                .map_err(Error::custom)?
+                .to_owned(),
+        );
+    }
+    Ok(ids)
+}
+
+pub(super) fn routes(router: Router<Inventory>) -> Router<Inventory> {
+    router.route("/v1/inventory/instances", get(lookup))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    serial_number: String,
+    #[serde(default)]
+    sku: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Found {
+    items: Vec<Map<String, Value>>,
+}
+
+/// Delivered units with exactly this serial number, optionally of one SKU.
+async fn lookup(
+    State(state): State<Inventory>,
+    headers: HeaderMap,
+    Query(query): Query<Lookup>,
+) -> std::result::Result<Json<Found>, StatusCode> {
+    let scope = authorize(&state.auth, &headers, READ)?;
+    let serial = super::serial_number(&query.serial_number)
+        .filter(|serial| *serial == query.serial_number)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let mut args = Map::from_iter([
+        ("serial_number".into(), serial.into()),
+        ("limit".into(), 50.into()),
+    ]);
+    if let Some(sku) = query.sku {
+        let valid = (1..=32).contains(&sku.len())
+            && sku
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        args.insert("sku".into(), sku.into());
+    }
+    let (items, _) = tokio::time::timeout(Duration::from_secs(8), find(&state.db, scope, &args))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(Found { items }))
 }
