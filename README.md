@@ -34,4 +34,5 @@ cargo test --workspace --locked
 See [AGENTS.md](AGENTS.md) for the rules and checks, [docs/architecture.md](docs/architecture.md)
 for the service boundaries and [`contracts/`](contracts) for the APIs and events.
 
-See [Contributing](CONTRIBUTING.md), the [roadmap](ROADMAP.md) and [license](LICENSE).
+See [Contributing](CONTRIBUTING.md) and the [roadmap](ROADMAP.md). Licensed under
+[Apache-2.0](LICENSE): free to use and self-host, also for businesses, with no paid enterprise edition.

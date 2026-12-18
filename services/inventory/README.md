@@ -2,6 +2,8 @@
 
 Owns stock, movements, reservations, receipts and shipments. Receiving against a purchase
 order can fill waiting reservations. Shipment uses reserved stock and records required serial numbers.
+Each shipped unit keeps the versions and parts it was delivered with; later service changes
+are appended to its history.
 
 From the repository root:
 

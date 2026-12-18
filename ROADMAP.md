@@ -10,7 +10,7 @@ mostly by talking to the assistant:
 
 | Step | What the user can do | State | Issues |
 |---|---|---|---|
-| 0. Foundation | Exact quantities and money, consistent errors and service boundaries | in progress | [#633](https://github.com/erp4us-org/erp4us/issues/633) |
+| 0. Foundation | Exact quantities and money, consistent errors and service boundaries | in progress | [#633](https://github.com/erp4us-org/erp4us/issues/633) [#634](https://github.com/erp4us-org/erp4us/issues/634) |
 | 1. Master data | Customers, suppliers, articles with unit and price, sold from Master Data | done | [#636](https://github.com/erp4us-org/erp4us/issues/636) [#671](https://github.com/erp4us-org/erp4us/issues/671) |
 | 2. Quotation | Quotation with several lines, price basis per N units | done | [#637](https://github.com/erp4us-org/erp4us/issues/637) [#673](https://github.com/erp4us-org/erp4us/issues/673) |
 | 3. Order | Convert the quotation into an order and confirm it | done | [#638](https://github.com/erp4us-org/erp4us/issues/638) |
@@ -25,8 +25,11 @@ See [Using erp4us](https://erp4us-org.github.io/docs/using-erp4us/) for current 
 
 ### Remaining work
 
-- Supplier confirmations and proposals from incoming mail ([#652](https://github.com/erp4us-org/erp4us/issues/652), [#661](https://github.com/erp4us-org/erp4us/issues/661)).
-- Document answers and coverage without a language model ([#675](https://github.com/erp4us-org/erp4us/issues/675), [#690](https://github.com/erp4us-org/erp4us/issues/690)).
+- Invoices for delivered orders and incoming payments ([#768](https://github.com/erp4us-org/erp4us/issues/768)).
+- Article versions through purchasing, stock and shipped units ([#753](https://github.com/erp4us-org/erp4us/issues/753)).
+- Supplier order confirmations by mail and proposals from incoming mail ([#689](https://github.com/erp4us-org/erp4us/issues/689), [#652](https://github.com/erp4us-org/erp4us/issues/652)).
+- Company profile changes prepared by the assistant ([#696](https://github.com/erp4us-org/erp4us/issues/696)).
+- Every Goal 1 action without a language model ([#690](https://github.com/erp4us-org/erp4us/issues/690)).
 
 The reference scenario for the whole goal is the end-to-end test
 [tests/integration/machine_builder.py](tests/integration/machine_builder.py).
