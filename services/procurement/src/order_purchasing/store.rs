@@ -34,6 +34,8 @@ const COMMANDS: &str = "order_purchase_commands";
 const SCHEMA_VERSION: i32 = 1;
 pub(crate) const MAX_PAGE: usize = 50;
 
+pub(crate) mod timeline;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Failure {
     Invalid,
@@ -1765,6 +1767,46 @@ mod tests {
         let json = serde_json::to_value(&order).unwrap();
         assert!(
             json.get("supplier_address").is_none() && json.get("letterhead_revision").is_none()
+        );
+    }
+
+    #[test]
+    fn a_later_supplier_date_shows_as_a_warning_in_the_purchase_order_timeline() {
+        let mut order = record(State::Issued);
+        order.confirmed = Some(Confirmed {
+            amendments: Vec::new(),
+            delivery_date: "2027-01-10".into(),
+            supplier_reference: Some("AB-77".into()),
+            lines: Vec::new(),
+            confirmed_at: DateTime::from_millis(3000),
+            actor_id: Uuid::from_u128(8),
+            actor_name: None,
+            command_id: Uuid::from_u128(11),
+        });
+        let entries = order.entries().unwrap();
+        let keys: Vec<&str> = entries.iter().map(|e| e.title.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "order-purchase-order.drafted",
+                "order-purchase-order.issued",
+                "order-purchase-order.confirmed"
+            ]
+        );
+        let confirmed = &entries[2];
+        assert_eq!(
+            confirmed.source,
+            erp4us_record_file::Source::SupplierConfirmation
+        );
+        assert_eq!(confirmed.severity, erp4us_record_file::Severity::Warning);
+        assert_eq!(confirmed.title.params["delivery_date"], "2027-01-10");
+        assert_eq!(confirmed.title.params["expected_date"], "2027-01-03");
+        assert_eq!(confirmed.record.number.as_deref(), Some("PO-00000042"));
+        assert_eq!(confirmed.refs[0].kind, "sales-order");
+        let issued = &entries[1];
+        assert_eq!(
+            issued.actor.as_ref().and_then(|a| a.name.as_deref()),
+            Some("Alex Example")
         );
     }
 

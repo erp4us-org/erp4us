@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Record timeline",
+  "description": "The timeline of one record, newest first. Every service serves the timelines of its own records in this shape at GET /v1/{service}/timeline/{kind}/{id}; a record file (e.g. the Sales order file) merges the parts of linked records. Readers must accept new properties, source values (read as unrecorded) and title keys (show title.text).",
+  "type": "object",
+  "required": ["record", "entries", "links", "incomplete"],
+  "properties": {
+    "record": { "$ref": "#/$defs/RecordRef" },
+    "entries": { "type": "array", "items": { "$ref": "#/$defs/Entry" } },
+    "links": {
+      "description": "Records next to this one, each with its own timeline, so a reader moves between files in both directions.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/Link" }
+    },
+    "incomplete": {
+      "description": "Parts that could not be read (owner unreachable or not permitted for the caller). Their entries are missing, never guessed.",
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "$defs": {
+    "RecordRef": {
+      "type": "object",
+      "required": ["kind", "id"],
+      "properties": {
+        "kind": {
+          "description": "Record kinds as Documents names them: sales-order, sales-quotation, sales-invoice, order-purchase-order, mail, ...",
+          "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "maxLength": 32
+        },
+        "id": { "type": "string", "format": "uuid" },
+        "number": { "type": "string" }
+      }
+    },
+    "Source": {
+      "description": "Where the information came from. unrecorded: older data that did not record it.",
+      "type": "string",
+      "enum": ["user", "assistant", "mail", "document", "bom", "supplier_confirmation", "e_invoice", "import", "rule", "system", "unrecorded"]
+    },
+    "Entry": {
+      "type": "object",
+      "required": ["id", "at", "record", "source", "title", "refs", "attachments", "severity"],
+      "properties": {
+        "id": { "description": "Stable: the same fact always has the same id.", "type": "string" },
+        "at": { "type": "string", "format": "date-time" },
+        "record": { "$ref": "#/$defs/RecordRef" },
+        "source": { "$ref": "#/$defs/Source" },
+        "actor": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "name": { "type": "string" } }
+        },
+        "title": {
+          "type": "object",
+          "required": ["key", "params", "text"],
+          "properties": {
+            "key": { "description": "Translation key, e.g. sales-order.confirmed.", "type": "string" },
+            "params": { "type": "object", "additionalProperties": { "type": "string" } },
+            "text": { "description": "Plain English fallback.", "type": "string" }
+          }
+        },
+        "refs": { "type": "array", "items": { "$ref": "#/$defs/RecordRef" } },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "media_type"],
+            "properties": {
+              "name": { "type": "string" },
+              "media_type": { "type": "string" },
+              "href": { "description": "API path serving the file with the reader's own token.", "type": "string" },
+              "document_id": { "type": "string", "format": "uuid" }
+            }
+          }
+        },
+        "severity": { "type": "string", "enum": ["info", "warning", "problem"] }
+      }
+    },
+    "Link": {
+      "type": "object",
+      "required": ["record", "timeline"],
+      "properties": {
+        "record": { "$ref": "#/$defs/RecordRef" },
+        "state": { "description": "The owner's state word when the linking service knows it.", "type": "string" },
+        "timeline": { "description": "API path of the linked record's own timeline.", "type": "string" }
+      }
+    }
+  }
+}

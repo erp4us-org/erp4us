@@ -35,6 +35,18 @@ with the facts it used. For changes it prepares a command; nothing is written un
 person confirms it. A language model is optional: deterministic search and direct navigation work
 without one, and the operator chooses a local or remote model.
 
+## Record files
+
+Every record (customer order, purchase order, quotation, later complaints, service orders,
+articles) can have a **file**: its timeline and the records linked to it. The shape is one generic
+contract, [`record-timeline-v1`](../contracts/schemas/record-timeline-v1.json), served by each
+owner for its own records at `GET /v1/{service}/timeline/{kind}/{id}` and read from what the
+records already keep, never written twice. Entries carry their source (person, mail, supplier
+confirmation, system, ...), the actor, a translatable title and links to other records. A file
+that spans owners is merged by the owner of the hub record with the caller's own token (the Sales
+order file reads Procurement's and Documents' parts); a part the caller may not read is reported
+as incomplete, never guessed.
+
 ## Rules
 
 - Each service owns its invariants, database, indexes and migrations; others use only its published

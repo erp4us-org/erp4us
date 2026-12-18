@@ -834,6 +834,19 @@ impl Draft {
         self.cancellation.as_ref()
     }
 
+    pub(crate) fn created_at(&self) -> &str {
+        &self.created_at
+    }
+
+    pub(crate) fn source_quotation(&self) -> Option<&QuotationSource> {
+        self.source_quotation.as_ref()
+    }
+
+    /// Open rests cancelled after shipping started, oldest first.
+    pub(crate) fn reductions(&self) -> &[change::Reduction] {
+        &self.reductions
+    }
+
     /// The line of a single-line order.
     pub(crate) fn single_line(&self) -> Option<&Line> {
         match self.offer.lines() {

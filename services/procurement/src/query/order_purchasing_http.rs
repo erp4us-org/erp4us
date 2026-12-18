@@ -74,6 +74,7 @@ pub(super) fn routes() -> Router<Api> {
             get(other_version_lines),
         )
         .route("/v1/procurement/order-purchase-orders/{id}/pdf", get(pdf))
+        .route("/v1/procurement/timeline/{kind}/{id}", get(read_timeline))
         .route(
             "/v1/procurement/order-purchase-orders/{id}/issue",
             post(issue).layer(DefaultBodyLimit::max(BODY_LIMIT)),
@@ -437,6 +438,26 @@ async fn read_order(
         &api.operations.clone(),
         Instant::now() + LOOKUP_TIMEOUT,
         async move { Ok(Json(api.order_purchases.get(scope, order, today()).await?)) },
+    )
+    .await
+}
+
+/// The timeline of a purchase order, or of the purchase orders raised for a Sales order.
+async fn read_timeline(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((kind, record)): Path<(String, String)>,
+) -> Result<Json<erp4us_record_file::Timeline>, StatusCode> {
+    let scope: Scope = purchase_identity(&api.auth, &headers, false)?.into();
+    let record = id(&record)?;
+    bounded(
+        &api.operations.clone(),
+        Instant::now() + LOOKUP_TIMEOUT,
+        async move {
+            Ok(Json(
+                api.order_purchases.timeline(scope, &kind, record).await?,
+            ))
+        },
     )
     .await
 }

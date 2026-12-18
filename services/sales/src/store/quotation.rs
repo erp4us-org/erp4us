@@ -109,6 +109,121 @@ impl SavedQuotation {
         })
     }
 
+    /// The quotation's own timeline: drafted, issued, the customer's decision and the order it
+    /// became, with the quotation PDF once issued.
+    pub(crate) fn timeline(&self) -> erp4us_record_file::Timeline {
+        use super::timeline::{ORDER, QUOTATION, path};
+        use erp4us_record_file::{Attachment, Entry, Link, RecordRef, Severity, Source, Timeline};
+        let number = self.issuance.as_ref().map(|i| i.quotation_number.clone());
+        let record = RecordRef::new(QUOTATION, self.id, number.as_deref());
+        let mut timeline = Timeline::new(record.clone());
+        timeline.entries.push(
+            Entry::new(
+                &record,
+                "created",
+                &self.created_at,
+                Source::User,
+                "sales-quotation.created",
+                format!("Quotation drafted for {}", self.offer.customer().name()),
+            )
+            .by(Some(&self.created_by), None)
+            .param("customer", self.offer.customer().name()),
+        );
+        if let Some(issuance) = &self.issuance {
+            let number = &issuance.quotation_number;
+            timeline.entries.push(
+                Entry::new(
+                    &record,
+                    "issued",
+                    &issuance.issued_at,
+                    Source::User,
+                    "sales-quotation.issued",
+                    format!(
+                        "Quotation {number} issued, valid until {}",
+                        issuance.valid_until
+                    ),
+                )
+                .by(
+                    Some(&issuance.issued_by),
+                    issuance.issued_by_name.as_deref(),
+                )
+                .param("number", number)
+                .param("valid_until", &issuance.valid_until)
+                .attach(Attachment {
+                    name: format!("{number}.pdf"),
+                    media_type: "application/pdf".to_owned(),
+                    href: Some(format!("/v1/sales/quotations/{}/pdf", self.id)),
+                    document_id: None,
+                }),
+            );
+        }
+        if let Some(decision) = &self.decision {
+            let (key, text, severity) = match decision.outcome {
+                Decision::Accepted => (
+                    "sales-quotation.accepted",
+                    "Customer accepted the quotation",
+                    Severity::Info,
+                ),
+                Decision::Declined => (
+                    "sales-quotation.declined",
+                    "Customer declined the quotation",
+                    Severity::Warning,
+                ),
+            };
+            timeline.entries.push(
+                Entry::new(
+                    &record,
+                    "decided",
+                    &decision.decided_at,
+                    Source::User,
+                    key,
+                    text,
+                )
+                .by(
+                    Some(&decision.recorded_by),
+                    decision.recorded_by_name.as_deref(),
+                )
+                .severity(severity),
+            );
+        }
+        if let Some(conversion) = &self.conversion {
+            let order = RecordRef::new(ORDER, conversion.order_id, None);
+            timeline.entries.push(
+                Entry::new(
+                    &record,
+                    "converted",
+                    &conversion.converted_at,
+                    Source::User,
+                    "sales-quotation.converted",
+                    "Quotation turned into an order",
+                )
+                .by(
+                    Some(&conversion.converted_by),
+                    conversion.converted_by_name.as_deref(),
+                )
+                .refer(order.clone()),
+            );
+            timeline.links.push(Link {
+                record: order,
+                state: None,
+                timeline: path(ORDER, conversion.order_id),
+            });
+        }
+        timeline
+    }
+
+    /// The quotation as a link from its order, with its state word.
+    pub(crate) fn state(&self, now: OffsetDateTime) -> &'static str {
+        match self.status(now) {
+            Ok(Status::Draft) => "draft",
+            Ok(Status::Issued) => "issued",
+            Ok(Status::Expired) => "expired",
+            Ok(Status::Accepted) => "accepted",
+            Ok(Status::Declined) => "declined",
+            Err(_) => "unknown",
+        }
+    }
+
     /// The company profile revision an issued quotation prints its letterhead from.
     pub(crate) fn letterhead_revision(&self) -> Option<u32> {
         self.issuance.as_ref()?.letterhead_revision

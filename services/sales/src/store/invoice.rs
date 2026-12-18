@@ -7,6 +7,7 @@ use crate::domain::{
 };
 use erp4us_identity::Scope;
 use erp4us_values::{Currency, Decimal, Money};
+use futures_util::TryStreamExt;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{Document, doc},
@@ -269,6 +270,23 @@ impl Store {
             items.push(cursor.deserialize_current()?.item(today));
         }
         Ok(items)
+    }
+
+    /// The invoices of one order with their payments, oldest first, for the order file.
+    pub(crate) async fn saved_order_invoices(
+        &self,
+        scope: Scope,
+        order: Uuid,
+    ) -> Result<Vec<SavedInvoice>, Error> {
+        let mut query = scoped(scope);
+        query.insert("invoice.order_id", order.to_string());
+        self.invoices()
+            .find(query)
+            .sort(doc! {"invoice.issued_at":1,"invoice.id":1})
+            .limit(200)
+            .await?
+            .try_collect()
+            .await
     }
 
     pub(crate) async fn outstanding(
