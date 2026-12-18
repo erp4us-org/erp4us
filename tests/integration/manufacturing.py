@@ -79,9 +79,13 @@ def author_second_company():
     assert scoped(path)[0] == 404
     status, created = scoped(BOMS, kit)
     assert status == 201
+    # Without a requested release the component accepts any release compatible with the current one.
+    requirement = created["components"][0]["requirement"]
+    assert requirement["kind"] == "compatible" and requirement["version_id"], requirement
     assert created == {
         "sku": "FIELD-KIT", "revision": "A", "article_id": articles["FIELD-KIT"], "name": "Field Repair Kit",
-        "components": [tray_pin | {"article_id": articles["FIELD-TRAY"], "name": "Tray Assembly"}],
+        "components": [tray_pin | {"article_id": articles["FIELD-TRAY"], "name": "Tray Assembly",
+                                   "requirement": requirement}],
     }
     assert scoped(path) == (200, created)
     assert request(path, credential=planner)[0] == 404

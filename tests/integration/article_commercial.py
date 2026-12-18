@@ -150,7 +150,7 @@ def assistant_tools(supplier, foreign):
     assert [tool["name"] for tool in catalog["tools"]] == ["article_search", "article_prices"]
     assert all(tool["permission"] == "master-data.article.read" for tool in catalog["tools"])
     assert call(tools, bearer=None)[0] == 401
-    assert call(tools, bearer=token(subject="synthetic-goods-receiver"))[2] == {"tools": []}
+    assert call(tools, bearer=token(subject="synthetic-tenant-admin"))[2] == {"tools": []}
 
     motor, cheaper = (register_article(name) for name in ("Synthetic tool motor", "Synthetic motor"))
     for article, amount in ((motor, "48.5"), (cheaper, "39")):
