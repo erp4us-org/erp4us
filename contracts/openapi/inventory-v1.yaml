@@ -1073,6 +1073,36 @@ paths:
         '403': { description: Missing reservation read grant }
         '404': { description: No confirmed lines of this order in the authorized scope }
         '503': { description: Inventory storage unavailable or stored rows inconsistent }
+  /v1/inventory/timeline/{kind}/{id}:
+    parameters:
+      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: kind, required: true, schema: { type: string, enum: [goods-receipt, order-purchase-order, sales-order] } }
+      - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+    get:
+      operationId: getInventoryRecordTimeline
+      description: >
+        Requires inventory.reservation.read in the verified organization. Goods receipts as
+        record-timeline entries (kind goods-receipt, source user, key goods-receipt.received
+        with purchase_order, lines, complete and reserved), newest first, at most 100, read from
+        the stored receipts: one receipt (goods-receipt, 404 when unknown, linked to its
+        purchase order and the Sales orders it reserved stock for), Inventory's part of a
+        purchase order (its receipts; 404 when Inventory knows neither the order nor a receipt)
+        or of a Sales order's file (the receipts of its purchase orders and those that reserved
+        stock for it; empty when there are none). Each entry refers to the purchase order and
+        the Sales orders that got stock; links name each receipt and purchase order with the
+        path of its own timeline. A read only.
+      responses:
+        '200':
+          description: The record's goods receipts.
+          content:
+            application/json:
+              schema: { $ref: '../schemas/record-timeline-v1.json' }
+        '400': { description: Invalid scope or ID }
+        '401': { description: Missing or invalid bearer token }
+        '403': { description: Missing reservation read grant }
+        '404': { description: Unknown kind or record }
+        '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/purchase-orders/{purchase_order_id}/receipts:
     parameters:
       - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }

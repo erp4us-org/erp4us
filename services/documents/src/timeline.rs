@@ -1,22 +1,28 @@
-//! The mail at one record as timeline entries: what came in and went out about it, with its
-//! attachments. Read from the stored mail; nothing is written.
+//! The mail and the documents at one record as timeline entries: what came in and went out
+//! about it, with its attachments, and the documents linked to it (with
+//! `documents.document.read`, and only those whose every linked record the caller may read, as
+//! in the directory). Read from the stored mail and documents; nothing is written.
 use crate::{
-    http::{App, Reply, db_error, invalid, json},
+    http::{App, Reply, db_error, invalid, json, require},
     mail_api::{INBOUND, MailRecord, scoped},
     mail_match,
-    model::{Entity, rfc3339},
+    model::{DocumentRecord, Entity, rfc3339},
+    owners::Verdict,
 };
 use axum::{
     extract::{Extension, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use erp4us_identity::Scope;
 use erp4us_record_file::{Attachment, Entry, RecordRef, Severity, Source, Timeline};
 use futures_util::TryStreamExt;
 use mongodb::bson::doc;
 use serde::Deserialize;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
+
+/// Documents linked to one record that its timeline shows at most.
+const MAX_DOCUMENTS: i64 = 100;
 
 /// Enough for a long-running order; older mail stays in the mailbox.
 const MAX_MAIL: i64 = 100;
@@ -31,6 +37,7 @@ pub(crate) struct TimelineQuery {
 pub(crate) async fn timeline(
     State(app): State<App>,
     Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
     Path((kind, id)): Path<(String, String)>,
     Query(query): Query<TimelineQuery>,
 ) -> Reply {
@@ -39,7 +46,8 @@ pub(crate) async fn timeline(
         id: Uuid::try_parse(&id).map_err(|_| invalid("id must be a UUID"))?,
     };
     entity.validate().map_err(invalid)?;
-    let mut keys = vec![entity.key()];
+    let key = entity.key();
+    let mut keys = vec![key.clone()];
     if let Some(number) = query.number.as_deref() {
         let number = number.trim().to_ascii_uppercase();
         // Anything but one of our numbers for this kind (e.g. an order from before numbering)
@@ -72,7 +80,127 @@ pub(crate) async fn timeline(
         .iter()
         .filter_map(|mail| entry(mail, &record))
         .collect();
+    documents(&app, &headers, scope, &key, &mut timeline).await?;
     Ok(json(StatusCode::OK, &timeline.finish()))
+}
+
+/// Adds the documents linked to the record the caller may read; without
+/// `documents.document.read`, or when an owner cannot answer, the part is `incomplete`.
+async fn documents(
+    app: &App,
+    headers: &HeaderMap,
+    scope: Scope,
+    key: &str,
+    timeline: &mut Timeline,
+) -> Reply<()> {
+    if require(app, headers, "documents.document.read").is_err() {
+        timeline.missing("documents");
+        return Ok(());
+    }
+    let mut filter = crate::model::scoped(scope);
+    filter.insert("link_keys", key);
+    let found = app
+        .store
+        .list_documents(filter, doc! { "created_at": -1, "_id": -1 }, MAX_DOCUMENTS)
+        .await
+        .map_err(db_error)?;
+    let mut verdicts: HashMap<String, Verdict> = HashMap::new();
+    'documents: for record in &found {
+        let Some(references) = record.references() else {
+            continue;
+        };
+        for entity in references {
+            let verdict = match verdicts.get(&entity.key()) {
+                Some(verdict) => *verdict,
+                None => {
+                    let verdict = app.owners.authorize(headers, scope, &entity).await;
+                    verdicts.insert(entity.key(), verdict);
+                    verdict
+                }
+            };
+            match verdict {
+                Verdict::Allowed => {}
+                Verdict::Hidden => continue 'documents,
+                Verdict::Unavailable => {
+                    timeline.missing("documents");
+                    continue 'documents;
+                }
+            }
+        }
+        timeline
+            .entries
+            .extend(document_entries(record, key, &timeline.record));
+    }
+    Ok(())
+}
+
+/// A linked document: when it was added to the record, and its latest version when that came
+/// later. The entry's own record is the document.
+fn document_entries(document: &DocumentRecord, key: &str, about: &RecordRef) -> Vec<Entry> {
+    let Ok(id) = Uuid::try_parse(&document.id) else {
+        return Vec::new();
+    };
+    let Some(link) = document
+        .links
+        .iter()
+        .find(|link| format!("{}:{}", link.kind, link.id) == key)
+    else {
+        return Vec::new();
+    };
+    let record = RecordRef::new("document", id, None);
+    let current = &document.current;
+    let attachment = Attachment {
+        name: current.file_name.clone(),
+        media_type: current.media_type.clone(),
+        // Downloads go through a grant for the version (documents.version.read).
+        href: None,
+        document_id: Some(id),
+    };
+    let with_details = |entry: Entry| {
+        let entry = entry
+            .param("title", &document.title)
+            .param("file_name", &current.file_name)
+            .param("version", document.current_version.to_string())
+            .refer(about.clone())
+            .attach(attachment.clone());
+        match &document.category {
+            Some(category) => entry.param("category", category),
+            None => entry,
+        }
+    };
+    let mut entries = vec![with_details(
+        Entry::new(
+            &record,
+            "linked",
+            &rfc3339(link.linked_at),
+            Source::Document,
+            "document.linked",
+            format!("Document added: {}", document.title),
+        )
+        .by(Some(&link.linked_by), None),
+    )];
+    if let Some(released) = current.released_at.filter(|at| *at > link.linked_at)
+        && document.current_version > 1
+    {
+        entries.push(with_details(
+            Entry::new(
+                &record,
+                &format!("version:{}", document.current_version),
+                &rfc3339(released),
+                Source::Document,
+                "document.revised",
+                format!(
+                    "Document revised: {} (version {})",
+                    document.title, document.current_version
+                ),
+            )
+            .by(
+                current.released_by.as_deref(),
+                current.released_by_name.as_deref(),
+            ),
+        ));
+    }
+    entries
 }
 
 /// One mail as an entry of the record's timeline; the entry's own record is the mail.
@@ -179,5 +307,43 @@ mod tests {
         );
         let failed = super::entry(&mail("outbound", "failed"), &order).unwrap();
         assert_eq!(failed.severity, Severity::Problem);
+    }
+
+    #[test]
+    fn a_linked_document_is_a_document_entry_and_a_later_version_another() {
+        let order = RecordRef::new("sales-order", Uuid::from_u128(9), Some("SO-00000012"));
+        let key = format!("sales-order:{}", Uuid::from_u128(9));
+        let document: DocumentRecord = bson::from_document(doc! {
+            "_id": Uuid::from_u128(4).to_string(),
+            "tenant_id": Uuid::from_u128(2).to_string(),
+            "organization_id": Uuid::from_u128(3).to_string(),
+            "title": "Signed order", "title_key": "signed order", "search_terms": [],
+            "description": null, "category": "drawing", "revision": 3, "current_version": 2,
+            "current": {"file_name": "order.pdf", "media_type": "application/pdf",
+                        "size_bytes": 10_i64, "released_at": DateTime::from_millis(5_000),
+                        "released_by": "u2", "released_by_name": "Synthetic Person"},
+            "links": [{"kind": "sales-order", "id": Uuid::from_u128(9).to_string(),
+                       "linked_at": DateTime::from_millis(1_000), "linked_by": "u1"}],
+            "link_keys": [&key],
+            "created_at": DateTime::from_millis(0), "created_by": "u1",
+            "updated_at": DateTime::from_millis(5_000), "updated_by": "u2",
+        })
+        .unwrap();
+        let entries = document_entries(&document, &key, &order);
+        let keys: Vec<&str> = entries.iter().map(|e| e.title.key.as_str()).collect();
+        assert_eq!(keys, ["document.linked", "document.revised"]);
+        assert!(entries.iter().all(|e| e.source == Source::Document));
+        assert_eq!(entries[0].record.kind, "document");
+        assert_eq!(entries[0].refs, vec![order.clone()]);
+        assert_eq!(
+            entries[0].attachments[0].document_id,
+            Some(Uuid::from_u128(4))
+        );
+        assert_eq!(entries[0].title.params["category"], "drawing");
+        assert_eq!(
+            entries[1].actor.as_ref().and_then(|a| a.name.as_deref()),
+            Some("Synthetic Person")
+        );
+        assert!(document_entries(&document, "sales-order:other", &order).is_empty());
     }
 }

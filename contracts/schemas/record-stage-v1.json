@@ -46,7 +46,18 @@
           "required": ["done", "total"],
           "properties": { "done": { "type": "integer", "minimum": 0 }, "total": { "type": "integer", "minimum": 0 } }
         },
-        "file": { "description": "API path of the record's file.", "type": "string" }
+        "file": { "description": "API path of the record's file.", "type": "string" },
+        "next_step": {
+          "description": "What to do next, derived by the owner from the record's facts and reasons (a hint, nothing is done): key, params and an English text, and the record it is about when there is one. Absent when nothing is to do or the owner cannot tell. Readers must accept new keys (show text).",
+          "type": "object",
+          "required": ["key", "params", "text"],
+          "properties": {
+            "key": { "type": "string" },
+            "params": { "type": "object", "additionalProperties": { "type": "string" } },
+            "text": { "type": "string" },
+            "record": { "$ref": "record-timeline-v1.json#/$defs/RecordRef" }
+          }
+        }
       }
     },
     "Board": {

@@ -848,10 +848,12 @@ paths:
         Requires sales.order.read. The order file: the order's timeline merged with the
         timelines of the records that belong to it, newest first. Sales adds its quotation
         (with sales.quotation.read) and invoices with payments (with sales.invoice.read);
-        Procurement's part (the purchase orders raised for the order) and Documents' part (the
-        mail at the order and at each linked record) are read from their timeline APIs with the
-        caller's own token, so they need procurement.purchase-order.read and
-        documents.mail.read. A part that cannot be read is named in incomplete and its entries
+        Procurement's part (the purchase orders raised for the order), Inventory's part (the
+        goods receipts of those purchase orders and those that reserved stock for the order,
+        kind goods-receipt) and Documents' part (the mail and the linked documents at the order
+        and at each linked record) are read from their timeline APIs with the caller's own
+        token, so they need procurement.purchase-order.read, inventory.reservation.read and
+        documents.mail.read (documents also documents.document.read). A part that cannot be read is named in incomplete and its entries
         are left out. links lists the linked records with their state and the path of their own
         timeline. Reads never write.
       responses:
@@ -883,7 +885,12 @@ paths:
         inventory.reservation.read): a part neither reserved nor ordered blocks the order; a
         purchase order due after the delivery date, an overdue purchase order, a passed
         delivery date or an overdue invoice put it at risk. Facts that cannot be read are
-        named in incomplete. assignee names who took the card's current step over (Registry's
+        named in incomplete. next_step is a short hint derived from the same facts, most
+        pressing first: confirm a draft, order a part nobody ordered (sku, missing), send a
+        drafted purchase order (supplier), ask the supplier of a purchase order due after the
+        delivery date or overdue (purchase_order, supplier, supply_date, due_date), agree a new
+        date or ship a late order, remind an overdue invoice; else the stage's own step (wait
+        for goods, ship, invoice, wait for payment). assignee names who took the card's current step over (Registry's
         work items, read with the caller's token; left out when Registry is not there). Columns
         and summary count the orders matching customer_id and the due range; stage and severity
         select the cards. Reads never write.

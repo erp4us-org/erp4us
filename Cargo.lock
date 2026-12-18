@@ -2321,6 +2321,7 @@ dependencies = [
  "erp4us-notifications",
  "erp4us-owner-http",
  "erp4us-procurement",
+ "erp4us-record-file",
  "erp4us-sales",
  "erp4us-service-runtime",
  "erp4us-spreadsheet",

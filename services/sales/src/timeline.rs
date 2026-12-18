@@ -3,7 +3,8 @@
 //! `GET /v1/sales/timeline/{kind}/{id}` serves the own timeline of an order, quotation or
 //! invoice. `GET /v1/sales/orders/{id}/file` is the order file: the order's timeline merged
 //! with its quotation and invoices (Sales' own records), Procurement's part (the purchase orders
-//! raised for it) and Documents' part (the mail at each of these records). Other owners are read
+//! raised for it), Inventory's part (the goods received for it) and Documents' part (the mail
+//! and the documents at each of these records). Other owners are read
 //! through their published timeline APIs with the caller's own token, so each part needs the
 //! caller's read permission there; a part that cannot be read is named in `incomplete`.
 use crate::{
@@ -31,6 +32,7 @@ const OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const PROCUREMENT: (&str, &str) = ("procurement:8094", "procurement");
 const DOCUMENTS: (&str, &str) = ("documents:8100", "documents");
+const INVENTORY: (&str, &str) = ("inventory:8093", "inventory");
 /// The records whose mail an order file shows at most.
 const MAX_MAIL_RECORDS: usize = 20;
 
@@ -166,20 +168,27 @@ async fn file(
         tenant_id: scope.tenant,
         organization_id: scope.organization,
     };
-    match fetch(
-        PROCUREMENT,
-        format!("/v1/procurement/timeline/{ORDER}/{id}"),
-        None,
-        bearer,
-        owner,
-    )
-    .await
-    {
-        Some(part) => {
-            file.entries.extend(part.entries);
-            file.links.extend(part.links);
+    let (procurement, inventory) = tokio::join!(
+        fetch(
+            PROCUREMENT,
+            format!("/v1/procurement/timeline/{ORDER}/{id}"),
+            None,
+            bearer,
+            owner,
+        ),
+        fetch(
+            INVENTORY,
+            format!("/v1/inventory/timeline/{ORDER}/{id}"),
+            None,
+            bearer,
+            owner,
+        ),
+    );
+    for (part, name) in [(procurement, "procurement"), (inventory, "inventory")] {
+        match part {
+            Some(part) => file.merge(part),
+            None => file.missing(name),
         }
-        None => file.missing("procurement"),
     }
     let records: Vec<RecordRef> = std::iter::once(file.record.clone())
         .chain(file.links.iter().map(|link| link.record.clone()))
@@ -200,7 +209,12 @@ async fn file(
     .await;
     for part in mail {
         match part {
-            Some(part) => file.entries.extend(part.entries),
+            Some(part) => {
+                file.entries.extend(part.entries);
+                for owner in part.incomplete {
+                    file.missing(&owner);
+                }
+            }
             None => file.missing("documents"),
         }
     }

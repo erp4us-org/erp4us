@@ -4,7 +4,7 @@
 //! tools as an answer. The result is the exact owner request a confirmation will send and a
 //! summary of what it does; nothing is written to an owner here.
 use super::{
-    delivery, mail,
+    amount, delivery, mail,
     process::{Language, Run, chosen, part, quantity, text},
     stock,
     tools::{InvalidArguments, Outcome, SeenIds, Tool, known_id, order_number},
@@ -1057,8 +1057,8 @@ fn money(value: &Value) -> Option<Money> {
     Money::parse(text(&value["amount"])?, text(&value["currency"])?).ok()
 }
 
-fn shown(value: &Value) -> String {
-    money(value).map_or_else(|| "?".to_owned(), |money| money.to_string())
+fn shown(value: &Value, language: Language) -> String {
+    money(value).map_or_else(|| "?".to_owned(), |money| amount::of(&money, language))
 }
 
 fn count(value: u32) -> Value {
@@ -1251,6 +1251,7 @@ async fn prepare_quotation(
     let mut lines = Vec::new();
     let mut body_lines = Vec::new();
     let mut said = Vec::new();
+    let mut said_german = Vec::new();
     let mut total: Option<Money> = None;
     for (quantity, sku, name) in articles {
         let revisions: Vec<&Value> = products
@@ -1295,7 +1296,14 @@ async fn prepare_quotation(
             None => net,
         });
         said.push(format!(
-            "{quantity} EA {sku} {revision} {name} at {price} = {net}"
+            "{quantity} EA {sku} {revision} {name} at {} = {}",
+            amount::of(&price, Language::English),
+            amount::of(&net, Language::English)
+        ));
+        said_german.push(format!(
+            "{quantity} EA {sku} {revision} {name} zu {} = {}",
+            amount::of(&price, Language::German),
+            amount::of(&net, Language::German)
         ));
         body_lines
             .push(json!({"sku": sku, "product_revision": revision, "quantity": count(quantity)}));
@@ -1310,11 +1318,14 @@ async fn prepare_quotation(
         text(&customer["name"]).unwrap_or_default(),
         text(&customer["code"]).unwrap_or_default()
     );
-    let list = said.join("; ");
-    let german_list = list.replace(" at ", " zu ");
+    let (list, german_list) = (said.join("; "), said_german.join("; "));
+    let (total_en, total_de) = (
+        amount::of(&total, Language::English),
+        amount::of(&total, Language::German),
+    );
     run.say(
-        format!("Create a draft quotation for {who}: {list}. Total {total} at today's catalog prices; Sales prices the draft when it saves it."),
-        format!("Angebotsentwurf für {who} anlegen: {german_list}. Summe {total} zu heutigen Katalogpreisen; Sales berechnet die Preise beim Speichern."),
+        format!("Create a draft quotation for {who}: {list}. Total {total_en} at today's catalog prices; Sales prices the draft when it saves it."),
+        format!("Angebotsentwurf für {who} anlegen: {german_list}. Summe {total_de} zu heutigen Katalogpreisen; Sales berechnet die Preise beim Speichern."),
     );
     let customer_id = customer["id"].clone();
     run.prepared = Some(Prepared {
@@ -1415,29 +1426,38 @@ async fn prepare_conversion(run: &mut Run<'_>, number: &str) -> Result<(), Statu
         return Ok(());
     }
     let offer = &quotation["offer"];
-    let lines: Vec<String> = offer["lines"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|line| {
-            Some(format!(
-                "{} {} {} = {}",
-                quantity(&line["quantity"])?,
-                part(line),
-                text(&line["name"]).unwrap_or_default(),
-                shown(&line["net"])
-            ))
-        })
-        .collect();
+    let lines = |language: Language| -> Vec<String> {
+        offer["lines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|line| {
+                Some(format!(
+                    "{} {} {} = {}",
+                    quantity(&line["quantity"])?,
+                    part(line),
+                    text(&line["name"]).unwrap_or_default(),
+                    shown(&line["net"], language)
+                ))
+            })
+            .collect()
+    };
     let who = format!(
         "{} ({})",
         text(&offer["customer"]["name"]).unwrap_or("?"),
         text(&offer["customer"]["code"]).unwrap_or("?")
     );
-    let (list, total) = (lines.join("; "), shown(&offer["total"]));
+    let (list, total) = (
+        lines(Language::English).join("; "),
+        shown(&offer["total"], Language::English),
+    );
+    let (liste, summe) = (
+        lines(Language::German).join("; "),
+        shown(&offer["total"], Language::German),
+    );
     run.say(
         format!("Create a draft Sales order from quotation {number} for {who}: {list}. Total {total}. The order still needs to be confirmed."),
-        format!("Auftragsentwurf aus Angebot {number} für {who} anlegen: {list}. Summe {total}. Der Auftrag muss danach noch bestätigt werden."),
+        format!("Auftragsentwurf aus Angebot {number} für {who} anlegen: {liste}. Summe {summe}. Der Auftrag muss danach noch bestätigt werden."),
     );
     run.prepared = Some(Prepared {
         kind: Kind::SalesOrderFromQuotation,
@@ -1560,26 +1580,33 @@ async fn prepare_purchase_drafts(run: &mut Run<'_>, number: &str) -> Result<(), 
             text(&purchase["supplier"]["name"]).unwrap_or("?"),
             text(&purchase["supplier"]["code"]).unwrap_or("?")
         );
-        let lines: Vec<String> = purchase["lines"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|line| {
-                Some(format!(
-                    "{} {} = {}",
-                    quantity(&line["quantity"])?,
-                    part(line),
-                    shown(&line["net"])
-                ))
-            })
-            .collect();
-        let (lines, total) = (lines.join(", "), shown(&purchase["total"]));
+        let lines = |language: Language| -> String {
+            purchase["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|line| {
+                    Some(format!(
+                        "{} {} = {}",
+                        quantity(&line["quantity"])?,
+                        part(line),
+                        shown(&line["net"], language)
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let total = |language| shown(&purchase["total"], language);
         let date = text(&purchase["expected_date"]).unwrap_or("?");
         english.push(format!(
-            "from {supplier}: {lines}, total {total}, expected {date}"
+            "from {supplier}: {}, total {}, expected {date}",
+            lines(Language::English),
+            total(Language::English)
         ));
         german.push(format!(
-            "bei {supplier}: {lines}, Summe {total}, erwartet {date}"
+            "bei {supplier}: {}, Summe {}, erwartet {date}",
+            lines(Language::German),
+            total(Language::German)
         ));
     }
     if orders.is_empty() {

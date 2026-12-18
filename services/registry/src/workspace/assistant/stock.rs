@@ -4,6 +4,7 @@
 //! orders nothing; a draft is sent to no supplier until it is issued.
 use super::{
     actions::{Kind, Prepared},
+    amount,
     process::{Language, Run, text},
     tools::{Outcome, Tool},
 };
@@ -65,14 +66,6 @@ pub(super) fn reorder_command(lower: &str) -> Option<Language> {
 
 fn pieces(value: &Value) -> &str {
     text(&value["value"]).unwrap_or("?")
-}
-
-fn money(value: &Value) -> String {
-    format!(
-        "{} {}",
-        text(&value["amount"]).unwrap_or("?"),
-        text(&value["currency"]).unwrap_or_default()
-    )
 }
 
 fn reason(reason: &str) -> (&'static str, &'static str) {
@@ -145,14 +138,15 @@ fn say_proposal(run: &mut Run<'_>, proposal: &Value) -> bool {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let (total, date) = (
-            money(&order["total"]),
-            text(&order["expected_date"]).unwrap_or_default(),
+        let date = text(&order["expected_date"]).unwrap_or_default();
+        let (total, summe) = (
+            amount::of_value(&order["total"], Language::English),
+            amount::of_value(&order["total"], Language::German),
         );
         run.say(
             format!("Proposed purchase order from {who}: {lines}, total {total}, expected {date}."),
             format!(
-                "Vorgeschlagene Bestellung bei {who}: {lines}, Summe {total}, erwartet am {date}."
+                "Vorgeschlagene Bestellung bei {who}: {lines}, Summe {summe}, erwartet am {date}."
             ),
         );
     }

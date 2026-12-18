@@ -44,6 +44,10 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
                 .post(receive)
                 .layer(DefaultBodyLimit::max(BODY_LIMIT)),
         )
+        .route(
+            "/v1/inventory/timeline/{kind}/{id}",
+            get(super::timeline::read),
+        )
         .route("/v1/inventory/article-stock", get(article_stock))
         .route(
             "/v1/inventory/article-stock/revisions",
@@ -51,7 +55,7 @@ pub(crate) fn routes(router: Router<Inventory>) -> Router<Inventory> {
         )
 }
 
-fn id(value: &str) -> Result<Uuid, StatusCode> {
+pub(super) fn id(value: &str) -> Result<Uuid, StatusCode> {
     Uuid::try_parse(value)
         .ok()
         .filter(|id| !id.is_nil() && id.hyphenated().to_string() == value)
