@@ -187,7 +187,7 @@ def sales_order(order_id, wanted, shipments):
     return None
 
 
-def service_history(record, component):
+def service_history(record, component, replacement):
     technician = "synthetic-service-technician"
     path = f"/v1/inventory/instances/{record['instance_id']}/changes"
     read = "/v1/assistant/tools/instance_components"
@@ -216,6 +216,23 @@ def service_history(record, component):
     assert inventory(read, record, subject=SHIPPER)[2]["rows"] == history["delivered_components"] == [component]
     now = inventory(read, {**record, "current": True}, subject=SHIPPER)[2]
     assert now["rows"] == history["current_components"] == [{**component, "quantity": each(3)}]
+    search = "/v1/assistant/tools/delivered_instances"
+
+    def matching(part, current):
+        query = {"contains_article_id": part["article_id"], "contains_version_id": part["version_id"],
+                 "current": current}
+        status, _, table = inventory(search, query, subject=technician)
+        assert status == 200 and table["total"] == len(table["rows"]), table
+        return [{"instance_id": unit["instance_id"]} for unit in table["rows"]]
+
+    assert matching(component, True) == [record]
+    clear = command(expected_revision=2, reason="Remove the remaining fasteners", removed=now["rows"])
+    assert inventory(path, clear, subject=technician)[0] == 201
+    assert matching(component, True) == [] and matching(component, False) == [record]
+    fit = command(expected_revision=3, reason="Fit replacement assembly", installed=[replacement])
+    assert inventory(path, fit, subject=technician)[0] == 201
+    assert matching(replacement, True) == [record] and matching(replacement, False) == []
+    assert inventory(search, record, subject=technician)[2]["rows"][0]["instance_id"] == record["instance_id"]
 
 
 def main():
@@ -436,6 +453,7 @@ def main():
     status, _, matching = inventory(instances, filters, subject=SHIPPER)
     assert status == 200 and [row["serial_number"] for row in matching["rows"]] == [second_serial], matching
     record = {"instance_id": matching["rows"][0]["instance_id"]}
+    assert inventory(instances, {**filters, "current": True}, subject=SHIPPER)[2]["rows"] == matching["rows"]
     assert inventory(installed, record, subject=SHIPPER)[2]["rows"] == [component]
     status, _, table = inventory(instances, {"customer_id": customer["id"]}, subject=SHIPPER)
     assert status == 200, table
@@ -485,7 +503,9 @@ def main():
     assert sales(payments, payment)[2] == receipt
     status, _, ledger = sales(payments)
     assert status == 200 and ledger["item"]["status"] == "paid" and ledger["payments"] == [receipt]
-    service_history(record, component)
+    spare_version = next(line["article_version"] for line in spare_po["lines"] if line["sku"] == SPARE)
+    service_history(record, component, {"article_id": spare_version["article_id"],
+                                        "version_id": spare_version["version_id"], "quantity": each(1)})
     print(f"Machine builder scenario passed: {issued['quotation_number']} → {order_number}"
           f" → {len(created['purchase_orders'])} purchase orders → 3 receipts → 2 delivery notes"
           f" → {invoice['invoice_number']} paid")
