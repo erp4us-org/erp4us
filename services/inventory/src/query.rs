@@ -192,9 +192,6 @@ pub(super) async fn serve(
         &preview::required("ERP4US_ISSUER_JWKS")?,
     )?;
     let db = preview::open().await?;
-    crate::shipment::changes::indexes(&db)
-        .await
-        .map_err(io::Error::other)?;
     let client = db.client().clone();
     #[cfg(feature = "preview-execution-proof")]
     let readiness = execution
