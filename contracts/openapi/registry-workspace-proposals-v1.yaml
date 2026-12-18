@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Workspace assistant goals and proposals
-  version: 1.7.0
+  version: 1.8.0
   description: >
     Commands the assistant prepared in answer to a workspace goal (mode assistant_v1): a draft
     Sales quotation, a Sales order from an accepted quotation, draft purchase orders for the
@@ -175,7 +175,9 @@ components:
           description: >-
             The facts of the summary as the owners reported them. A supplier_confirmation includes
             purchase_order.purchase_order_number, supplier, and lines with line_id, supplier_article_number
-            and both ordered and confirmed terms (delivery_date, quantity, unit_price).
+            and both ordered and confirmed terms (delivery_date, quantity, unit_price). A quotation or
+            order prepared from a received mail includes mail.id; confirming it ties that mail to the
+            new record (Documents' assign, with the confirming person's credentials).
         request:
           type: object
           additionalProperties: false
