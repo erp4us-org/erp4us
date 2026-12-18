@@ -468,6 +468,10 @@ def verify_article_retrieval(file, env, article):
         assert result["retrieval"] == {"coverage": "disabled", "items": []}
 
 
+# The size of each assistant prompt the fixture received: a call reserves its own input bound.
+ASSISTANT_PROMPT_BYTES = []
+
+
 @contextmanager
 def model_provider(tls=None, *, assistant=False, connection_test=False, pause_first=None, report_usage=False):
     seen = []
@@ -548,6 +552,7 @@ def model_provider(tls=None, *, assistant=False, connection_test=False, pause_fi
             assert request["response_format"] == {"type": "json_object"}
             assert not any(value in user["content"] for value in (identity.TENANT, identity.ORGANIZATION))
             prompt = json.loads(user["content"])
+            ASSISTANT_PROMPT_BYTES.append(len(system["content"].encode()) + len(user["content"].encode()))
             seen.append(prompt)
             if pause_first and len(seen) == 1:
                 entered, proceed = pause_first
@@ -1061,7 +1066,9 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
         candidate["model"] = model = {
             "scope": {"tenant": identity.TENANT, "organization": identity.ORGANIZATION},
             "egress": "loopback_no_upstream", "calls_per_minute": 10,
-            "assistant": {"limits": {"model_calls_per_minute": 5}},
+            # Each call reserves its prompt's bound (at most 4096 tokens) plus 4000 output
+            # tokens: one reservation always fits the cap, two never do.
+            "assistant": {"limits": {"model_calls_per_minute": 5, "max_output_tokens": 4000}},
             "editable_assistant": True,
             "profiles": {
                 "first": profile(first, metered),
@@ -1074,7 +1081,7 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
                 },
                 "requires-secret": profile(second, "free"),
             },
-            "budget": {"monthly_limit_micro_eur": 7000, "ledger_file": str(ledger)},
+            "budget": {"monthly_limit_micro_eur": 9500, "ledger_file": str(ledger)},
         }
         model["profiles"]["requires-secret"]["openai"]["secret_file"] = str(file.with_name("unused"))
         file.write_text(json.dumps(candidate))
@@ -1131,7 +1138,8 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
             try:
                 assert entered.wait(timeout=8), "saved first profile did not receive the assistant call"
                 budget = model_status(port)["effective"]["budget"]
-                assert budget["reserved"] == "0.004608" and budget["spent"] == "0.000000", budget
+                reserved = min(ASSISTANT_PROMPT_BYTES[-1] + 64, 4096) + 4000
+                assert budget["reserved"] == f"0.{reserved:06d}" and budget["spent"] == "0.000000", budget
                 _, switched = replace(port, saved["revision"], second_route)
                 assert switched["active"] == second_route
                 replace(port, saved["revision"], first_route, statuses=(409,))
@@ -1180,7 +1188,7 @@ def verify_editable_policy(file, config, env, mongo, uri, article):
             assert ask(port)["kind"] == "assistant_answer"
             assert len(seen_second) == 6 and len(requests_second) == 7
             assert model_status(port)["effective"]["budget"] == status["budget"] | {
-                "spent": "0.000960", "available": "0.006040", "demo_ceiling": "20.000000",
+                "spent": "0.000960", "available": "0.008540", "demo_ceiling": "20.000000",
             }
 
 
