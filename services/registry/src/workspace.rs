@@ -505,6 +505,21 @@ async fn evaluate_goal(
             answer: Box::new(answer),
         }));
     }
+    if assistant_mode && let Some(from) = assistant::from_mail::recognize(question) {
+        if goal.shortage_context.is_some() || warehouse.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !workspace.owners.serves(owner::Owner::Documents) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut answer =
+            assistant::from_mail::prepare(from, &workspace.owners, &grants, &bearer).await?;
+        workspace.propose(grants.scope, &mut answer)?;
+        return Ok(Json(ResultBody::AssistantAnswer {
+            source: Source::Deterministic,
+            answer: Box::new(answer),
+        }));
+    }
     // Questions an owner's typed tool answers exactly, and follow-ups on the last result,
     // need no model.
     if assistant_mode && let Some(lookup) = assistant::recognize_lookup(question) {
