@@ -1002,7 +1002,8 @@ def verify_assistant(file, config, env):
         model = candidate["model"]
         model["routes"] = {"assistant": "fixture"}
         model["profiles"]["fixture"].update(cost="free", json_mode=True)
-        model["profiles"]["fixture"]["openai"].update(endpoint=f"127.0.0.1:{model_port}")
+        # The configured context bounds the prompt; tool results need more than 1024 tokens.
+        model["profiles"]["fixture"]["openai"].update(endpoint=f"127.0.0.1:{model_port}", max_input_tokens=8192)
         model["assistant"] = {}
         model["budget"] = {"monthly_limit_micro_eur": 20_000_000, "public_demo": True}
         file.write_text(json.dumps(candidate))
