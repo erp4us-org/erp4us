@@ -10,7 +10,7 @@ import time
 from identity_fixture import DEMO_SEED_SUBJECT, DEMO_TENANT, ORGANIZATION, OTHER_ORGANIZATION, token
 from machine_builder import SEED
 from order_purchasing import INVENTORY, PROCUREMENT
-from sales_drafts import ORIGIN as SALES
+from sales_drafts import MANUFACTURING, ORIGIN as SALES
 from smoke import base as MASTER_DATA, request, wait_until_ready
 
 sys.path.insert(0, str(SEED.parent))
@@ -24,7 +24,8 @@ def run_seed(profile):
     bearer = token(subject=DEMO_SEED_SUBJECT, exp=int(time.time()) + 3600)
     result = subprocess.run(
         [sys.executable, str(SEED), "--base-url", MASTER_DATA, "--inventory-url", INVENTORY,
-         "--sales-url", SALES, "--procurement-url", PROCUREMENT, "--tenant", DEMO_TENANT,
+         "--sales-url", SALES, "--procurement-url", PROCUREMENT, "--manufacturing-url", MANUFACTURING,
+         "--tenant", DEMO_TENANT,
          "--organization", COMPANIES[profile], "--profile", profile, "--into-empty-company", "--json"],
         env={**os.environ, "ERP4US_SEED_TOKEN": bearer}, capture_output=True, text=True, timeout=1800,
         check=False)
@@ -50,7 +51,9 @@ def check(profile, summary):
                        ("shipments", 6), ("delivered_units", 3), ("invoices", 4), ("payments", 2),
                        ("service_entries", 3), ("bins", 6), ("versions_released", 2), ("orders_blocked", 1),
                        ("price_history_articles", 6), ("supplier_invoices", 6), ("export_runs", 2),
-                       ("stock_corrections", 1)):
+                       ("stock_corrections", 1), ("classes", 3), ("classified_articles", 12),
+                       ("articles_by_unit", 5), ("lifecycle_changes", 2), ("bom_revisions", 10),
+                       ("versions_spare_parts_only", 1)):
         assert history.get(key, 0) >= least, (profile, key, history)
     attention = read(PROCUREMENT, "/v1/procurement/order-purchase-orders/attention-today")
     assert attention["overdue"] >= 2 and attention["unconfirmed"] >= 2, attention

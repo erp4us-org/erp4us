@@ -77,6 +77,11 @@ DEMO_SEED_PERMISSIONS = SEED_PERMISSIONS + [
     *(f"procurement.purchase-order.{grant}" for grant in ("read", "draft.write", "issue", "confirmation.write")),
     *(f"procurement.supplier-invoice.{grant}" for grant in ("read", "receive", "approve", "export")),
     "sales.invoice.export",
+    *(f"master-data.{grant}" for grant in (
+        "classification.read", "classification.define", "classification.assign", "article-unit-roles.read",
+        "article-unit-roles.write", "article-pack-rule.read", "article-pack-rule.write",
+        "article-substitution.read", "article-substitution.write")),
+    *(f"manufacturing.bom-revision.{grant}" for grant in ("create", "draft", "release")),
 ]
 # The machine builder's people (tests/integration/machine_builder.py), again in the second tenant.
 MACHINE_BUILDER_SUBJECTS = ("synthetic-mb-steward", "synthetic-mb-sales", "synthetic-order-buyer",
