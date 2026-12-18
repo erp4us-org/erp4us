@@ -42,11 +42,13 @@ pub(crate) async fn timeline(
     let mut keys = vec![entity.key()];
     if let Some(number) = query.number.as_deref() {
         let number = number.trim().to_ascii_uppercase();
-        match mail_match::numbers(&number).as_slice() {
-            [(kind, found)] if *found == number && *kind == entity.kind => {
-                keys.push(mail_match::number_key(kind, found));
-            }
-            _ => return Err(invalid("number must be this record's number")),
+        // Anything but one of our numbers for this kind (e.g. an order from before numbering)
+        // adds nothing.
+        if let [(kind, found)] = mail_match::numbers(&number).as_slice()
+            && *found == number
+            && *kind == entity.kind
+        {
+            keys.push(mail_match::number_key(kind, found));
         }
     }
     let mut filter = scoped(scope.tenant, scope.organization);

@@ -711,7 +711,7 @@ paths:
         (kind mail), source mail, refs the record; its kept attachments link to the attachment
         download. A failed send is a problem. Deleted mail is left out.
       parameters:
-        - { name: number, in: query, description: 'The record''s number, e.g. SO-00000012', schema: { type: string } }
+        - { name: number, in: query, description: 'The record''s number, e.g. SO-00000012; a value that is not one of our numbers for this kind is ignored', schema: { type: string } }
       responses:
         '200':
           description: The mail timeline
