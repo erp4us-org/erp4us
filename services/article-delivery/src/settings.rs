@@ -1,18 +1,18 @@
 use crate::Result;
-use erp4us_messaging::{
-    Connection, Contract, Delivery, Envelope, JetStream, Kind, Layer, Route, Scope, Version,
-};
 use futures_util::StreamExt;
 use mongodb::{
     Collection, Database,
     bson::{Document, doc},
     error::{ErrorKind, WriteFailure},
 };
+use nabs_messaging::{
+    Connection, Contract, Delivery, Envelope, JetStream, Kind, Layer, Route, Scope, Version,
+};
 use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::sync::watch;
 
-pub const STREAM: &str = "ERP4US_CONFIG_EVENTS_V1";
+pub const STREAM: &str = "NABS_CONFIG_EVENTS_V1";
 
 #[derive(Deserialize, Serialize)]
 struct Get {}
@@ -59,7 +59,7 @@ pub async fn read(nats: &Connection) -> Result<()> {
     let query = Envelope::system(
         Get {},
         Version::new(1, 0, 0),
-        "erp4us.article-config-reader",
+        "nabs.article-config-reader",
         Version::parse(env!("CARGO_PKG_VERSION"))?,
     )?;
     let response = nats
@@ -130,7 +130,7 @@ impl Settings {
         let envelope = Envelope::system(
             Changed { revision: next },
             Version::new(1, 0, 0),
-            "erp4us.article-delivery",
+            "nabs.article-delivery",
             Version::parse(env!("CARGO_PKG_VERSION"))?,
         )?;
         // The unique revision makes the append a compare-and-set and the row doubles as the outbox.

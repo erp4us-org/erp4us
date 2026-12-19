@@ -13,10 +13,10 @@ or ack policy.
 
 | Stream | Subjects | Max age | Max size |
 |---|---|---|---|
-| `ERP4US_BUSINESS_EVENTS_V1` | `v1.business.*.*.event.*.*.*` | 30 days | 32 MiB |
-| `ERP4US_BUSINESS_COMMANDS_V1` | `v1.business.*.*.command.*.*.*` | 7 days | 8 MiB |
-| `ERP4US_CONFIG_EVENTS_V1` | `v1.config.*.*.event.*.*.*` | 14 days | 8 MiB |
-| `ERP4US_DIAGNOSTICS_CRITICAL_V1` | `v1.diagnostics.*.*.event.*.critical.*` | 2 days | 4 MiB |
+| `NABS_BUSINESS_EVENTS_V1` | `v1.business.*.*.event.*.*.*` | 30 days | 32 MiB |
+| `NABS_BUSINESS_COMMANDS_V1` | `v1.business.*.*.command.*.*.*` | 7 days | 8 MiB |
+| `NABS_CONFIG_EVENTS_V1` | `v1.config.*.*.event.*.*.*` | 14 days | 8 MiB |
+| `NABS_DIAGNOSTICS_CRITICAL_V1` | `v1.diagnostics.*.*.event.*.critical.*` | 2 days | 4 MiB |
 
 All use limits retention (each application has its own durable) and discard-new.
 Heartbeats and queries are not stored.
@@ -37,10 +37,10 @@ $DC run --rm --no-deps article-relay set-heartbeat 0 30
 $DC --profile operator run --rm article-replay replay <sequence>
 ```
 
-Heartbeat: revision 0 uses `ERP4US_HEARTBEAT_SECONDS` (default 15). Each update needs the current
+Heartbeat: revision 0 uses `NABS_HEARTBEAT_SECONDS` (default 15). Each update needs the current
 revision; a stale revision fails, so re-read before retrying. Valid values are 0–3600 seconds.
 
-Quarantined receipts are stored in MongoDB keyed `ERP4US_BUSINESS_EVENTS_V1:<sequence>`. Replay
+Quarantined receipts are stored in MongoDB keyed `NABS_BUSINESS_EVENTS_V1:<sequence>`. Replay
 before the stream's retention expires, and never run two replays at once.
 
 ## Client configuration
@@ -65,5 +65,5 @@ tenant on the stream.
 ```sh
 cargo build --locked -p article-delivery
 sh tests/integration/nats_credentials.sh "$(command -v nsc)" target/debug/article-delivery
-python3 tests/integration/config.py   # needs ERP4US_HEARTBEAT_SECONDS=2; stops the broker, use a disposable project
+python3 tests/integration/config.py   # needs NABS_HEARTBEAT_SECONDS=2; stops the broker, use a disposable project
 ```

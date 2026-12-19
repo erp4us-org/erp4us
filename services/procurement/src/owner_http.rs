@@ -1,7 +1,7 @@
 //! Procurement's status mapping for scoped, bounded owner reads.
 use crate::Scope;
 use axum::http::HeaderValue;
-use erp4us_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
+use nabs_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -120,7 +120,7 @@ mod tests {
         response::IntoResponse,
         routing::get as route_get,
     };
-    use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+    use nabs_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
     use serde_json::json;
     use std::future::pending;
     use tokio::{net::TcpListener, task::JoinSet};

@@ -21,10 +21,10 @@ use axum::{
     routing::{get, post, put},
 };
 use catalog::Catalog;
-use erp4us_identity::{Auth, Denial, Scope};
-use erp4us_owner_http::problem::Problem;
 use keycloak::{Account, Failure, Keycloak};
 use model::{Company, Member, RoleView, StoredRole};
+use nabs_identity::{Auth, Denial, Scope};
+use nabs_owner_http::problem::Problem;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -41,14 +41,14 @@ use uuid::Uuid;
 
 /// Manage users and roles, and read them.
 pub(crate) const MANAGE: &str = "registry.users.manage";
-/// Owners read the principals file again at most once a second (erp4us-identity); this
+/// Owners read the principals file again at most once a second (nabs-identity); this
 /// bound includes Registry's write and leaves room for slow disks.
 pub(crate) const TAKES_EFFECT_WITHIN_SECONDS: u64 = 5;
-const PROBLEM: &str = "https://erp4us.org/problems/access";
+const PROBLEM: &str = "https://notbs.org/problems/access";
 const REFRESH: Duration = Duration::from_secs(30);
-const KEYCLOAK: &str = "ERP4US_REGISTRY_KEYCLOAK";
-const KEYCLOAK_CLIENT: &str = "ERP4US_REGISTRY_KEYCLOAK_CLIENT";
-const KEYCLOAK_SECRET: &str = "ERP4US_REGISTRY_KEYCLOAK_SECRET";
+const KEYCLOAK: &str = "NABS_REGISTRY_KEYCLOAK";
+const KEYCLOAK_CLIENT: &str = "NABS_REGISTRY_KEYCLOAK_CLIENT";
+const KEYCLOAK_SECRET: &str = "NABS_REGISTRY_KEYCLOAK_SECRET";
 
 pub(crate) struct Access {
     auth: Auth,
@@ -90,7 +90,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
 
-/// The realm named by an issuer such as `https://host/realms/erp4us`.
+/// The realm named by an issuer such as `https://host/realms/nabs`.
 fn realm(issuer: &str) -> Option<&str> {
     let (_, realm) = issuer.rsplit_once("/realms/")?;
     (!realm.is_empty()
@@ -131,9 +131,7 @@ impl Access {
             .parse()
             .ok()
             .filter(|address: &SocketAddr| address.ip().is_loopback())
-            .ok_or_else(|| {
-                invalid("ERP4US_REGISTRY_KEYCLOAK must be a loopback address and port")
-            })?;
+            .ok_or_else(|| invalid("NABS_REGISTRY_KEYCLOAK must be a loopback address and port"))?;
         let realm = realm(&policy.issuer).ok_or_else(|| invalid("Unsupported issuer realm"))?;
         if client.is_empty() || secret.trim().is_empty() {
             return Err(invalid("Empty Keycloak client settings"));
@@ -1083,10 +1081,7 @@ mod tests {
 
     #[test]
     fn realm_comes_from_the_issuer() {
-        assert_eq!(
-            realm("https://erp.example.com/realms/erp4us"),
-            Some("erp4us")
-        );
+        assert_eq!(realm("https://erp.example.com/realms/nabs"), Some("nabs"));
         assert_eq!(realm("https://erp.example.com/realms/"), None);
         assert_eq!(realm("https://erp.example.com/realms/a/b"), None);
         assert_eq!(realm("https://erp.example.com/"), None);

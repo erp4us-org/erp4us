@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::fs;
 use uuid::uuid;
 
-const PROJECT: &str = "erp4us-runtime-proof";
+const PROJECT: &str = "nabs-runtime-proof";
 const NOW: u64 = 1_800_000_000_000;
 const ACTOR: Uuid = uuid!("7ca82604-3f79-4718-bf3d-d6f5f2eb65a4");
 const IMAGE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

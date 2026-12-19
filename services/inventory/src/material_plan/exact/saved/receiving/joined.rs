@@ -6,9 +6,9 @@ use crate::{
     receipt::SourceReceiver,
 };
 use axum::http::{HeaderMap, StatusCode, header};
-use erp4us_identity::{Auth, ORGANIZATION_HEADER, TENANT_HEADER};
-use erp4us_messaging::{Contract, Delivery, HeaderMap as WireHeaders, JetStream};
 use mongodb::Client;
+use nabs_identity::{Auth, ORGANIZATION_HEADER, TENANT_HEADER};
+use nabs_messaging::{Contract, Delivery, HeaderMap as WireHeaders, JetStream};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
@@ -113,7 +113,7 @@ pub(in super::super) async fn receive(
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
-        std::env::var("ERP4US_EXACT_TEST_RECEIVER")
+        std::env::var("NABS_EXACT_TEST_RECEIVER")
             .unwrap()
             .parse()
             .unwrap(),
@@ -136,7 +136,7 @@ pub(in super::super) async fn receive(
     let mut wrong_grant = headers.clone();
     wrong_grant.insert(
         header::AUTHORIZATION,
-        std::env::var("ERP4US_EXACT_TEST_RECEIVER_NO_SOURCE")
+        std::env::var("NABS_EXACT_TEST_RECEIVER_NO_SOURCE")
             .unwrap()
             .parse()
             .unwrap(),
@@ -374,7 +374,7 @@ pub(in super::super) async fn receive(
     .await;
 }
 
-async fn receipt_stream() -> erp4us_messaging::stream::Stream<()> {
+async fn receipt_stream() -> nabs_messaging::stream::Stream<()> {
     let Delivery::JetStream(name) = outbox::Fact::DELIVERY else {
         panic!("expected JetStream")
     };
@@ -389,7 +389,7 @@ async fn receipt_stream() -> erp4us_messaging::stream::Stream<()> {
 
 async fn first_pack_deliveries(broker: &JetStream, scope: Scope, envelope: &str) {
     let subject = outbox::Fact::ROUTE
-        .subject(1, erp4us_messaging::Scope::Tenant(scope.tenant), 2)
+        .subject(1, nabs_messaging::Scope::Tenant(scope.tenant), 2)
         .unwrap();
     let original = receipt_stream()
         .await
@@ -438,11 +438,11 @@ async fn publish_variant(
     event["correlationId"] = json!(message);
     *event.pointer_mut(pointer).unwrap() = value;
     headers.insert(
-        "Erp4us-Organization-Id",
+        "Nabs-Organization-Id",
         event["organizationId"].as_str().unwrap(),
     );
-    headers.insert("Erp4us-Message-Id", message.as_str());
-    headers.insert("Erp4us-Correlation-Id", message.as_str());
+    headers.insert("Nabs-Message-Id", message.as_str());
+    headers.insert("Nabs-Correlation-Id", message.as_str());
     headers.insert("Nats-Msg-Id", message.as_str());
     broker
         .operations()

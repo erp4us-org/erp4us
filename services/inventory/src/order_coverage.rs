@@ -12,9 +12,9 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use erp4us_values::{Decimal, Quantity};
 use futures_util::TryStreamExt;
 use mongodb::bson::{Document, doc};
+use nabs_values::{Decimal, Quantity};
 use serde::Serialize;
 use std::time::Duration;
 use uuid::Uuid;

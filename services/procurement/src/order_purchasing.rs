@@ -18,13 +18,13 @@ pub(super) mod owners;
 pub(super) mod store;
 
 use crate::{material_plan::canonical_id, terms::Supplier};
-use erp4us_values::{Currency, Money, Quantity, Rounding, UnitPrice, line_net};
 use jiff::{ToSpan, civil::Date};
+use nabs_values::{Currency, Money, Quantity, Rounding, UnitPrice, line_net};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
-/// Whole pieces in the configured count unit. On the wire an `erp4us-values` Quantity.
+/// Whole pieces in the configured count unit. On the wire an `nabs-values` Quantity.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Pieces(pub i64);
 
@@ -32,7 +32,7 @@ pub(super) struct Pieces(pub i64);
 const MAX_PIECES: i64 = 1_000_000_000;
 
 impl Pieces {
-    pub(super) fn quantity(self) -> Result<Quantity, erp4us_values::ValueError> {
+    pub(super) fn quantity(self) -> Result<Quantity, nabs_values::ValueError> {
         Quantity::parse(&self.0.to_string(), procurement::values::count_unit())
     }
 

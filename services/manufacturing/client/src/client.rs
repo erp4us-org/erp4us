@@ -4,11 +4,11 @@ use crate::{
     ExplosionView, InputError, LineChange, Response, Scope, ScopedTransport, UsageRelation,
     ValidationReport, VersionToken, WhereUsedItem, WhereUsedMode, WhereUsedPage, WhereUsedQuery,
 };
-use erp4us_owner_http::{Method as HttpMethod, Request as HttpRequest, ResponseWithMetadata};
+use nabs_owner_http::{Method as HttpMethod, Request as HttpRequest, ResponseWithMetadata};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{future::Future, num::NonZeroU64};
 
-pub use erp4us_owner_http::ScopedMethod as Method;
+pub use nabs_owner_http::ScopedMethod as Method;
 
 const BOMS: &str = "/v1/manufacturing/boms";
 const EXPLOSIONS: &str = "/v1/manufacturing/explosions";
@@ -22,7 +22,7 @@ const MAX_WHERE_USED_CURSOR_BYTES: usize = MAX_DEPTH * (2 * MAX_IDENTIFIER_BYTES
 /// Apply this ceiling while collecting an HTTP response as well as at decode.
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-pub type Request = erp4us_owner_http::Request<Method>;
+pub type Request = nabs_owner_http::Request<Method>;
 
 /// The caller configures the trusted Manufacturing endpoint and supplies
 /// identity and both scope headers. The adapter sends one bounded exchange,

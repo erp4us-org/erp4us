@@ -1,5 +1,5 @@
 use crate::Scope;
-use erp4us_messaging::{
+use nabs_messaging::{
     Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope as SubjectScope,
 };
 use procurement::values::{CountUnit, whole_count};
@@ -7,8 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-pub(super) const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const SOURCE: &str = "erp4us.inventory";
+pub(super) const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
+const SOURCE: &str = "nabs.inventory";
 pub(super) const AUTOMATION_SCOPE: Scope = Scope {
     tenant_id: uuid::uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5"),
     organization_id: uuid::uuid!("feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1"),
@@ -63,7 +63,7 @@ pub(super) fn required_revision<'de, D: Deserializer<'de>>(
 }
 
 pub(super) fn sku(value: &str) -> bool {
-    erp4us_article_code::is_valid(value)
+    nabs_article_code::is_valid(value)
 }
 
 pub(super) fn revision(value: &str) -> bool {
@@ -238,7 +238,7 @@ pub(super) mod tests {
             "schemaVersion": "1.0.0",
             "serviceVersion": "0.1.0",
             "timestamp": "2026-11-28T08:00:00Z",
-            "sourceService": "erp4us.inventory",
+            "sourceService": "nabs.inventory",
             "tenantId": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
             "organizationId": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
             "actor": {"id": "142a290f-4bbc-438e-aefe-e3697a8bcd16", "kind": "user"},
@@ -267,15 +267,15 @@ pub(super) mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("Content-Type", "application/json");
         for (header, key) in [
-            ("Erp4us-Protocol-Version", "protocolVersion"),
-            ("Erp4us-Schema-Version", "schemaVersion"),
-            ("Erp4us-Service-Version", "serviceVersion"),
-            ("Erp4us-Message-Id", "messageId"),
-            ("Erp4us-Correlation-Id", "correlationId"),
-            ("Erp4us-Causation-Id", "causationId"),
-            ("Erp4us-Source", "sourceService"),
-            ("Erp4us-Tenant-Id", "tenantId"),
-            ("Erp4us-Organization-Id", "organizationId"),
+            ("Nabs-Protocol-Version", "protocolVersion"),
+            ("Nabs-Schema-Version", "schemaVersion"),
+            ("Nabs-Service-Version", "serviceVersion"),
+            ("Nabs-Message-Id", "messageId"),
+            ("Nabs-Correlation-Id", "correlationId"),
+            ("Nabs-Causation-Id", "causationId"),
+            ("Nabs-Source", "sourceService"),
+            ("Nabs-Tenant-Id", "tenantId"),
+            ("Nabs-Organization-Id", "organizationId"),
             ("Nats-Msg-Id", "messageId"),
         ] {
             if let Some(value) = sample[key].as_str() {
@@ -302,7 +302,7 @@ pub(super) mod tests {
         for (key, value) in [
             ("tenantId", json!(Uuid::new_v4())),
             ("organizationId", json!(Uuid::new_v4())),
-            ("sourceService", json!("erp4us.sales")),
+            ("sourceService", json!("nabs.sales")),
             ("actor", json!({"id": Uuid::nil(), "kind": "user"})),
             ("actor", json!({"id": Uuid::new_v4(), "kind": "unknown"})),
             ("actor", Value::Null),
@@ -317,7 +317,7 @@ pub(super) mod tests {
         let sample = sample();
         let bytes = serde_json::to_vec(&sample).unwrap();
         let mut bad_headers = headers(&sample);
-        bad_headers.insert("Erp4us-Source", "erp4us.sales");
+        bad_headers.insert("Nabs-Source", "nabs.sales");
         assert!(decode(scope(), SUBJECT, SUBJECT, Some(&bad_headers), &bytes).is_none());
         let scope_token = scope().tenant_id.to_string();
         let foreign_subject = SUBJECT.replace(&scope_token, &Uuid::new_v4().to_string());

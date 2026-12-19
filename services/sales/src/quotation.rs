@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
-use erp4us_identity::{NamedScope, Scope};
+use nabs_identity::{NamedScope, Scope};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;

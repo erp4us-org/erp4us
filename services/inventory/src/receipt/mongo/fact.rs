@@ -1,14 +1,14 @@
 use super::{Reject, Saved};
 use crate::netting::{Item, MAX_PIECES, positive};
 use crate::values::count_unit;
-use erp4us_messaging::{
+use nabs_messaging::{
     Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-pub(super) const SOURCE: &str = "erp4us.inventory";
+pub(super) const SOURCE: &str = "nabs.inventory";
 
 /// Must come from verified actor context, not the receipt request.
 #[derive(Clone, Copy, Deserialize)]
@@ -51,7 +51,7 @@ impl Contract for Posted {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         let item = Item {

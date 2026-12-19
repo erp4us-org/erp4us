@@ -7,8 +7,8 @@ use crate::store::{
         tests::{fixture, new_dispatch},
     },
 };
-use erp4us_messaging::{ConnectOptions, Connection, Contract, Delivery, stream};
 use mongodb::Client;
+use nabs_messaging::{ConnectOptions, Connection, Contract, Delivery, stream};
 use std::{num::NonZeroU16, time::Duration};
 
 mod joined;
@@ -218,7 +218,7 @@ async fn relay_keeps_pending_until_expected_ack_and_replays_after_restart() {
     let Delivery::JetStream(name) = ShipComplete::DELIVERY else {
         panic!("expected a durable command");
     };
-    assert_eq!(name, "ERP4US_BUSINESS_COMMANDS_V1");
+    assert_eq!(name, "NABS_BUSINESS_COMMANDS_V1");
     let stream = operations
         .create_stream(config(name, &subject))
         .await

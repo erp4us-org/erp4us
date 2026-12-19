@@ -123,8 +123,8 @@ async function fixture(page: Page) {
     const path = new URL(request.url()).pathname;
     const {
       authorization,
-      'x-erp4us-organization': org,
-      'x-erp4us-tenant': requestTenant,
+      'x-nabs-organization': org,
+      'x-nabs-tenant': requestTenant,
     } = request.headers();
     const token = authorization?.replace(/^Bearer /, '') ?? '';
     if (path === '/v1/session') {

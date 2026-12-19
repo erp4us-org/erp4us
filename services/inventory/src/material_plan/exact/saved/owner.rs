@@ -11,7 +11,6 @@ use crate::{
     query::{Inventory, authorize},
 };
 use axum::http::{HeaderMap, StatusCode};
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     Database, IndexModel,
@@ -19,6 +18,7 @@ use mongodb::{
     error::{Error, ErrorKind, WriteFailure},
     options::IndexOptions,
 };
+use nabs_identity::Scope;
 use uuid::Uuid;
 
 mod handoff;

@@ -53,7 +53,7 @@ def mongo_shell(command, script, description):
 def provision(uri_password):
     mongo_shell(
         mongo_tool(COMPOSE, "mongosh", "--quiet", "--norc",
-                   "mongodb://mongo:27017/admin?replicaSet=erp4us", "--file", "/dev/stdin"),
+                   "mongodb://mongo:27017/admin?replicaSet=nabs", "--file", "/dev/stdin"),
         f"""
         const metrics = db.getSiblingDB("diagnostics_metrics");
         metrics.entries.insertMany([{{ kind: "a", sensitive: "{PRIVATE}" }}, {{ kind: "b" }}]);
@@ -144,7 +144,7 @@ def check_access(service, database):
         for subject in ("synthetic-platform", "synthetic-nats-operator", "synthetic-tenant-admin",
                         "synthetic-writer", SCOPED_DEMO_SUBJECT):
             assert query(token(subject=subject), path)[0] == 403, (path, subject)
-        for header, value in (("x-erp4us-tenant", TENANT), ("x-erp4us-organization", ORGANIZATION)):
+        for header, value in (("x-nabs-tenant", TENANT), ("x-nabs-organization", ORGANIZATION)):
             assert query(credential, path, headers={header: value})[0] == 400
         assert query(credential, path + "?")[0] == 400
         assert query(credential, path + "?target=unexpected")[0] == 400
@@ -207,7 +207,7 @@ def check_runtime_access(runtime, logs):
         assert query(wrong, path)[0] == 403
         for subject in ("synthetic-service-operator", "synthetic-tenant-admin", SCOPED_DEMO_SUBJECT):
             assert query(token(subject=subject), path)[0] == 403, (path, subject)
-        for key, value in (("x-erp4us-tenant", TENANT), ("x-erp4us-organization", ORGANIZATION)):
+        for key, value in (("x-nabs-tenant", TENANT), ("x-nabs-organization", ORGANIZATION)):
             assert query(credential, path, headers={key: value})[0] == 400
     assert query(token(subject=SCOPED_DEMO_SUBJECT), "/v1/admin/runtime")[0] == 200
     assert query(runtime, RUNTIME + "?project=other")[0] == 400
@@ -298,7 +298,7 @@ def main():
     assert query(service, SERVICES)[0] == query(database, DATABASES)[0] == 503
 
     password = token_hex(24)
-    uri = f"mongodb://diagnostics_catalog_proof:{password}@mongo:27017/admin?replicaSet=erp4us"
+    uri = f"mongodb://diagnostics_catalog_proof:{password}@mongo:27017/admin?replicaSet=nabs"
     provision(password)
     check_mongo_role(uri)
     with TemporaryDirectory(prefix="diagnostics-catalog-") as directory:
@@ -315,7 +315,7 @@ def main():
         recreate = ["up", "--no-build", "--no-deps", "--force-recreate", "-d", "diagnostics"]
         try:
             subprocess.run([*configure, *recreate], check=True, timeout=45,
-                           env={**os.environ, "ERP4US_DIAGNOSTICS_TEST_DIR": directory})
+                           env={**os.environ, "NABS_DIAGNOSTICS_TEST_DIR": directory})
             services(service, diagnostics="ready")
             check_runtime_projection(observation_dir, runtime, logs)
             check_catalog(service)

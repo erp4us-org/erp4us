@@ -11,14 +11,14 @@ async-imap = { version = "=0.12.0", default-features = false, features = ["runti
 axum = "=0.8.9"
 base64 = "=0.22.1"
 cfb = "=0.17.0"
-erp4us-identity.workspace = true
-erp4us-messaging.workspace = true
-erp4us-model-adapter = { version = "=0.1.0", path = "../../crates/erp4us-model-adapter" }
-erp4us-owner-http = { workspace = true, features = ["response-headers", "problem"] }
-erp4us-s3.workspace = true
+nabs-identity.workspace = true
+nabs-messaging.workspace = true
+nabs-model-adapter = { version = "=0.1.0", path = "../../crates/nabs-model-adapter" }
+nabs-owner-http = { workspace = true, features = ["response-headers", "problem"] }
+nabs-s3.workspace = true
 futures-util = "=0.3.32"
-erp4us-record-file.workspace = true
-erp4us-service-runtime.workspace = true
+nabs-record-file.workspace = true
+nabs-service-runtime.workspace = true
 http-body-util = "=0.1.5"
 lettre = { version = "=0.11.26", default-features = false, features = ["smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
 hyper = { version = "=1.12.0", features = ["client", "http1"] }

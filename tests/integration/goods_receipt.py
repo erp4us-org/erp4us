@@ -68,7 +68,7 @@ def short(order_id):
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run goods receipt against a fresh, explicitly named test stack")
     for origin in (PROCUREMENT, INVENTORY):
         wait_until_ready(origin)

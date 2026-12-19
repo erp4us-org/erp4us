@@ -91,7 +91,7 @@ async fn checked_zero_coverage_plan(
     session: &mut ClientSession,
 ) -> Result<Option<Document>> {
     let binding = &lot.binding;
-    let scope = erp4us_identity::Scope {
+    let scope = nabs_identity::Scope {
         tenant: stock.tenant,
         organization: stock.organization,
         actor: lot.actor,

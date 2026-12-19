@@ -1,5 +1,5 @@
 //! Payables for the open-items view and the export of supplier invoices for the tax advisor.
-//! erp4us keeps no ledger (ROADMAP): an approved invoice is open until it is marked paid, and an
+//! NABS keeps no ledger (ROADMAP): an approved invoice is open until it is marked paid, and an
 //! export is a logged run whose files are generated on demand from the stored invoices.
 use super::{
     Api, LOOKUP_TIMEOUT, SAVE_TIMEOUT, actor_name, authorize, bounded, canonical_identity,
@@ -24,13 +24,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_booking_batch::{
+use jiff::civil::Date;
+use mongodb::bson::DateTime;
+use nabs_booking_batch::{
     Archive, Batch, Created, Date as BatchDate, Direction, Document, Settings, document_path,
     rate_key,
 };
-use erp4us_owner_http::problem::Problem;
-use jiff::civil::Date;
-use mongodb::bson::DateTime;
+use nabs_owner_http::problem::Problem;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;

@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us platform application diagnostics
+  title: NABS platform application diagnostics
   version: 1.4.0
 security:
   - AccessToken: []
@@ -32,7 +32,7 @@ paths:
                     required: [stream, consumer]
                     properties:
                       stream:
-                        description: ERP4US_BUSINESS_EVENTS_V1. Null when not observable.
+                        description: NABS_BUSINESS_EVENTS_V1. Null when not observable.
                         type: [object, 'null']
                         required: [messages, bytes]
                         properties:
@@ -48,7 +48,7 @@ paths:
                           redelivered: { type: integer, minimum: 0 }
                       pipeline_consumers:
                         description: >
-                          Platform-wide observations of two fixed durable consumers on ERP4US_BUSINESS_EVENTS_V1.
+                          Platform-wide observations of two fixed durable consumers on NABS_BUSINESS_EVENTS_V1.
                           Each consumer is measured independently and is null when missing or not observable.
                         type: object
                         additionalProperties: false
@@ -317,7 +317,7 @@ components:
               additionalProperties: false
               required: [name, metrics]
               properties:
-                name: { const: ERP4US_BUSINESS_EVENTS_V1 }
+                name: { const: NABS_BUSINESS_EVENTS_V1 }
                 metrics:
                   $ref: '#/components/schemas/NatsStreamMetrics'
             consumers:

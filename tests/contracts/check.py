@@ -262,7 +262,7 @@ def check_article_classification(api):
     opt_in = {"$ref": "#/components/parameters/ClassificationTypes"}
     header = api["components"]["parameters"]["ClassificationTypes"]
     assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
-        "header", "X-Erp4us-Classification-Types", {"type": "string", "const": "boolean"}, False,
+        "header", "X-Nabs-Classification-Types", {"type": "string", "const": "boolean"}, False,
     )
     assert opt_in in path["parameters"]
     for route in ("/v1/classification/attributes/{id}", "/v1/articles/{id}/classification",
@@ -274,7 +274,7 @@ def check_article_classification(api):
     range_opt_in = {"$ref": "#/components/parameters/ClassificationConstraints"}
     header = api["components"]["parameters"]["ClassificationConstraints"]
     assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
-        "header", "X-Erp4us-Classification-Constraints", {"type": "string", "const": "numeric-range"}, False,
+        "header", "X-Nabs-Classification-Constraints", {"type": "string", "const": "numeric-range"}, False,
     )
     for route in ("/v1/classification/attributes/{id}", "/v1/classification/attributes/{id}/localized"):
         assert range_opt_in in api["paths"][route]["parameters"]
@@ -284,7 +284,7 @@ def check_article_classification(api):
     membership_opt_in = {"$ref": "#/components/parameters/ClassificationMultiSelect"}
     header = api["components"]["parameters"]["ClassificationMultiSelect"]
     assert (header["in"], header["name"], header["schema"], header.get("required", False)) == (
-        "header", "X-Erp4us-Classification-Multi-Select", {"type": "string", "const": "true"}, False,
+        "header", "X-Nabs-Classification-Multi-Select", {"type": "string", "const": "true"}, False,
     )
     assert membership_opt_in in path["parameters"]
     for route in ("/v1/classification/attributes/{id}", "/v1/classification/attributes/{id}/localized",
@@ -346,7 +346,7 @@ def check_execution_readiness_api(inventory):
     assert set(operation["responses"]) == {"200", "400", "401", "403", "404", "409", "503"}
     assert operation["responses"]["200"]["headers"]["Cache-Control"]["schema"]["const"] == "no-store"
     assert {(p["in"], p["name"]) for p in operation["parameters"]} == {
-        ("header", "X-Erp4us-Tenant"), ("header", "X-Erp4us-Organization"),
+        ("header", "X-Nabs-Tenant"), ("header", "X-Nabs-Organization"),
         ("path", "order_id"), ("path", "line_id"), ("path", "sku"), ("path", "revision"),
     }
 
@@ -723,11 +723,11 @@ def check_production_completion_contracts(manufacturing):
                           ("serviceVersion", "Service-Version"), ("messageId", "Message-Id"),
                           ("correlationId", "Correlation-Id"), ("sourceService", "Source"),
                           ("tenantId", "Tenant-Id"), ("organizationId", "Organization-Id")):
-        assert headers[f"Erp4us-{header}"] == event[field]
+        assert headers[f"Nabs-{header}"] == event[field]
     assert headers["Content-Type"] == "application/json"
     assert headers["Nats-Msg-Id"] == event["messageId"] == event["correlationId"]
     assert len({event["messageId"], payload["completionId"], payload["runId"]}) == 3
-    assert "Erp4us-Causation-Id" not in headers
+    assert "Nabs-Causation-Id" not in headers
     assert len(json.dumps(event).encode()) <= 7 * 1024
     for wire_field, release_field in (("runId", "run_id"), ("orderId", "order_id"), ("lineId", "line_id"),
                                       ("planId", "plan_id"), ("outputPieces", "output_pieces"),
@@ -755,7 +755,7 @@ def check_production_completion_contracts(manufacturing):
     conflict = api_validator(manufacturing, "RunCompletionConflict")
     conflict.validate({"code": "quantity_variance"})
     assert not conflict.is_valid({"code": "quantity_variance", "result": accepted})
-    for change in ({"sourceService": "erp4us.inventory"}, {"schemaVersion": "1.1.0"},
+    for change in ({"sourceService": "nabs.inventory"}, {"schemaVersion": "1.1.0"},
                    {"protocolVersion": "1.0.1"}, {"causationId": str(uuid4())}):
         assert not wire.is_valid({**event, **change})
     for key in ("tenantId", "organizationId", "actor"):
@@ -780,7 +780,7 @@ def check_production_stock_posted():
                           ("correlationId", "Correlation-Id"), ("causationId", "Causation-Id"),
                           ("sourceService", "Source"), ("tenantId", "Tenant-Id"),
                           ("organizationId", "Organization-Id")):
-        assert headers[f"Erp4us-{header}"] == event[field]
+        assert headers[f"Nabs-{header}"] == event[field]
     assert headers["Content-Type"] == "application/json"
     assert headers["Nats-Msg-Id"] == event["messageId"]
     assert event["causationId"] == parent["messageId"]
@@ -806,7 +806,7 @@ def check_production_stock_posted():
     for change in ({"outputPieces": "0"}, {"outputPieces": 10}, {"unit": "KG"},
                    {"warehouseId": str(uuid4())}, {"freeStock": "10"}, {"shipped": True}):
         assert not wire.is_valid({**event, "payload": {**payload, **change}})
-    for change in ({"sourceService": "erp4us.manufacturing"}, {"protocolVersion": "1.0.1"},
+    for change in ({"sourceService": "nabs.manufacturing"}, {"protocolVersion": "1.0.1"},
                    {"schemaVersion": "1.1.0"}, {"causationId": None}):
         assert not wire.is_valid({**event, **change})
     for key in ("tenantId", "organizationId", "actor", "causationId"):
@@ -980,7 +980,7 @@ def check_dispatch_contracts(sales):
     ]
     assert len(parameters) == 4 and all(param["required"] for param in parameters)
     assert {(param["in"], param["name"]) for param in parameters} == {
-        ("header", "X-Erp4us-Tenant"), ("header", "X-Erp4us-Organization"),
+        ("header", "X-Nabs-Tenant"), ("header", "X-Nabs-Organization"),
         ("path", "order_id"), ("path", "line_id"),
     }
     get, post = resource["get"], resource["post"]
@@ -1033,8 +1033,8 @@ def check_dispatch_contracts(sales):
     assert not conflict.is_valid({"code": "ship_complete_required", "dispatch": pending})
 
     confirmation = load(ROOT / "examples/nats/sales-order-confirmed-v1.json")
-    command = check_dispatch_message("ship-complete", "command", "erp4us.sales", "erp4us.inventory")
-    posted = check_dispatch_message("stock-posted", "event", "erp4us.inventory", "erp4us.sales")
+    command = check_dispatch_message("ship-complete", "command", "nabs.sales", "nabs.inventory")
+    posted = check_dispatch_message("stock-posted", "event", "nabs.inventory", "nabs.sales")
     production_posted = load(ROOT / "examples/nats/inventory-production-run-stock-posted-v1.json")["envelope"]
     assert not validator("nats-inventory-dispatch-stock-posted-v1.json").is_valid(production_posted)
     payload = command["payload"]
@@ -1071,19 +1071,19 @@ def check_dispatch_message(action, kind, source, other_owner):
                           ("serviceVersion", "Service-Version"), ("messageId", "Message-Id"),
                           ("correlationId", "Correlation-Id"), ("sourceService", "Source"),
                           ("tenantId", "Tenant-Id"), ("organizationId", "Organization-Id")):
-        assert headers[f"Erp4us-{header}"] == event[field]
+        assert headers[f"Nabs-{header}"] == event[field]
     assert source == event["sourceService"]
     assert headers["Content-Type"] == "application/json"
     assert headers["Nats-Msg-Id"] == event["messageId"]
     assert len(json.dumps(event).encode()) <= 7 * 1024
     required = ["tenantId", "organizationId", "actor"]
     if kind == "command":
-        assert "Erp4us-Causation-Id" not in headers
+        assert "Nabs-Causation-Id" not in headers
         assert not wire.is_valid({**event, "causationId": event["messageId"]})
         assert not wire.is_valid({**event, "payload": {**event["payload"], "postingId": event["messageId"]}})
     else:
         required.append("causationId")
-        assert headers["Erp4us-Causation-Id"] == event["causationId"]
+        assert headers["Nabs-Causation-Id"] == event["causationId"]
         assert not wire.is_valid({**event, "payload": {
             field: value for field, value in event["payload"].items() if field != "postingId"
         }})
@@ -1113,7 +1113,7 @@ def check_receipt_intent_api(inventory, first_posted, second_posted):
                   for param in intent["parameters"]]
     assert len(parameters) == 6
     assert {(p["in"], p["name"]) for p in parameters} == {
-        ("header", "X-Erp4us-Tenant"), ("header", "X-Erp4us-Organization"),
+        ("header", "X-Nabs-Tenant"), ("header", "X-Nabs-Organization"),
         ("path", "order_id"), ("path", "line_id"), ("path", "purchase_order_id"), ("path", "purchase_line_id"),
     }
     for param in parameters:
@@ -1210,15 +1210,15 @@ def check_receipt_contracts(procurement, inventory):
                           ("serviceVersion", "Service-Version"), ("messageId", "Message-Id"),
                           ("correlationId", "Correlation-Id"), ("sourceService", "Source"),
                           ("tenantId", "Tenant-Id"), ("organizationId", "Organization-Id")):
-        assert headers[f"Erp4us-{header}"] == event[field]
+        assert headers[f"Nabs-{header}"] == event[field]
     assert headers["Content-Type"] == "application/json"
     assert headers["Nats-Msg-Id"] == event["messageId"] == event["correlationId"] != payload["receiptId"]
-    assert "Erp4us-Causation-Id" not in headers
+    assert "Nabs-Causation-Id" not in headers
     assert len(json.dumps(event).encode()) <= 7 * 1024
     for field in ("tenantId", "organizationId", "actor"):
         assert not wire.is_valid({key: value for key, value in event.items() if key != field})
     for patch in ({"protocolVersion": "1.0.1"}, {"schemaVersion": "1.1.0"},
-                  {"sourceService": "erp4us.procurement"}, {"causationId": event["messageId"]},
+                  {"sourceService": "nabs.procurement"}, {"causationId": event["messageId"]},
                   {"messageType": sample["subject"].replace(event["tenantId"], "system")}):
         assert not wire.is_valid({**event, **patch})
     for patch in ({"receiptSequence": 0}, {"receiptSequence": "1"}, {"unit": "KG"},
@@ -1519,7 +1519,7 @@ def check_goods_receipt(inventory):
     for bad in ({"revision": 1}, {"lines": []}, {"expectedDate": "06.01.2027"}, {"tenantId": str(uuid4())}):
         assert not issued_wire.is_valid({**issued, "payload": {**issued["payload"], **bad}}), bad
     assert not cancelled_wire.is_valid({**cancelled, "payload": {**cancelled["payload"], "revision": 2}})
-    assert not cancelled_wire.is_valid({**cancelled, "sourceService": "erp4us.inventory"})
+    assert not cancelled_wire.is_valid({**cancelled, "sourceService": "nabs.inventory"})
     sent = recorded["payload"]["lines"][0]
     for bad in ({"quantity": {"value": "0", "unit": "EA"}}, {"receivedTotal": {"value": "1", "unit": "KG"}}):
         assert not recorded_wire.is_valid({**recorded, "payload": {**recorded["payload"], "lines": [{**sent, **bad}]}})
@@ -1597,7 +1597,7 @@ def check_shipment(inventory, sales):
     for bad in ([], ["M-1"], [{"serialNumber": ""}], [{"serialNumber": " M-1"}], [{}]):
         assert not recorded_wire.is_valid(
             {**recorded, "payload": {**sent, "lines": [{**wire_line, "serials": bad}]}}), bad
-    assert not recorded_wire.is_valid({**recorded, "sourceService": "erp4us.sales"})
+    assert not recorded_wire.is_valid({**recorded, "sourceService": "nabs.sales"})
     assert len(json.dumps(recorded).encode()) < 64 * 1024
     post = inventory["paths"]["/v1/inventory/sales-orders/{order_id}/shipments"]["post"]["responses"]
     assert {"200", "201", "404", "409", "422"} <= set(post)
@@ -2420,7 +2420,7 @@ for route, example in ((released_route, "article-version-released-v1.json"),
     for field, header in (("protocolVersion", "Protocol-Version"), ("schemaVersion", "Schema-Version"),
                           ("tenantId", "Tenant-Id"), ("organizationId", "Organization-Id"),
                           ("serviceVersion", "Service-Version"), ("messageId", "Message-Id")):
-        assert message["headers"][f"Erp4us-{header}"] == body[field]
+        assert message["headers"][f"Nabs-{header}"] == body[field]
     assert wire.is_valid({**body, "payload": {**body["payload"], "optionalExtra": True}})
     assert not wire.is_valid({**body, "schemaVersion": "2.0.0"})
     assert not wire.is_valid({**body, "protocolVersion": "2.0.0"})
@@ -2599,15 +2599,15 @@ envelope = validator("event-envelope-v1.json")
 event = {
     "messageId": str(uuid4()), "messageType": "business.sales.order.confirmed.v1",
     "schemaVersion": 1, "timestamp": "2026-11-23T12:00:00Z", "tenantId": str(uuid4()),
-    "actor": {"kind": "service", "id": "erp4us.sales"}, "correlationId": str(uuid4()),
-    "sourceService": "erp4us.sales", "payload": {"orderId": str(uuid4())},
+    "actor": {"kind": "service", "id": "nabs.sales"}, "correlationId": str(uuid4()),
+    "sourceService": "nabs.sales", "payload": {"orderId": str(uuid4())},
 }
 envelope.validate(event)
 assert not envelope.is_valid({**event, "tenantId": "not-a-uuid"})
 registered = validator("article-registered-v1.json")
 article_event = {
     **event, "messageType": "business.master-data.article.registered.v1",
-    "sourceService": "erp4us.master-data", "organizationId": str(uuid4()),
+    "sourceService": "nabs.master-data", "organizationId": str(uuid4()),
     "payload": {"articleId": str(uuid4()), "revision": 1},
 }
 registered.validate(article_event)

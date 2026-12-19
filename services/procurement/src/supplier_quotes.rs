@@ -10,13 +10,13 @@ use self::exact_net::ExactNet;
 use crate::{
     Scope, budget_policy::JsonObject, drafts::Status, material_plan::canonical_id, terms::Supplier,
 };
-use erp4us_values::{Decimal, Money, UnitPrice, ValueContext, line_net, line_ratio};
+use nabs_values::{Decimal, Money, UnitPrice, ValueContext, line_net, line_ratio};
 use procurement::values::{self, is_multiple_of, positive_in, times};
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 pub(super) use self::unit_roles::UnitRoles;
-pub(super) use erp4us_values::{Currency, Quantity};
+pub(super) use nabs_values::{Currency, Quantity};
 
 pub(super) fn stock_shortage_valid(shortage: &Quantity, increment: &Quantity) -> bool {
     positive_in(increment, increment.unit.as_str()).is_some_and(|step| {
@@ -156,10 +156,10 @@ impl Policy {
         }
     }
 
-    const fn rounding(self) -> erp4us_values::Rounding {
+    const fn rounding(self) -> nabs_values::Rounding {
         match self {
-            Self::HalfEven => erp4us_values::Rounding::HalfEven,
-            Self::HalfUp => erp4us_values::Rounding::HalfUp,
+            Self::HalfEven => nabs_values::Rounding::HalfEven,
+            Self::HalfUp => nabs_values::Rounding::HalfUp,
         }
     }
 
@@ -284,9 +284,9 @@ pub(super) enum Failure {
     Unavailable,
 }
 
-/// Owner-published unit codes: `erp4us-values` unit codes without `_`.
+/// Owner-published unit codes: `nabs-values` unit codes without `_`.
 fn valid_unit(unit: &str) -> bool {
-    unit.parse::<erp4us_values::UnitCode>().is_ok() && !unit.contains('_')
+    unit.parse::<nabs_values::UnitCode>().is_ok() && !unit.contains('_')
 }
 
 impl PackRule {
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(calculate(&overflow), Err(Failure::Invalid));
     }
 
-    /// Drafts stored before Procurement used `erp4us-values` still read and still pass the
+    /// Drafts stored before Procurement used `nabs-values` still read and still pass the
     /// saved-rounding check, with half-even and half-up evidence.
     #[test]
     fn stored_drafts_still_read_and_recompute() {

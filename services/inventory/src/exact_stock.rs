@@ -2,8 +2,8 @@
 
 use crate::stock_identity::CatalogStock;
 pub(crate) use crate::values::{MICRO, STOCK_LIMIT, StockQuantity};
-pub(crate) use erp4us_values::Quantity;
 use mongodb::bson::{self, Document, doc};
+pub(crate) use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const VERSION: i32 = 2;
@@ -55,7 +55,7 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    /// A pool as Inventory stored it before it used `erp4us-values`: the same text shape.
+    /// A pool as Inventory stored it before it used `nabs-values`: the same text shape.
     #[test]
     fn stored_pools_still_read() {
         let stock = CatalogStock {

@@ -12,8 +12,8 @@ use crate::{
         readiness::{InputEvidence, Unavailable},
     },
 };
-use erp4us_identity::Scope;
 use mongodb::bson::{Document, doc};
+use nabs_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 

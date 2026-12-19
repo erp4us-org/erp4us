@@ -31,8 +31,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use erp4us_identity::Auth;
 use mongodb::Collection;
+use nabs_identity::Auth;
 use serde::Serialize;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -41,9 +41,9 @@ use uuid::Uuid;
 const READ: &str = "master-data.classification.read";
 const DEFINE: &str = "master-data.classification.define";
 const ASSIGN: &str = "master-data.classification.assign";
-const CLASSIFICATION_TYPES: &str = "x-erp4us-classification-types";
-const CLASSIFICATION_CONSTRAINTS: &str = "x-erp4us-classification-constraints";
-const CLASSIFICATION_MULTI_SELECT: &str = "x-erp4us-classification-multi-select";
+const CLASSIFICATION_TYPES: &str = "x-nabs-classification-types";
+const CLASSIFICATION_CONSTRAINTS: &str = "x-nabs-classification-constraints";
+const CLASSIFICATION_MULTI_SELECT: &str = "x-nabs-classification-multi-select";
 const MULTI_SELECT_OPT_IN: &str = "Multi-select classification requires multi-select opt-in";
 
 fn opted_in(headers: &HeaderMap, name: &'static str, feature: &str) -> bool {

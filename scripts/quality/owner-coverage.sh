@@ -22,7 +22,7 @@ sdk=$scratch/sdk
 sh scripts/quality/checkout-sdk.sh "$sdk"
 cd "$sdk"
 cargo llvm-cov --workspace --locked --remap-path-prefix --no-report
-for package in erp4us-identity erp4us-messaging; do
+for package in nabs-identity nabs-messaging; do
     cargo llvm-cov report --locked --remap-path-prefix -p "$package" --lcov --output-path "$out/$package.lcov"
 done
 git rev-parse HEAD > "$out/sdk-source-commit.txt"

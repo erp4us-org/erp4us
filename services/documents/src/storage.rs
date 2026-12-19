@@ -1,5 +1,5 @@
 //! Documents configuration and error mapping for the shared private S3 transport.
-use erp4us_s3::{PutMode, Settings, Storage as Transport, StorageError as TransportError};
+use nabs_s3::{PutMode, Settings, Storage as Transport, StorageError as TransportError};
 use std::{env, io, path::Path, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]

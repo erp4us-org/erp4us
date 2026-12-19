@@ -1,6 +1,6 @@
 //! The sender's letterhead: a revision of the Master Data company profile as Sales keeps it, so
 //! every document issued with that revision prints the same header and footer.
-pub(crate) use erp4us_letter::Letterhead;
+pub(crate) use nabs_letter::Letterhead;
 
 #[cfg(test)]
 pub(crate) mod tests {

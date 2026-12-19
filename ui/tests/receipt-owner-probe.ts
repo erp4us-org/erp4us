@@ -31,8 +31,8 @@ async function withReceiver<T>(
       throw new Error('No verified receiver session request');
     return await run(page, {
       Authorization: bearer,
-      'X-Erp4us-Tenant': tenant,
-      'X-Erp4us-Organization': organization,
+      'X-Nabs-Tenant': tenant,
+      'X-Nabs-Organization': organization,
     });
   } finally {
     await context.close();
@@ -78,8 +78,8 @@ export async function verifyReceiptOwners(
       );
       const receiptPath = `${planPath}/purchase-orders/${line['purchase_order_id']}/lines/${line['purchase_line_id']}/receipts`;
       for (const denied of [
-        { ...headers, 'X-Erp4us-Tenant': otherTenant },
-        { ...headers, 'X-Erp4us-Organization': otherOrganization },
+        { ...headers, 'X-Nabs-Tenant': otherTenant },
+        { ...headers, 'X-Nabs-Organization': otherOrganization },
       ]) {
         expect(
           (

@@ -14,7 +14,7 @@ use crate::workspace::{
     owner::{Owner, Owners},
 };
 use axum::http::StatusCode;
-use erp4us_values::Money;
+use nabs_values::Money;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;

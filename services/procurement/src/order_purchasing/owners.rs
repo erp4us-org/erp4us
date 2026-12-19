@@ -4,16 +4,16 @@
 use super::{ArticleFacts, ArticleVersion, Coverage, Part, Pieces, PreferredSupplier, PriceBreak};
 use crate::{Scope, master_data, material_plan::canonical_id, owner_http, terms::Supplier};
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_owner_http::hyper_transport::Peer;
-use erp4us_values::{Quantity, UnitPrice};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use nabs_owner_http::hyper_transport::Peer;
+use nabs_values::{Quantity, UnitPrice};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashMap, env, io, sync::Arc};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-const INVENTORY_SETTING: &str = "ERP4US_PROCUREMENT_INVENTORY_AUTHORITY";
+const INVENTORY_SETTING: &str = "NABS_PROCUREMENT_INVENTORY_AUTHORITY";
 const MAX_COVERAGE_BYTES: usize = 256 * 1024;
 /// Up to 10 warehouses with 500 waiting lines and 500 purchase order lines each.
 const MAX_ARTICLE_STOCK_BYTES: usize = 4 * 1024 * 1024;

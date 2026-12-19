@@ -2,7 +2,7 @@
 //! reports each one; Sales keeps them on the order to show shipped and open quantities and to
 //! print the delivery note.
 use super::{Draft, Line, Status, valid_pieces};
-use erp4us_values::{Decimal, Quantity};
+use nabs_values::{Decimal, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

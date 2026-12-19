@@ -9,13 +9,13 @@ use crate::{
         Quotation, Status,
     },
 };
-use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{self, Document, doc},
     error::Error,
     options::{CollectionOptions, IndexOptions, ReadConcern, ReturnDocument, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -123,9 +123,9 @@ impl SavedQuotation {
 
     /// The quotation's own timeline: drafted, issued, the customer's decision and the order it
     /// became, with the quotation PDF once issued.
-    pub(crate) fn timeline(&self) -> erp4us_record_file::Timeline {
+    pub(crate) fn timeline(&self) -> nabs_record_file::Timeline {
         use super::timeline::{ORDER, QUOTATION, path};
-        use erp4us_record_file::{Attachment, Entry, Link, RecordRef, Severity, Source, Timeline};
+        use nabs_record_file::{Attachment, Entry, Link, RecordRef, Severity, Source, Timeline};
         let number = self.issuance.as_ref().map(|i| i.quotation_number.clone());
         let record = RecordRef::new(QUOTATION, self.id, number.as_deref());
         let mut timeline = Timeline::new(record.clone());

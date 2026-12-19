@@ -122,8 +122,8 @@ test('proposed platform diagnostics are independent, bounded and cleared with th
     const cursor = searchParams.get('cursor');
     requests.push({ principal, path, cursor });
     expect(request.method()).toBe('GET');
-    expect(headers['x-erp4us-tenant']).toBeUndefined();
-    expect(headers['x-erp4us-organization']).toBeUndefined();
+    expect(headers['x-nabs-tenant']).toBeUndefined();
+    expect(headers['x-nabs-organization']).toBeUndefined();
     if (path === '/v1/admin/application-health' && principal === 'monitor') {
       return route.fulfill({
         json: {

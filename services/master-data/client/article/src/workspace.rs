@@ -1,7 +1,7 @@
 //! Scoped, read-only Article goals on the Registry Workspace route.
 
 use crate::{Scope, SearchResults, ValidationError, article_path, search_text, valid_article};
-use erp4us_owner_http::{
+use nabs_owner_http::{
     Method, Request,
     hyper_transport::{
         Error as TransportError, HeaderValue, JsonResponseError, Peer, check_no_store_json_response,

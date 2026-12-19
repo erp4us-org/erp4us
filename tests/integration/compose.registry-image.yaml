@@ -20,7 +20,7 @@ services:
     volumes:
       - driver:/test:ro
   registry:
-    image: erp4us-ci-registry:latest
+    image: nabs-ci-registry:latest
     platform: linux/amd64
     pull_policy: never
     network_mode: service:fixture
@@ -31,12 +31,12 @@ services:
     pids_limit: 64
     stop_signal: SIGINT
     environment:
-      - ERP4US_WORKSPACE_INTENT_CONFIG
-      - ERP4US_REGISTRY_PORT=18090
-      - ERP4US_REGISTRY_MONGO_URI=mongodb://127.0.0.1:27017/registry?directConnection=true
-      - ERP4US_IDENTITY_POLICY=/fixture/policy.json
-      - ERP4US_ISSUER_JWKS=/fixture/issuer-jwks.json
-      - ERP4US_OBSERVER_APPROVAL=/fixture/approval.json
+      - NABS_WORKSPACE_INTENT_CONFIG
+      - NABS_REGISTRY_PORT=18090
+      - NABS_REGISTRY_MONGO_URI=mongodb://127.0.0.1:27017/registry?directConnection=true
+      - NABS_IDENTITY_POLICY=/fixture/policy.json
+      - NABS_ISSUER_JWKS=/fixture/issuer-jwks.json
+      - NABS_OBSERVER_APPROVAL=/fixture/approval.json
     volumes:
       - config:/fixture:ro
     healthcheck:
@@ -45,7 +45,7 @@ services:
         - /bin/bash
         - -ec
         - |
-          exec 3<>/dev/tcp/127.0.0.1/"$$ERP4US_REGISTRY_PORT"
+          exec 3<>/dev/tcp/127.0.0.1/"$$NABS_REGISTRY_PORT"
           printf 'GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
           read -r status <&3
           [[ $$status == 'HTTP/1.1 204 '* ]]

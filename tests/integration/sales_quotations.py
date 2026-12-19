@@ -50,8 +50,8 @@ def order_fields(offer):
 
 def pdf(path):
     req = Request(ORIGIN + path + "/pdf", headers={
-        "Authorization": f"Bearer {token()}", "X-Erp4us-Tenant": TENANT,
-        "X-Erp4us-Organization": ORGANIZATION,
+        "Authorization": f"Bearer {token()}", "X-Nabs-Tenant": TENANT,
+        "X-Nabs-Organization": ORGANIZATION,
     })
     try:
         response = urlopen(req, timeout=7)

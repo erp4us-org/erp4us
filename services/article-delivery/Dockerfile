@@ -22,9 +22,9 @@ RUN echo "Debian security refresh: ${SECURITY_REFRESH:-unset}" \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/article-delivery /usr/local/bin/article-delivery
-# GET /v1/version reports the build; publish passes both (erp4us-platform#307).
-ARG ERP4US_BUILD_COMMIT=
-ARG ERP4US_BUILD_DATE=
-ENV ERP4US_BUILD_COMMIT=$ERP4US_BUILD_COMMIT ERP4US_BUILD_DATE=$ERP4US_BUILD_DATE
+# GET /v1/version reports the build; publish passes both (platform#307).
+ARG NABS_BUILD_COMMIT=
+ARG NABS_BUILD_DATE=
+ENV NABS_BUILD_COMMIT=$NABS_BUILD_COMMIT NABS_BUILD_DATE=$NABS_BUILD_DATE
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/article-delivery"]

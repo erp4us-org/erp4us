@@ -42,7 +42,7 @@ class IdentityImageTests(unittest.TestCase):
                 shutil.copyfile(ROOT / path, root / path)
 
             inputs = sorted(path.relative_to(root).as_posix() for path in (root / CONTEXT).iterdir())
-            image = "ghcr.io/erp4us-org/preview-keycloak@sha256:" + "a" * 64
+            image = "ghcr.io/notbs-org/preview-keycloak@sha256:" + "a" * 64
             source = "b" * 40
             (root / PIN).write_text(json.dumps({
                 "image": image,

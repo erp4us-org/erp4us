@@ -7,7 +7,6 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use erp4us_service_runtime::mongo::Ping;
 use futures_util::{TryStreamExt, future::join_all};
 use mongodb::{
     Client, Database, IndexModel,
@@ -15,12 +14,13 @@ use mongodb::{
     error::ErrorKind,
     options::{ClientOptions, ReadPreference, SelectionCriteria},
 };
+use nabs_service_runtime::mongo::Ping;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, env, io, path::Path, sync::Arc};
 use tokio::{sync::Semaphore, time::timeout};
 
-const CONFIG: &str = "ERP4US_DIAGNOSTICS_MONGODB_FILE";
-const URI_FILE: &str = "ERP4US_DIAGNOSTICS_MONGODB_URI_FILE";
+const CONFIG: &str = "NABS_DIAGNOSTICS_MONGODB_FILE";
+const URI_FILE: &str = "NABS_DIAGNOSTICS_MONGODB_URI_FILE";
 const PERMISSION: &str = "platform.database.read";
 const COLLECTION_LIMIT: usize = 16;
 const INDEX_LIMIT: usize = 64;

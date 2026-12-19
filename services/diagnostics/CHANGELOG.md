@@ -3,7 +3,7 @@
 ## 0.3.0
 
 - Restart any business service, not only Manufacturing, through the
-  installation's host agent (`erpctl agent`).
+  installation's host agent (`nabsctl agent`).
 - Add `GET /v1/admin/service-releases` (installed, available and previous image
   per service) and `/v1/admin/service-updates:preview|execute` to update one
   service to the image of the platform's images.lock or roll it back, with the

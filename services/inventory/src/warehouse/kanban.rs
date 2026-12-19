@@ -2,7 +2,6 @@
 //! fulfillment moves stock. The request outcome shares the movement transaction.
 use super::{Layout, Reject, journal, relocation, stock::CountSnapshot, store, transfer};
 use crate::{Unit, netting, preview, stock_admission};
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
@@ -10,6 +9,7 @@ use mongodb::{
     error::{Error, Result},
     options::{Hint, IndexOptions},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 

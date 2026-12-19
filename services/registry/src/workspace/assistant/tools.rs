@@ -6,7 +6,7 @@ use super::super::{
     owner::{ArticleRanking, Missing, Observation, Owner, Owners},
 };
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;

@@ -6,7 +6,7 @@ use crate::{
     Scope, ScopedTransport, UpdateQuotation, ValidationError, check_id,
     dispatch::{ConflictBody, DispatchBody},
 };
-use erp4us_owner_http::{
+use nabs_owner_http::{
     AsyncScopedTransport, ExchangeError, MetadataError, ResponseWithMetadata, check_exchange,
     exchange_with,
 };

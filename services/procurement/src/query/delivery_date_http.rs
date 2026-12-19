@@ -108,7 +108,7 @@ async fn propose_for_lines(
     let ask: Ask = body(&api, request).await?;
     if !(1..=MAX_LINES).contains(&ask.lines.len())
         || ask.lines.iter().any(|line| {
-            !erp4us_article_code::is_valid(&line.sku)
+            !nabs_article_code::is_valid(&line.sku)
                 || line.quantity.0 == 0
                 || line
                     .product_revision

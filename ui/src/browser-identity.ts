@@ -12,7 +12,7 @@ interface Pending {
   state: string;
   created: number;
 }
-const PENDING = 'erp4us.preview-pkce';
+const PENDING = 'nabs.preview-pkce';
 const validRandom = (value: unknown) =>
   typeof value === 'string' && /^[\w-]{43}$/.test(value);
 const encode = (bytes: Uint8Array) =>
@@ -54,14 +54,14 @@ export class BrowserIdentity {
       const executionPreview = executionFlag === true;
       // Only the two reviewed loopback origin/issuer pairs can initiate sign-in.
       const issuer = executionPreview
-        ? 'https://127.0.0.1:19443/realms/erp4us-execution'
-        : 'https://127.0.0.1:9443/realms/erp4us-preview';
+        ? 'https://127.0.0.1:19443/realms/nabs-execution'
+        : 'https://127.0.0.1:9443/realms/nabs-preview';
       const origin = executionPreview
         ? 'http://127.0.0.1:14200'
         : 'http://127.0.0.1:4200';
       if (
         config.issuer !== issuer ||
-        config.clientId !== 'erp4us-workspace' ||
+        config.clientId !== 'nabs-workspace' ||
         location.origin !== origin ||
         (executionFlag !== undefined && typeof executionFlag !== 'boolean')
       )

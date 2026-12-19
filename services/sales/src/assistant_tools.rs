@@ -9,11 +9,11 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use erp4us_assistant_tools::{
+use nabs_assistant_tools::{
     CATALOG_PATH, Catalog, Column, ColumnType, Param, ParamType, Spec, Table, money,
 };
-use erp4us_identity::Denial;
-use erp4us_values::Money;
+use nabs_identity::Denial;
+use nabs_values::Money;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use time::{Date, Month, OffsetDateTime};
@@ -142,7 +142,7 @@ fn invoice_tools() -> [Spec; 3] {
 
 async fn sales_table(
     app: &Sales,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     spec: &Spec,
     now: OffsetDateTime,
 ) -> Result<Table, StatusCode> {

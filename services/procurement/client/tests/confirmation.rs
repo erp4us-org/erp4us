@@ -1,5 +1,5 @@
-use erp4us_owner_http::{MetadataError, ResponseMetadata, ResponseWithMetadata};
-use erp4us_procurement::{
+use nabs_owner_http::{MetadataError, ResponseMetadata, ResponseWithMetadata};
+use nabs_procurement::{
     AsyncClient, AsyncScopedTransport, CONFIRMATION_MAX_REPLY_BYTES, ConfirmationCommand,
     ConfirmationOutcome, ConfirmationResolution, DeliveryDate, Error, FieldStatus, MailSource,
     Method, OwnerError, PurchaseLineKey, ReadError, Request, Response, Scope,

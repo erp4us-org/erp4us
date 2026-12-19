@@ -25,8 +25,8 @@ own records.
 
 | Message | Subject | Stream |
 |---|---|---|
-| [Ship-complete command](schemas/nats-inventory-dispatch-ship-complete-v1.json) (Sales → Inventory) | `v1.business.<tenant>.inventory.command.dispatch.ship-complete.v1` | `ERP4US_BUSINESS_COMMANDS_V1` |
-| [Stock posted](schemas/nats-inventory-dispatch-stock-posted-v1.json) (Inventory → Sales) | `v1.business.<tenant>.inventory.event.dispatch.stock-posted.v1` | `ERP4US_BUSINESS_EVENTS_V1` |
+| [Ship-complete command](schemas/nats-inventory-dispatch-ship-complete-v1.json) (Sales → Inventory) | `v1.business.<tenant>.inventory.command.dispatch.ship-complete.v1` | `NABS_BUSINESS_COMMANDS_V1` |
+| [Stock posted](schemas/nats-inventory-dispatch-stock-posted-v1.json) (Inventory → Sales) | `v1.business.<tenant>.inventory.event.dispatch.stock-posted.v1` | `NABS_BUSINESS_EVENTS_V1` |
 
 Envelope and headers follow [nats-messaging](../docs/specifications/nats-messaging.md); bodies are
 at most 7 KiB, quantities are whole `EA` from 1 to 1000. Both sides publish from the outbox.

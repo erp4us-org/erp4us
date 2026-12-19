@@ -3,7 +3,7 @@
 
 use super::SavedDispatch;
 use crate::domain::{Unit, from_v1_pieces, valid_product_revision, valid_sku};
-use erp4us_messaging::{
+use nabs_messaging::{
     Actor, Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope, Version,
 };
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,7 @@ impl Contract for ShipComplete {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_COMMANDS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_COMMANDS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         if [
@@ -115,7 +115,7 @@ impl StockPosted {
     }
 
     fn check_event(event: Envelope<Self>) -> Result<Envelope<Self>, Error> {
-        if event.source_service != "erp4us.inventory"
+        if event.source_service != "nabs.inventory"
             || event.message_id == event.payload.posting_id
             || !OffsetDateTime::parse(&event.timestamp, &Rfc3339)
                 .is_ok_and(|clock| clock.offset().is_utc())
@@ -137,7 +137,7 @@ impl Contract for StockPosted {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         if self.posting_id.is_nil() {
@@ -228,7 +228,7 @@ impl PendingCommand {
                 .to_offset(UtcOffset::UTC)
                 .format(&Rfc3339)
                 .map_err(|_| invalid())?,
-            source_service: "erp4us.sales".into(),
+            source_service: "nabs.sales".into(),
             tenant_id: Some(line.tenant_id),
             organization_id: Some(line.organization_id),
             actor: Some(Actor {

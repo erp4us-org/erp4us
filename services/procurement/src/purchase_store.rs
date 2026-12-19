@@ -40,7 +40,7 @@ pub(super) struct Issue<'a> {
     pub terms: &'a terms_store::Store,
     pub approvals: &'a approval_store::Store,
     pub policy: Option<&'a budget_policy::Policy>,
-    pub identity: erp4us_identity::Scope,
+    pub identity: nabs_identity::Scope,
     /// The issuer's display name from the token, recorded with a new batch.
     pub actor_name: Option<String>,
     pub plan_id: Uuid,
@@ -116,7 +116,7 @@ impl Record {
 
     fn receipt_source(
         &self,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         plan_id: Uuid,
     ) -> Result<ReceiptSource, IssueFailure> {
         self.check_plan(plan_id)?;
@@ -183,7 +183,7 @@ impl Store {
 
     pub(super) async fn receipt_source(
         &self,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         plan_id: Uuid,
     ) -> Result<ReceiptSource, IssueFailure> {
         self.find(identity.into(), plan_id)
@@ -385,8 +385,8 @@ pub(super) mod tests {
         (scope, plan, record.to_document(scope).unwrap())
     }
 
-    fn identity(scope: Scope, actor: Uuid) -> erp4us_identity::Scope {
-        erp4us_identity::Scope {
+    fn identity(scope: Scope, actor: Uuid) -> nabs_identity::Scope {
+        nabs_identity::Scope {
             tenant: scope.tenant_id,
             organization: scope.organization_id,
             actor,

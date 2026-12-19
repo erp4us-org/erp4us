@@ -2,13 +2,11 @@ use super::{
     CODE, DEADLINE, canonical_id,
     store::{Fact, RETENTION, Store},
 };
-use erp4us_identity::Scope;
-use erp4us_messaging::{AckKind, ConnectOptions, Connection, JetStream, consumer, stream};
-use erp4us_notifications::{
-    Binding, Category, Channel, Details, ParameterValue, Producer, Severity,
-};
 use futures_util::StreamExt;
 use mongodb::bson::DateTime;
+use nabs_identity::Scope;
+use nabs_messaging::{AckKind, ConnectOptions, Connection, JetStream, consumer, stream};
+use nabs_notifications::{Binding, Category, Channel, Details, ParameterValue, Producer, Severity};
 use sha2::{Digest, Sha256};
 use std::{env, io, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -17,7 +15,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
 const DURABLE: &str = "workspace-shortage-v1";
 const ACK_WAIT: Duration = Duration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -216,7 +214,7 @@ async fn receive(
 fn fact(
     binding: &Binding<InventoryShortage>,
     scope: Scope,
-    message: &erp4us_messaging::Message,
+    message: &nabs_messaging::Message,
 ) -> Result<Option<Fact>, &'static str> {
     let headers = message.headers.as_ref().ok_or("invalid-wire")?;
     let event = binding
@@ -264,7 +262,7 @@ async fn project(
     binding: &Binding<InventoryShortage>,
     scope: Scope,
     store: &Store,
-    message: &erp4us_messaging::Message,
+    message: &nabs_messaging::Message,
     sequence: u64,
 ) -> mongodb::error::Result<AckKind> {
     let reason = match fact(binding, scope, message) {

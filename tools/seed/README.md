@@ -1,6 +1,6 @@
 # Synthetic seed
 
-`seed_master_data.py` loads an invented company through the services' public APIs; `erpctl demo-data`
+`seed_master_data.py` loads an invented company through the services' public APIs; `nabsctl demo-data`
 runs it. Every name, address and mailbox is made up. The same profile gives the same data on every run;
 dates count from the day of the run.
 

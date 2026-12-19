@@ -8,15 +8,15 @@ use axum::{
     response::Response,
     routing::get,
 };
-use erp4us_identity::{Auth, Denial, Scope};
-use erp4us_service_runtime::{
-    config,
-    lifecycle::{Lifecycle, ShutdownSignal},
-    mongo::{self, Ping},
-};
 use mongodb::{
     Database,
     bson::{Document, doc},
+};
+use nabs_identity::{Auth, Denial, Scope};
+use nabs_service_runtime::{
+    config,
+    lifecycle::{Lifecycle, ShutdownSignal},
+    mongo::{self, Ping},
 };
 use serde::Serialize;
 use std::{env, io, sync::Arc, time::Duration};
@@ -180,7 +180,7 @@ fn proof_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
 
 #[cfg(feature = "preview-receiving-proof")]
 pub(super) fn require_receiving_proof() -> io::Result<()> {
-    if proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())? {
+    if proof_setting(env::var("NABS_INVENTORY_RECEIVING_PROOF").as_deref())? {
         Ok(())
     } else {
         Err(io::Error::other(
@@ -194,10 +194,10 @@ pub(super) async fn serve(
     automation: Option<preview::Warehouse>,
     automation_production: bool,
 ) -> io::Result<()> {
-    let receiving_proof = proof_setting(env::var("ERP4US_INVENTORY_RECEIVING_PROOF").as_deref())?;
+    let receiving_proof = proof_setting(env::var("NABS_INVENTORY_RECEIVING_PROOF").as_deref())?;
     let auth = Auth::load(
-        &preview::required("ERP4US_IDENTITY_POLICY")?,
-        &preview::required("ERP4US_ISSUER_JWKS")?,
+        &preview::required("NABS_IDENTITY_POLICY")?,
+        &preview::required("NABS_ISSUER_JWKS")?,
     )?;
     let db = preview::open().await?;
     let client = db.client().clone();
@@ -231,7 +231,7 @@ pub(super) async fn serve(
     };
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-        .merge(erp4us_service_runtime::version::router("inventory"))
+        .merge(nabs_service_runtime::version::router("inventory"))
         .route(
             "/health/ready",
             get(move || async move {
@@ -312,15 +312,15 @@ pub(super) async fn serve(
         None => router,
     };
     // Keep hostnames as well as numeric bind addresses.
-    let bind = config::parse_or("ERP4US_BIND", String::from("127.0.0.1:8093"))
-        .map_err(io::Error::other)?;
+    let bind =
+        config::parse_or("NABS_BIND", String::from("127.0.0.1:8093")).map_err(io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let signal = ShutdownSignal::install()?;
     lifecycle.mark_started();
     let result = axum::serve(
         listener,
         router.layer(axum::middleware::map_response(
-            erp4us_owner_http::problem::fill_empty_errors,
+            nabs_owner_http::problem::fill_empty_errors,
         )),
     )
     .with_graceful_shutdown(async move {

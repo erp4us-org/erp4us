@@ -9,7 +9,7 @@ use crate::{
     preview,
     production_wire::CompletionRecorded,
 };
-use erp4us_messaging::HeaderMap;
+use nabs_messaging::HeaderMap;
 use std::collections::BTreeMap;
 
 const FRAME: &str = "NM-1100";
@@ -97,7 +97,7 @@ impl Scenario<'_> {
         let mut previous = None;
         for (number, &pieces) in lots.iter().enumerate() {
             let selection = Selection::new(
-                erp4us_identity::Scope {
+                nabs_identity::Scope {
                     tenant: self.sales.scope.tenant,
                     organization: self.sales.scope.organization,
                     actor: SCOPE.actor,
@@ -143,7 +143,7 @@ impl Scenario<'_> {
         let read = self
             .store
             .observe_before_production(
-                erp4us_identity::Scope {
+                nabs_identity::Scope {
                     tenant: self.sales.scope.tenant,
                     organization: self.sales.scope.organization,
                     actor: SCOPE.actor,
@@ -176,7 +176,7 @@ async fn mongo_reconciles_all_novamotion_materials_and_final_holds() {
     ))
     .unwrap();
     sale.validate().unwrap();
-    assert_eq!(sale.source_service, "erp4us.sales");
+    assert_eq!(sale.source_service, "nabs.sales");
     let fact = line_fact(&sale).unwrap();
     let scope = (sale.tenant_id.unwrap(), sale.organization_id.unwrap());
     run_scenario(&db, scope, fact, Finish::Standalone { uri: &uri }).await;
@@ -228,7 +228,7 @@ async fn run_scenario(db: &Database, scope: (Uuid, Uuid), sale: OrderFact, finis
         "sku": MODULE, "revision": "A", "pieces": PIECES.to_string(), "tree": &root, "materials": [],
     }))
     .unwrap();
-    let scope = erp4us_identity::Scope {
+    let scope = nabs_identity::Scope {
         tenant: warehouse.tenant,
         organization: warehouse.organization,
         actor: SCOPE.actor,
@@ -499,7 +499,7 @@ async fn prove_final_delivery(
     scope: Organization,
     example_headers: &Value,
     module: &[u8],
-) -> erp4us_messaging::JetStream {
+) -> nabs_messaging::JetStream {
     use crate::receipt::mongo::production::ResultOfPosting;
 
     let event: Envelope<CompletionRecorded> = serde_json::from_slice(module).unwrap();
@@ -509,7 +509,7 @@ async fn prove_final_delivery(
     for (header, value) in example_headers.as_object().unwrap() {
         headers.insert(header.as_str(), value.as_str().unwrap());
     }
-    for header in ["Erp4us-Message-Id", "Erp4us-Correlation-Id", "Nats-Msg-Id"] {
+    for header in ["Nabs-Message-Id", "Nabs-Correlation-Id", "Nats-Msg-Id"] {
         headers.insert(header, message.as_str());
     }
     let foreign = Organization {
@@ -522,14 +522,14 @@ async fn prove_final_delivery(
             .await,
         Err(Failure::Rejected(Reject::InvalidSource))
     );
-    headers.insert("Erp4us-Source", "erp4us.inventory");
+    headers.insert("Nabs-Source", "nabs.inventory");
     assert_eq!(
         store
             .post_production_delivery(scope, subject, &headers, module, NewOrReplay)
             .await,
         Err(Failure::Rejected(Reject::InvalidSource))
     );
-    headers.insert("Erp4us-Source", "erp4us.manufacturing");
+    headers.insert("Nabs-Source", "nabs.manufacturing");
     assert_eq!(
         store
             .post_production_delivery(scope, subject, &headers, module, ReplayOnly)
@@ -552,7 +552,7 @@ async fn prove_final_delivery(
 }
 
 impl Scenario<'_> {
-    async fn ship(&self, uri: &str, database: &str, jetstream: &erp4us_messaging::JetStream) {
+    async fn ship(&self, uri: &str, database: &str, jetstream: &nabs_messaging::JetStream) {
         use crate::{
             dispatch::Organization as DispatchScope,
             receipt::mongo::dispatch::{DISPATCHES, Outcome},
@@ -736,7 +736,7 @@ impl Scenario<'_> {
     async fn prove_dispatch_delivery(
         &self,
         reopened: &Store,
-        jetstream: &erp4us_messaging::JetStream,
+        jetstream: &nabs_messaging::JetStream,
         saved: &Document,
     ) {
         use crate::dispatch::fact::StockPosted;
@@ -744,7 +744,7 @@ impl Scenario<'_> {
             DISPATCHES,
             outbox::{Failure, Published},
         };
-        use erp4us_messaging::{Contract, Delivery};
+        use nabs_messaging::{Contract, Delivery};
 
         let allowed = self.sales.scope;
         let foreign = Organization {

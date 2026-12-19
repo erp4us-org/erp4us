@@ -17,13 +17,13 @@ use crate::{
     terms::Supplier,
     terms_store::{DB_TIMEOUT, TransactionError, WriteGuard, majority_collection},
 };
-use erp4us_values::{Currency, Money, Rounding, UnitPrice, line_net};
 use futures_util::TryStreamExt;
 use jiff::civil::Date;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{self, DateTime, Document, doc},
 };
+use nabs_values::{Currency, Money, Rounding, UnitPrice, line_net};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io};
 use tokio::time::Instant;
@@ -1603,8 +1603,8 @@ impl Store {
     }
 }
 
-fn outbox<T: erp4us_messaging::Contract + Serialize>(
-    event: erp4us_messaging::Envelope<T>,
+fn outbox<T: nabs_messaging::Contract + Serialize>(
+    event: nabs_messaging::Envelope<T>,
 ) -> Result<Document, Failure> {
     let entry = OutboxEvent {
         message_id: event.message_id,
@@ -1796,9 +1796,9 @@ mod tests {
         let confirmed = &entries[2];
         assert_eq!(
             confirmed.source,
-            erp4us_record_file::Source::SupplierConfirmation
+            nabs_record_file::Source::SupplierConfirmation
         );
-        assert_eq!(confirmed.severity, erp4us_record_file::Severity::Warning);
+        assert_eq!(confirmed.severity, nabs_record_file::Severity::Warning);
         assert_eq!(confirmed.title.params["delivery_date"], "2027-01-10");
         assert_eq!(confirmed.title.params["expected_date"], "2027-01-03");
         assert_eq!(confirmed.record.number.as_deref(), Some("PO-00000042"));

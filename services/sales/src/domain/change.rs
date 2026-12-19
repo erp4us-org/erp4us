@@ -11,7 +11,7 @@ use super::{
     shipment::{ServiceDone, shipped},
     valid_delivery_date, valid_line_quantity,
 };
-use erp4us_values::{Decimal, Quantity, UnitPrice};
+use nabs_values::{Decimal, Quantity, UnitPrice};
 use serde::{Deserialize, Serialize};
 use time::Date;
 use uuid::Uuid;

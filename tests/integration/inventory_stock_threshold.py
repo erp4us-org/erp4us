@@ -18,7 +18,7 @@ def inventory_http(inventory, env, *, shutdown_signal=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    with subprocess.Popen([inventory, "serve"], env={**env, "ERP4US_BIND": f"127.0.0.1:{port}"}) as proc:
+    with subprocess.Popen([inventory, "serve"], env={**env, "NABS_BIND": f"127.0.0.1:{port}"}) as proc:
         try:
             deadline = monotonic() + 10
             while True:
@@ -40,7 +40,7 @@ def inventory_http(inventory, env, *, shutdown_signal=None):
 def request(port, expected_status, warehouse, query="unit=EA&threshold=10", *,
             tenant=identity.TENANT, organization=identity.ORGANIZATION,
             subject="synthetic-writer", method="GET"):
-    headers = {"X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization}
+    headers = {"X-Nabs-Tenant": tenant, "X-Nabs-Organization": organization}
     if subject:
         headers["Authorization"] = "Bearer " + identity.token(subject=subject)
     conn = HTTPConnection("127.0.0.1", port, timeout=8)
@@ -88,7 +88,7 @@ def prove_stock_threshold(inventory, env, mongo, db):
     with TemporaryDirectory() as directory:
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
-        identity.AUDIENCE = "erp4us-inventory-stock-threshold-test"
+        identity.AUDIENCE = "nabs-inventory-stock-threshold-test"
         identity.initialize()
         policy_path = identity.DIRECTORY / "identity-policy.json"
         policy = json.loads(policy_path.read_text())
@@ -104,8 +104,8 @@ def prove_stock_threshold(inventory, env, mongo, db):
         ]
         policy_path.write_text(json.dumps(policy))
         env = env | {
-            "ERP4US_IDENTITY_POLICY": str(policy_path),
-            "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+            "NABS_IDENTITY_POLICY": str(policy_path),
+            "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
             "INVENTORY_TENANT_ID": identity.TENANT,
             "INVENTORY_ORGANIZATION_ID": identity.ORGANIZATION,
             "INVENTORY_WAREHOUSE_ID": warehouse,

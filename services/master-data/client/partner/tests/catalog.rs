@@ -1,5 +1,5 @@
-use erp4us_owner_http::ScopedTransport;
-use erp4us_partner_catalog::{
+use nabs_owner_http::ScopedTransport;
+use nabs_partner_catalog::{
     Browse, BrowseOptions, Client, ClientError, Edit, EditPartner, OwnerError, Partner,
     RegisterPartner, Request, Response, Role, Scope, Sort, ValidationError, partner_path,
 };

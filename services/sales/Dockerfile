@@ -11,8 +11,8 @@ COPY --from=planner /recipe.json /recipe.json
 COPY third-party/nkeys-compat/ third-party/nkeys-compat/
 RUN cargo chef cook --locked --release -p sales --recipe-path /recipe.json
 COPY . .
-ARG ERP4US_EXECUTION_PROOF_BUILD=0
-RUN case "$ERP4US_EXECUTION_PROOF_BUILD" in \
+ARG NABS_EXECUTION_PROOF_BUILD=0
+RUN case "$NABS_EXECUTION_PROOF_BUILD" in \
       0) cargo build --locked --release -p sales ;; \
       1) cargo build --locked --release -p sales --features preview-execution-proof ;; \
       *) exit 2 ;; \
@@ -27,9 +27,9 @@ RUN echo "Debian security refresh: ${SECURITY_REFRESH:-unset}" \
     && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/sales /usr/local/bin/sales
-# GET /v1/version reports the build; publish passes both (erp4us-platform#307).
-ARG ERP4US_BUILD_COMMIT=
-ARG ERP4US_BUILD_DATE=
-ENV ERP4US_BUILD_COMMIT=$ERP4US_BUILD_COMMIT ERP4US_BUILD_DATE=$ERP4US_BUILD_DATE
+# GET /v1/version reports the build; publish passes both (platform#307).
+ARG NABS_BUILD_COMMIT=
+ARG NABS_BUILD_DATE=
+ENV NABS_BUILD_COMMIT=$NABS_BUILD_COMMIT NABS_BUILD_DATE=$NABS_BUILD_DATE
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/sales"]

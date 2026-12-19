@@ -1,8 +1,8 @@
 //! Delivery from committed Inventory dispatch postings.
 
 use super::{DISPATCHES, domain, *};
-use erp4us_messaging::{Envelope, JetStream};
 use mongodb::options::Hint;
+use nabs_messaging::{Envelope, JetStream};
 
 const PENDING_INDEX: &str = "scoped_pending_dispatch_results";
 

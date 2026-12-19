@@ -1,14 +1,14 @@
 //! Shared setup for the two ignored receipt transport tests, not application configuration.
 
-use erp4us_messaging::{ConnectOptions, Connection, JetStream};
 use mongodb::{
     Client, Database,
     options::{ClientOptions, ServerAddress},
 };
+use nabs_messaging::{ConnectOptions, Connection, JetStream};
 use std::{num::NonZeroU16, time::Duration};
 use uuid::Uuid;
 
-pub(super) const STREAM_MARKER: &str = "Isolated ERP4US receipt transport proof";
+pub(super) const STREAM_MARKER: &str = "Isolated NABS receipt transport proof";
 pub(super) const WAIT: Duration = Duration::from_secs(5);
 
 pub(super) async fn connect(owner: &str) -> (Database, JetStream, bool) {

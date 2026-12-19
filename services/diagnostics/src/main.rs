@@ -15,11 +15,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
-use erp4us_messaging::{ConnectOptions, Connection};
 use http_body_util::Empty;
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
+use nabs_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
+use nabs_messaging::{ConnectOptions, Connection};
 use serde::Serialize;
 use std::{
     env, fs,
@@ -110,7 +110,7 @@ async fn http_probe(host: &str, port: u16, path: &str) -> Option<(StatusCode, Op
     let mut task = tokio::task::JoinSet::new();
     task.spawn(connection);
     let response = sender.send_request(request).await.ok()?;
-    let advertised = response.headers().get_all("x-erp4us-service-version");
+    let advertised = response.headers().get_all("x-nabs-service-version");
     let mut values = advertised.iter();
     let version = match (values.next(), values.next()) {
         (Some(value), None) => value.to_str().ok().and_then(release_version),
@@ -123,7 +123,7 @@ fn release_version(value: &str) -> Option<String> {
     if value.len() > 32 {
         return None;
     }
-    let version = erp4us_messaging::Version::parse(value).ok()?;
+    let version = nabs_messaging::Version::parse(value).ok()?;
     (version.pre.is_empty() && version.build.is_empty()).then(|| value.to_owned())
 }
 
@@ -239,10 +239,10 @@ fn read_config(path: &Path, limit: u64) -> io::Result<String> {
 async fn main() -> io::Result<()> {
     tracing_subscriber::fmt().json().init();
     let auth = Auth::load(
-        &required("ERP4US_IDENTITY_POLICY")?,
-        &required("ERP4US_ISSUER_JWKS")?,
+        &required("NABS_IDENTITY_POLICY")?,
+        &required("NABS_ISSUER_JWKS")?,
     )?;
-    let preview = match env::var("ERP4US_DIAGNOSTICS_PROJECT") {
+    let preview = match env::var("NABS_DIAGNOSTICS_PROJECT") {
         Ok(project) => Some(Arc::new(preview::Source::new(project)?)),
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(io::Error::other(error)),
@@ -264,14 +264,14 @@ async fn main() -> io::Result<()> {
     .await
     .map_err(io::Error::other)?;
     let listener =
-        TcpListener::bind(env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8091".into()))
+        TcpListener::bind(env::var("NABS_BIND").unwrap_or_else(|_| "127.0.0.1:8091".into()))
             .await?;
     tracing::info!("Application diagnostics listening");
     axum::serve(
         listener,
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-            .merge(erp4us_service_runtime::version::router("diagnostics"))
+            .merge(nabs_service_runtime::version::router("diagnostics"))
             .route("/v1/admin/application-health", get(health))
             .route("/v1/admin/services", get(catalog::services))
             .route("/v1/admin/databases", get(mongo::databases))
@@ -292,7 +292,7 @@ async fn main() -> io::Result<()> {
             })
             .merge(restart)
             .layer(axum::middleware::map_response(
-                erp4us_owner_http::problem::fill_empty_errors,
+                nabs_owner_http::problem::fill_empty_errors,
             )),
     )
     .await

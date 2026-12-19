@@ -1,6 +1,6 @@
 //! EN 16931 Cross Industry Invoice, using the ZUGFeRD EN 16931 profile.
 use super::{Letterhead, invoice::Invoice, parse_date};
-use erp4us_values::Decimal;
+use nabs_values::Decimal;
 
 fn text(value: &str) -> Option<String> {
     if value.trim().is_empty()

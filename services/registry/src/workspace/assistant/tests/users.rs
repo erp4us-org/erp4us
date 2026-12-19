@@ -28,7 +28,7 @@ async fn start(permissions: &[&str], writes: Arc<AtomicUsize>) -> super::Gateway
             {"id":ORGANIZATION,"username":"lee2","first_name":"Lee","last_name":"Test","email":"lee2@example.test","enabled":true,"roles":[]}
         ]}))}).post(move |headers:HeaderMap, Json(body):Json<Value>| async move {
             assert_eq!(headers["authorization"], BEARER);
-            assert_eq!(headers["x-erp4us-organization"], ORGANIZATION.to_string());
+            assert_eq!(headers["x-nabs-organization"], ORGANIZATION.to_string());
             assert_eq!(body, json!({"first_name":"Pat","last_name":"Test","email":"pat@example.test","roles":["purchasing","warehouse"]}));
             create.fetch_add(1,Ordering::SeqCst);
             (StatusCode::CREATED,Json(json!({"first_password":"synthetic-once","user":{"id":TENANT}})))
@@ -95,8 +95,8 @@ async fn accounts_need_management_rights_an_exact_match_and_confirmation() {
     let org = ORGANIZATION.to_string();
     let headers = [
         ("authorization", BEARER),
-        ("x-erp4us-tenant", &tenant),
-        ("x-erp4us-organization", &org),
+        ("x-nabs-tenant", &tenant),
+        ("x-nabs-organization", &org),
     ];
     for (goal, status) in [(&new, 201), (&grant, 200)] {
         let path = goal["proposal"]["confirm"].as_str().unwrap();

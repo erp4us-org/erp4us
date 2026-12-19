@@ -1,4 +1,4 @@
-use erp4us_article_catalog::{
+use nabs_article_catalog::{
     ArticleDetail, ClassRevision, ClassifiedSearch, ClassifiedSearchPage, OwnerError,
     RegisterArticle, RenameArticle, SearchPage, SearchPageRequest, SearchSort, ValidationError,
     article_path,

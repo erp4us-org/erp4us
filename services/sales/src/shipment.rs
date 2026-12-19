@@ -18,21 +18,21 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::get,
 };
-use erp4us_identity::Scope;
-use erp4us_messaging::{
+use futures_util::StreamExt;
+use nabs_identity::Scope;
+use nabs_messaging::{
     AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, Kind, Layer, Route,
     consumer, stream,
 };
-use erp4us_values::Quantity;
-use futures_util::StreamExt;
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
 const DURABLE: &str = "sales-shipments-v1";
-const INVENTORY: &str = "erp4us.inventory";
+const INVENTORY: &str = "nabs.inventory";
 const INBOX: &str = "_INBOX.sales-shipments";
 const ACK_WAIT: Duration = Duration::from_secs(30);
 const RETRY: [u64; 4] = [1, 2, 4, 8];
@@ -210,7 +210,7 @@ pub(crate) async fn provision() -> io::Result<()> {
 /// order is then looked up in that scope only.
 fn permitted(
     subject: &str,
-    headers: &erp4us_messaging::HeaderMap,
+    headers: &nabs_messaging::HeaderMap,
     body: &[u8],
 ) -> Option<(Scope, ShipmentRecorded)> {
     let event: Envelope<ShipmentRecorded> = Envelope::decode(subject, headers, body).ok()?;
@@ -393,20 +393,17 @@ mod tests {
     fn the_scope_comes_from_the_subject_and_envelope() {
         let event = example();
         let body = serde_json::to_vec(&event).unwrap();
-        let mut headers = erp4us_messaging::HeaderMap::new();
+        let mut headers = nabs_messaging::HeaderMap::new();
         for (key, value) in [
+            ("Nabs-Protocol-Version", event.protocol_version.to_string()),
+            ("Nabs-Schema-Version", event.schema_version.to_string()),
+            ("Nabs-Service-Version", event.service_version.to_string()),
+            ("Nabs-Message-Id", event.message_id.to_string()),
+            ("Nabs-Correlation-Id", event.correlation_id.to_string()),
+            ("Nabs-Source", event.source_service.clone()),
+            ("Nabs-Tenant-Id", event.tenant_id.unwrap().to_string()),
             (
-                "Erp4us-Protocol-Version",
-                event.protocol_version.to_string(),
-            ),
-            ("Erp4us-Schema-Version", event.schema_version.to_string()),
-            ("Erp4us-Service-Version", event.service_version.to_string()),
-            ("Erp4us-Message-Id", event.message_id.to_string()),
-            ("Erp4us-Correlation-Id", event.correlation_id.to_string()),
-            ("Erp4us-Source", event.source_service.clone()),
-            ("Erp4us-Tenant-Id", event.tenant_id.unwrap().to_string()),
-            (
-                "Erp4us-Organization-Id",
+                "Nabs-Organization-Id",
                 event.organization_id.unwrap().to_string(),
             ),
             ("Content-Type", "application/json".into()),
@@ -415,7 +412,7 @@ mod tests {
             headers.insert(key, value.as_str());
         }
         if let Some(causation) = event.causation_id {
-            headers.insert("Erp4us-Causation-Id", causation.to_string().as_str());
+            headers.insert("Nabs-Causation-Id", causation.to_string().as_str());
         }
         let (scope, _) = permitted(&event.message_type, &headers, &body).unwrap();
         assert_eq!(scope.tenant, event.tenant_id.unwrap());

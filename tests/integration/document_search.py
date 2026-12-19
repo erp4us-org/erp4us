@@ -123,7 +123,7 @@ def article_owner():
             pass
 
         def do_GET(self):
-            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
+            assert self.headers["X-Nabs-Tenant"] == identity.TENANT
             subject = subject_of(self.headers["Authorization"])
             parts = urlsplit(self.path).path.split("/")
             article = parts[3] if len(parts) > 3 else ""
@@ -196,9 +196,9 @@ def documents(directory, uri, s3, owner_port, port, *, embedding=None, log):
         "attach_path": "/v1/articles/{id}/document-attach-check"}}))
     env = {
         "PATH": os.environ["PATH"], "DOCUMENTS_MONGODB_URI": uri,
-        "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
-        "ERP4US_BIND": f"127.0.0.1:{port}",
+        "NABS_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "NABS_BIND": f"127.0.0.1:{port}",
         "DOCUMENTS_STORAGE_ENDPOINT": s3.endpoint, "DOCUMENTS_STORAGE_BUCKET": s3.bucket,
         "DOCUMENTS_STORAGE_REGION": "garage", "DOCUMENTS_STORAGE_ACCESS_KEY_ID": s3.access_key,
         "DOCUMENTS_STORAGE_SECRET_ACCESS_KEY_FILE": str(secret),
@@ -235,7 +235,7 @@ class Docs:
 
     def __call__(self, method, path, body=None, *, who=AUTHOR, scope=SCOPE, content_type=None):
         headers = {"Authorization": "Bearer " + identity.token(subject=who),
-                   "X-Erp4us-Tenant": scope[0], "X-Erp4us-Organization": scope[1]}
+                   "X-Nabs-Tenant": scope[0], "X-Nabs-Organization": scope[1]}
         if isinstance(body, dict):
             body, content_type = json.dumps(body).encode(), "application/json"
         if content_type:
@@ -375,7 +375,7 @@ def assistant(env, directory, docs_port, owner_port, model_port, seen, sheet):
             "assistant": {"limits": {"max_request_tokens": 36864}},
             "budget": {"monthly_limit_micro_eur": 1_000_000, "public_demo": True},
         }}))
-    with registry(env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(config)}) as (port, _):
+    with registry(env | {"NABS_WORKSPACE_INTENT_CONFIG": str(config)}) as (port, _):
         for who in (AUTHOR, READER):
             _, answer = call(port, (200,), "/v1/workspace/goals", subject=who, body={
                 "text": "What is the max. torque of motor SM-48?", "mode": "assistant_v1",
@@ -400,7 +400,7 @@ def assistant(env, directory, docs_port, owner_port, model_port, seen, sheet):
 
 def exercise(uris, directory, s3):
     env = setup(directory, uris["registry"])
-    policy_path = Path(env["ERP4US_IDENTITY_POLICY"])
+    policy_path = Path(env["NABS_IDENTITY_POLICY"])
     policy = json.loads(policy_path.read_text())
 
     def grant(*permissions):

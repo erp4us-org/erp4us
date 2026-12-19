@@ -9,7 +9,7 @@ use crate::{
         posting::{self, Stock, fact},
     },
 };
-use erp4us_messaging::{Envelope, HeaderMap};
+use nabs_messaging::{Envelope, HeaderMap};
 use std::collections::BTreeMap;
 
 pub(super) const POSTINGS: &str = "production_stock_postings";

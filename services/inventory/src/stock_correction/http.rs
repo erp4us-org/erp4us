@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
-use erp4us_values::{Decimal, Quantity};
+use nabs_values::{Decimal, Quantity};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
@@ -73,7 +73,7 @@ fn count(quantity: &Quantity) -> Result<i32, StatusCode> {
 }
 
 fn article(sku: &str, revision: Option<&str>) -> Result<(), StatusCode> {
-    if erp4us_article_code::is_valid(sku) && revision.is_none_or(valid_revision) {
+    if nabs_article_code::is_valid(sku) && revision.is_none_or(valid_revision) {
         Ok(())
     } else {
         Err(StatusCode::BAD_REQUEST)
@@ -84,7 +84,7 @@ fn article(sku: &str, revision: Option<&str>) -> Result<(), StatusCode> {
 async fn warehouse(
     state: &Inventory,
     warehouses: Warehouses,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
 ) -> Result<Warehouse, StatusCode> {
     bounded(warehouses.of(&state.db, scope.tenant, scope.organization))
         .await?

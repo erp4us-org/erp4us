@@ -90,9 +90,9 @@ def fixture_policy():
 def owner(name, directory, variables, *args):
     port = free_port()
     env = {
-        "PATH": os.environ["PATH"], **variables, "ERP4US_BIND": f"127.0.0.1:{port}",
-        "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "PATH": os.environ["PATH"], **variables, "NABS_BIND": f"127.0.0.1:{port}",
+        "NABS_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
     }
     log = Path(directory) / f"{name}.log"
     client = Client(port)
@@ -587,9 +587,9 @@ def main():
                     "MASTER_DATA_DOCUMENTS_AUTHORITY": f"127.0.0.1:{documents_port}"}) as md_port, \
                 owner("sales", directory, {"SALES_MONGODB_URI": uris["sales"]}) as sales, \
                 owner("procurement", directory, {
-                    "PROCUREMENT_MONGO_URI": uris["procurement"], "ERP4US_PROCUREMENT_BUDGET_POLICY": str(policy),
-                    "ERP4US_PROCUREMENT_DOCUMENTS_AUTHORITY": f"127.0.0.1:{documents_port}",
-                    "ERP4US_PROCUREMENT_MASTER_DATA_AUTHORITY": f"127.0.0.1:{md_port}",
+                    "PROCUREMENT_MONGO_URI": uris["procurement"], "NABS_PROCUREMENT_BUDGET_POLICY": str(policy),
+                    "NABS_PROCUREMENT_DOCUMENTS_AUTHORITY": f"127.0.0.1:{documents_port}",
+                    "NABS_PROCUREMENT_MASTER_DATA_AUTHORITY": f"127.0.0.1:{md_port}",
                 }, "serve") as buying:
             partner = Client(md_port).ok(201, "POST", "/v1/partners:register",
                 {"code": "DOC-PARTNER", "name": "Fixture Partner", "roles": ["customer", "supplier"]},

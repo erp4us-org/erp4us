@@ -90,9 +90,9 @@ fn binds_only_the_exact_plan_line_scope_and_measured_recipe() {
     event.organization_id = Some(Uuid::new_v4());
     assert_eq!(bind(&event, &plan).unwrap_err(), Reject::InvalidPlan);
     event.organization_id = scope;
-    event.source_service = "erp4us.inventory".into();
+    event.source_service = "nabs.inventory".into();
     assert_eq!(bind(&event, &plan).unwrap_err(), Reject::InvalidPlan);
-    event.source_service = "erp4us.manufacturing".into();
+    event.source_service = "nabs.manufacturing".into();
     event.payload.inputs[0].pieces = "19".into();
     assert_eq!(bind(&event, &plan).unwrap_err(), Reject::DifferentActuals);
     event.payload.inputs[0].pieces = "20".into();

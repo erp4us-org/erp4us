@@ -74,7 +74,7 @@ async def prove_delivery_boundary(url, passwords, articles):
         error = await asyncio.wait_for(errors.get(), timeout=3)
         assert f'permissions violation for {operation} to "{subject}"'.lower() in error.lower(), error
 
-    stream = "ERP4US_BUSINESS_EVENTS_V1"
+    stream = "NABS_BUSINESS_EVENTS_V1"
     template = "v1.business.{}.master-data.event.article.registered.v1"
     approved, same_tenant_foreign, wrong_tenant = articles
     subject = template.format(approved["tenant_id"])
@@ -103,9 +103,9 @@ async def prove_delivery_boundary(url, passwords, articles):
         for article in (approved, same_tenant_foreign, wrong_tenant):
             route, body, headers = delivered[article["id"]]
             assert route == body["messageType"] == template.format(article["tenant_id"])
-            assert headers["erp4us-tenant-id"] == body["tenantId"] == article["tenant_id"]
-            assert headers["erp4us-organization-id"] == body["organizationId"] == article["organization_id"]
-            assert body["sourceService"] == "erp4us.master-data"
+            assert headers["nabs-tenant-id"] == body["tenantId"] == article["tenant_id"]
+            assert headers["nabs-organization-id"] == body["organizationId"] == article["organization_id"]
+            assert body["sourceService"] == "nabs.master-data"
 
         for durable, route, pending in (("tenant-probe", subject, 2), ("foreign-probe", foreign_subject, 1)):
             info = await admin.add_consumer(stream, ConsumerConfig(durable_name=durable, filter_subject=route))

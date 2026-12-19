@@ -7,8 +7,8 @@ use crate::{
     terms_store::{WriteGuard, ensure_collection},
 };
 use axum::http::StatusCode;
-use erp4us_messaging::{AckKind, ConnectOptions, Connection, consumer, stream};
 use futures_util::StreamExt;
+use nabs_messaging::{AckKind, ConnectOptions, Connection, consumer, stream};
 use std::{env, future::Future, io, time::Duration};
 use tokio::time::{sleep, timeout};
 
@@ -125,12 +125,12 @@ fn receipts_scope() -> io::Result<Scope> {
 
 fn v1_scope() -> io::Result<(Scope, bool)> {
     let scope = configured_scope().map_err(io::Error::other)?;
-    let automation = match env::var("ERP4US_PROCUREMENT_AUTOMATION_PROOF").as_deref() {
+    let automation = match env::var("NABS_PROCUREMENT_AUTOMATION_PROOF").as_deref() {
         Err(env::VarError::NotPresent) | Ok("0") => false,
         Ok("1") => true,
         _ => {
             return Err(io::Error::other(
-                "Invalid ERP4US_PROCUREMENT_AUTOMATION_PROOF setting",
+                "Invalid NABS_PROCUREMENT_AUTOMATION_PROOF setting",
             ));
         }
     };
@@ -308,7 +308,7 @@ impl PlanConsumer<'_> {
         store: &Store,
         scope: Scope,
         filter: &str,
-        message: &erp4us_messaging::Message,
+        message: &nabs_messaging::Message,
         delivered: i64,
     ) -> Action {
         const INVALID: Action = Action::Quarantine("invalid-or-forbidden-envelope");
@@ -338,7 +338,7 @@ impl PlanConsumer<'_> {
                 // Inventory publisher ACL on the exact tenant subject.
                 let binding = InventoryBinding {
                     scope,
-                    publisher: "erp4us.inventory",
+                    publisher: "nabs.inventory",
                 };
                 match admission.register(binding, subject, headers, body).await {
                     Ok(()) => Action::Ack,
@@ -429,7 +429,7 @@ pub(crate) async fn exact_receipt_ack(
     scope: Scope,
     sequence: u64,
     delivered: i64,
-    message: &erp4us_messaging::Message,
+    message: &nabs_messaging::Message,
 ) -> AckKind {
     use crate::query::exact_write::observation::{Failure as ReceiptFailure, Outcome};
     let record = async {
@@ -455,8 +455,8 @@ pub(crate) async fn exact_receipt_ack(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use erp4us_messaging::consumer::IntoConsumerConfig;
     use futures_util::poll;
+    use nabs_messaging::consumer::IntoConsumerConfig;
     use std::{cell::Cell, future::pending};
     use tokio::sync::oneshot;
 

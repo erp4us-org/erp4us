@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, env, io, path::Path};
 use tokio::time::timeout;
 
-const CONFIG: &str = "ERP4US_DIAGNOSTICS_CATALOG_FILE";
+const CONFIG: &str = "NABS_DIAGNOSTICS_CATALOG_FILE";
 pub(super) const PERMISSION: &str = "platform.services.read";
 const LIMIT: usize = 32;
 
@@ -275,9 +275,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             for response in [
-                "HTTP/1.1 200 OK\r\nX-Erp4us-Service-Version: 1.2.3\r\nContent-Length: 6\r\n\r\nsecret",
-                "HTTP/1.1 200 OK\r\nX-Erp4us-Service-Version: secret\r\nContent-Length: 0\r\n\r\n",
-                "HTTP/1.1 200 OK\r\nX-Erp4us-Service-Version: 1.0.0\r\nX-Erp4us-Service-Version: 2.0.0\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nX-Nabs-Service-Version: 1.2.3\r\nContent-Length: 6\r\n\r\nsecret",
+                "HTTP/1.1 200 OK\r\nX-Nabs-Service-Version: secret\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nX-Nabs-Service-Version: 1.0.0\r\nX-Nabs-Service-Version: 2.0.0\r\nContent-Length: 0\r\n\r\n",
                 "HTTP/1.1 302 Found\r\nLocation: /health/other\r\nContent-Length: 0\r\n\r\n",
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();

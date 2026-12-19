@@ -7,8 +7,8 @@ use crate::netting::{
     readiness::{Destination, Requirements, Unavailable, select},
 };
 use crate::values::count_unit;
-use erp4us_identity::Scope;
 use mongodb::bson::{self, Document};
+use nabs_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 

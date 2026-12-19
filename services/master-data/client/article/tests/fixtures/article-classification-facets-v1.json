@@ -1,11 +1,11 @@
 {
   "owner_revision": "caeac7e205d9995e9ab44654e4de652f9b8eba4c",
   "headers": {
-    "X-Erp4us-Tenant": "10000000-0000-4000-8000-000000000001",
-    "X-Erp4us-Organization": "10000000-0000-4000-8000-000000000002",
-    "X-Erp4us-Classification-Types": "boolean",
-    "X-Erp4us-Classification-Constraints": "numeric-range",
-    "X-Erp4us-Classification-Multi-Select": "true"
+    "X-Nabs-Tenant": "10000000-0000-4000-8000-000000000001",
+    "X-Nabs-Organization": "10000000-0000-4000-8000-000000000002",
+    "X-Nabs-Classification-Types": "boolean",
+    "X-Nabs-Classification-Constraints": "numeric-range",
+    "X-Nabs-Classification-Multi-Select": "true"
   },
   "exchanges": {
     "facets": {

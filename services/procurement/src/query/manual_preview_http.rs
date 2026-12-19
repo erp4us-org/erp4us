@@ -14,7 +14,7 @@ use axum::{
     http::{StatusCode, header},
     routing::post,
 };
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use procurement::purchase_intent::{ArticleLookup, Intent, InvalidIntent};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;

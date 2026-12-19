@@ -1,5 +1,5 @@
 use crate::{AsyncClient, Error, InputError, Scope, Unit, WholeEa, client};
-use erp4us_owner_http::{Method, Request, ResponseWithMetadata, Uuid};
+use nabs_owner_http::{Method, Request, ResponseWithMetadata, Uuid};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, de::DeserializeOwned};
 use std::{collections::BTreeMap, fmt, future::Future};
 

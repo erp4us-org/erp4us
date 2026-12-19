@@ -283,7 +283,7 @@ class History:
 
     # -- helpers ---------------------------------------------------------------------------------
     def uuid(self, kind, key):
-        return str(uuid5(NAMESPACE_URL, f"https://erp4us.org/seed/{self.profile}/history/{kind}/{key}"))
+        return str(uuid5(NAMESPACE_URL, f"https://notbs.org/seed/{self.profile}/history/{kind}/{key}"))
 
     def count(self, key, by=1):
         self.counts[key] = self.counts.get(key, 0) + by

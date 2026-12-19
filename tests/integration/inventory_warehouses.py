@@ -27,7 +27,7 @@ SETTLE = "inventory.warehouse-stock.settle"
 
 def request(port, path, status, *, method="GET", body=None, subject="synthetic-writer",
             tenant=identity.TENANT, organization=identity.ORGANIZATION, version=1):
-    headers = {"X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization}
+    headers = {"X-Nabs-Tenant": tenant, "X-Nabs-Organization": organization}
     if subject:
         headers["Authorization"] = "Bearer " + identity.token(subject=subject)
     if body is not None:
@@ -80,7 +80,7 @@ def prove_warehouse_layout(inventory, env, mongo, db):
     with TemporaryDirectory() as directory:
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
-        identity.AUDIENCE = "erp4us-inventory-warehouses-test"
+        identity.AUDIENCE = "nabs-inventory-warehouses-test"
         identity.initialize()
         policy_path = identity.DIRECTORY / "identity-policy.json"
         policy = json.loads(policy_path.read_text())
@@ -104,8 +104,8 @@ def prove_warehouse_layout(inventory, env, mongo, db):
         }
         policy_path.write_text(json.dumps(policy))
         env = env | {
-            "ERP4US_IDENTITY_POLICY": str(policy_path),
-            "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+            "NABS_IDENTITY_POLICY": str(policy_path),
+            "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
             "INVENTORY_TENANT_ID": identity.TENANT,
             "INVENTORY_ORGANIZATION_ID": identity.ORGANIZATION,
             "INVENTORY_WAREHOUSE_ID": warehouse,

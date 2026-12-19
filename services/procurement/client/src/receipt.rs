@@ -2,7 +2,7 @@ use crate::{
     Pieces, PurchaseLineKey, ReadError, Request, Response, Unit, id, pin, sku,
     values::{parse_pieces, timestamp, valid_timestamp},
 };
-use erp4us_owner_http::{ResponseMetadata, ResponseWithMetadata};
+use nabs_owner_http::{ResponseMetadata, ResponseWithMetadata};
 use serde::{Deserialize, Deserializer, de};
 use std::num::NonZeroU32;
 use uuid::Uuid;

@@ -12,12 +12,12 @@ from identity_fixture import ORGANIZATION, SCOPED_DEMO_SUBJECT, TENANT, token
 from smoke import env, request
 
 
-ORIGIN = f"http://127.0.0.1:{os.getenv('ERP4US_DIAGNOSTICS_PORT', '8091')}"
+ORIGIN = f"http://127.0.0.1:{os.getenv('NABS_DIAGNOSTICS_PORT', '8091')}"
 COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.delivery.yaml",
            "-f", "compose.manufacturing.yaml", "-f", "compose.diagnostics.yaml"]
 HEARTBEAT = "v1.diagnostics.system.article-delivery.event.service.heartbeat.v1"
 FOREIGN_HEARTBEATS = "v1.diagnostics.system.*.event.service.heartbeat.v1"
-STREAM = "ERP4US_BUSINESS_EVENTS_V1"
+STREAM = "NABS_BUSINESS_EVENTS_V1"
 BUSINESS_FILTER = "v1.business.*.*.event.*.*.*"
 CONSUMERS = ("article-receipts", "inventory-sales-v1", "procurement-material-plans-v1")
 NATS_PATH = "/v1/admin/nats"
@@ -59,13 +59,13 @@ def wait(credential, desired, matches=lambda _: True):
 
 def check_broker_permissions():
     subjects = (
-        "$JS.API.STREAM.MSG.GET.ERP4US_BUSINESS_EVENTS_V1",
+        "$JS.API.STREAM.MSG.GET.NABS_BUSINESS_EVENTS_V1",
         f"$JS.API.STREAM.DELETE.DIAG_NOT_A_REAL_STREAM_{uuid4().hex}",
-        "$JS.API.CONSUMER.MSG.NEXT.ERP4US_BUSINESS_EVENTS_V1.article-receipts",
-        "$JS.API.CONSUMER.MSG.NEXT.ERP4US_BUSINESS_EVENTS_V1.inventory-sales-v1",
-        "$JS.API.CONSUMER.MSG.NEXT.ERP4US_BUSINESS_EVENTS_V1.procurement-material-plans-v1",
+        "$JS.API.CONSUMER.MSG.NEXT.NABS_BUSINESS_EVENTS_V1.article-receipts",
+        "$JS.API.CONSUMER.MSG.NEXT.NABS_BUSINESS_EVENTS_V1.inventory-sales-v1",
+        "$JS.API.CONSUMER.MSG.NEXT.NABS_BUSINESS_EVENTS_V1.procurement-material-plans-v1",
         "$JS.API.STREAM.LIST",
-        "$JS.API.CONSUMER.LIST.ERP4US_BUSINESS_EVENTS_V1",
+        "$JS.API.CONSUMER.LIST.NABS_BUSINESS_EVENTS_V1",
         "$SYS.REQ.SERVER.PING.CONNZ",
         "v1.config.system.article-delivery.event.heartbeat.changed.v1",
         HEARTBEAT,
@@ -106,7 +106,7 @@ def check_nats_denials(credential):
         assert query(token(subject=subject), NATS_PATH)[0] == 403, subject
     demo = token(subject=SCOPED_DEMO_SUBJECT)
     assert query(demo)[0] == 200 and query(demo, NATS_PATH)[0] == 403
-    scope_headers = {"x-erp4us-tenant": TENANT, "x-erp4us-organization": ORGANIZATION}
+    scope_headers = {"x-nabs-tenant": TENANT, "x-nabs-organization": ORGANIZATION}
     assert query(token(subject="synthetic-tenant-admin"), NATS_PATH, headers=scope_headers)[0] == 403
     for header, scope in scope_headers.items():
         assert query(credential, NATS_PATH, headers={header: scope})[0] == 400
@@ -228,7 +228,7 @@ def check_nats_unavailable(credential):
 
 
 def require_isolated_project():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Diagnostics tests need a named isolated Compose project")
 
 

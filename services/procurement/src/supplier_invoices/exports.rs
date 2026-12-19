@@ -7,13 +7,13 @@ use crate::{
     material_plan::canonical_id,
     terms_store::{DB_TIMEOUT, ensure_collection, majority_collection},
 };
-use erp4us_booking_batch::Settings;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database, IndexModel,
     bson::{DateTime, Document, doc},
     error::{ErrorKind, WriteFailure},
 };
+use nabs_booking_batch::Settings;
 use serde::{Deserialize, Serialize};
 use std::io;
 use uuid::Uuid;

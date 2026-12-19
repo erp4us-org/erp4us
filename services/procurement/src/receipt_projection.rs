@@ -14,7 +14,7 @@ use crate::{
     material_plan::{MAX_PIECES, revision, sku},
     receipt_wire::{MAX_BODY_BYTES, ReceiptPosted},
 };
-use erp4us_messaging::Envelope;
+use nabs_messaging::Envelope;
 use procurement::values::{count_unit, whole_count};
 use uuid::Uuid;
 

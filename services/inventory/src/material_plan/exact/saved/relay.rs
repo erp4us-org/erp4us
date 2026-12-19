@@ -9,13 +9,13 @@ use crate::{
     preview,
 };
 use axum::http::StatusCode;
-use erp4us_messaging::{
-    ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer, Route,
-};
 use mongodb::{
     Database, IndexModel,
     bson::{self, DateTime, Document, doc},
     options::{IndexOptions, ReadConcern, WriteConcern},
+};
+use nabs_messaging::{
+    ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer, Route,
 };
 use std::{io, time::Duration};
 use tokio::time::timeout;
@@ -32,7 +32,7 @@ impl Contract for Plan {
     const SCHEMA_VERSION: &'static str = "2.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=2.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V2");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V2");
 
     fn validate(&self) -> Result<(), Error> {
         self.valid()

@@ -3,7 +3,7 @@ use crate::production_wire::posting::{
     bind,
     tests::{fixture, stock},
 };
-use erp4us_messaging::HeaderMap;
+use nabs_messaging::HeaderMap;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -40,7 +40,7 @@ fn checked_posting_encodes_the_exact_owner_fixture_and_no_internal_fields() {
     assert_eq!(result.causation_id, Some(cause.message_id));
     assert_eq!(result.correlation_id, cause.correlation_id);
     let mut wrong = headers;
-    wrong.insert("Erp4us-Causation-Id", stamp.posting.to_string());
+    wrong.insert("Nabs-Causation-Id", stamp.posting.to_string());
     assert!(Envelope::<StockPosted>::decode(subject, &wrong, bytes.as_bytes()).is_err());
 
     for invalid_stamp in [

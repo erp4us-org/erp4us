@@ -367,7 +367,7 @@ impl Store {
         &self,
         drafts: &drafts::Store,
         plan_id: Uuid,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         command: &configured_quote::Command,
         quote: supplier_quotes::Draft,
         deadline: Instant,

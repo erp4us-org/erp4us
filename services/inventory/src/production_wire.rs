@@ -4,7 +4,7 @@
 
 use crate::netting::{Item, positive};
 use crate::values::count_unit;
-use erp4us_messaging::{Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope};
+use nabs_messaging::{Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -16,13 +16,11 @@ pub(crate) const MAX_BODY_BYTES: usize = 7 * 1024;
 
 /// Business attribution only. The consuming adapter must separately verify its
 /// publisher, exact subscription and authorized tenant/organization.
-pub(crate) fn owner_context(
-    event: &Envelope<CompletionRecorded>,
-) -> Option<erp4us_identity::Scope> {
+pub(crate) fn owner_context(event: &Envelope<CompletionRecorded>) -> Option<nabs_identity::Scope> {
     let tenant = event.tenant_id.filter(|id| !id.is_nil())?;
     let organization = event.organization_id.filter(|id| !id.is_nil())?;
     let actor = parse_id(&event.actor.as_ref()?.id)?;
-    if event.source_service != "erp4us.manufacturing"
+    if event.source_service != "nabs.manufacturing"
         || event.message_id != event.correlation_id
         || [event.payload.completion_id, event.payload.run_id].contains(&event.message_id)
         || event.causation_id.is_some()
@@ -31,7 +29,7 @@ pub(crate) fn owner_context(
     {
         return None;
     }
-    Some(erp4us_identity::Scope {
+    Some(nabs_identity::Scope {
         tenant,
         organization,
         actor,
@@ -95,7 +93,7 @@ impl Contract for CompletionRecorded {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         let assembly = Item {
@@ -257,8 +255,8 @@ mod tests {
             assert!(decode(tenant, organization, &subject, &sample.headers, &body).is_none());
         }
         for (key, header, invalid) in [
-            ("sourceService", "Erp4us-Source", "erp4us.inventory"),
-            ("schemaVersion", "Erp4us-Schema-Version", "1.1.0"),
+            ("sourceService", "Nabs-Source", "nabs.inventory"),
+            ("schemaVersion", "Nabs-Schema-Version", "1.1.0"),
         ] {
             let mut changed = sample.body.clone();
             let restore = changed[key].as_str().unwrap().to_owned();

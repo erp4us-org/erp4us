@@ -1,14 +1,14 @@
 //! Who took which item over, and who is absent until when. Items themselves are never stored:
 //! they are derived from the records on every read.
 use crate::store::bounded;
-use erp4us_identity::Scope;
-use erp4us_record_file::task::TakenOver;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{Document, doc},
     options::{CollectionOptions, ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
+use nabs_record_file::task::TakenOver;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -136,7 +136,7 @@ impl Store {
     pub(super) async fn take_over(
         &self,
         scope: Scope,
-        item: &erp4us_record_file::task::WorkItem,
+        item: &nabs_record_file::task::WorkItem,
         taker: &TakenOver,
     ) -> Result<(), Unavailable> {
         let record = TakeOverRecord {

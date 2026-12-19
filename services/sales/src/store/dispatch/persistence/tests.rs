@@ -94,7 +94,7 @@ fn replay_fails_closed_when_the_scoped_intent_and_outbox_disagree() {
     let envelope: Value = serde_json::from_str(body).unwrap();
     for (field, value) in [
         ("messageId", json!(request.command_id)),
-        ("sourceService", json!("erp4us.inventory")),
+        ("sourceService", json!("nabs.inventory")),
         ("correlationId", json!(OTHER)),
     ] {
         let old = format!("\"{field}\":{}", envelope[field]);

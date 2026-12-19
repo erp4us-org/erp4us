@@ -5,13 +5,13 @@ use crate::{
         Product, ReduceOrder, Rejected, ServiceDone, Shipment, ShipmentTerms, Status, stored,
     },
 };
-use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{self, DateTime, Document, doc, oid::ObjectId},
     error::{Error, ErrorKind, WriteFailure},
     options::{CollectionOptions, IndexOptions, ReadConcern, ReturnDocument, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -206,10 +206,10 @@ fn outgoing(
     tenant: Uuid,
     organization: Uuid,
     order: Uuid,
-) -> Result<Outgoing, erp4us_messaging::Error> {
+) -> Result<Outgoing, nabs_messaging::Error> {
     let event = Outgoing::decode(json)?;
     if event.identity() != (message_id, Some(tenant), Some(organization), order) {
-        return Err(erp4us_messaging::Error::InvalidEnvelope(
+        return Err(nabs_messaging::Error::InvalidEnvelope(
             "sales outbox identity",
         ));
     }
@@ -217,7 +217,7 @@ fn outgoing(
 }
 
 impl PendingEvent {
-    pub(crate) fn envelope(&self) -> Result<Outgoing, erp4us_messaging::Error> {
+    pub(crate) fn envelope(&self) -> Result<Outgoing, nabs_messaging::Error> {
         outgoing(
             &self.confirmation.envelope_json,
             self.confirmation.message_id,
@@ -233,10 +233,10 @@ impl PendingChange {
         self.events.iter().find(|event| event.pending)
     }
 
-    pub(crate) fn envelope(&self) -> Result<Outgoing, erp4us_messaging::Error> {
+    pub(crate) fn envelope(&self) -> Result<Outgoing, nabs_messaging::Error> {
         let event = self
             .next()
-            .ok_or(erp4us_messaging::Error::InvalidEnvelope("sales outbox"))?;
+            .ok_or(nabs_messaging::Error::InvalidEnvelope("sales outbox"))?;
         outgoing(
             &event.envelope_json,
             event.message_id,

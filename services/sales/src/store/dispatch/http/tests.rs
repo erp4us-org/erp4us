@@ -5,10 +5,10 @@ use crate::store::dispatch::{
     tests::{fixture, six},
 };
 use axum::{body::Body, http::Method, serve::Listener};
-use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use nabs_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use serde_json::{Value, json};
 use std::{fs, future::pending, time::Duration};
 use tokio::io::{DuplexStream, duplex};
@@ -272,7 +272,7 @@ async fn dispatcher_requires_one_binding_for_actor_and_both_scope_ids() {
     let scope = caller(request);
     let path = uri(request.line);
     let mut spoofed = headers(scope);
-    spoofed.insert("x-erp4us-actor-kind", HeaderValue::from_static("user"));
+    spoofed.insert("x-nabs-actor-kind", HeaderValue::from_static("user"));
     for bindings in [
         vec![],
         vec![dispatcher(Scope {

@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Manufacturing measured material runs
+  title: NABS Manufacturing measured material runs
   version: 2.1.0
   description: Immutable KG definitions, planned requirements and actuals for standalone material transformation.
 security:

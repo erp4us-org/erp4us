@@ -10,13 +10,13 @@ use crate::{
         scoped_plan,
     },
 };
-use erp4us_messaging::{Envelope, HeaderMap};
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Database, IndexModel,
     bson::{self, Document, doc},
     options::IndexOptions,
 };
+use nabs_messaging::{Envelope, HeaderMap};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -145,7 +145,7 @@ impl Observer {
     ) -> Result<Outcome, TransactionError<Failure>> {
         let fact = &event.payload;
         let order_key = exact_read::key(
-            erp4us_identity::Scope {
+            nabs_identity::Scope {
                 tenant: scope.tenant_id,
                 organization: scope.organization_id,
                 actor: Uuid::nil(),

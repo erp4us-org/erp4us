@@ -14,8 +14,8 @@ security:
 paths:
   /v1/workspace/preferences/{key}:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       - in: path
         name: key
         required: true

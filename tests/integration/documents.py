@@ -149,9 +149,9 @@ def documents(uri, directory, s3, owners, *, log, upload_ttl=300, sweep=1, secre
     owners_file.write_text(json.dumps(owners))
     env = {
         "PATH": os.environ["PATH"], "DOCUMENTS_MONGODB_URI": uri,
-        "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
-        "ERP4US_BIND": f"127.0.0.1:{port}",
+        "NABS_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "NABS_BIND": f"127.0.0.1:{port}",
         "DOCUMENTS_STORAGE_ENDPOINT": storage_endpoint or s3.endpoint, "DOCUMENTS_STORAGE_BUCKET": s3.bucket,
         "DOCUMENTS_STORAGE_REGION": "garage", "DOCUMENTS_STORAGE_ACCESS_KEY_ID": s3.access_key,
         "DOCUMENTS_STORAGE_SECRET_ACCESS_KEY_FILE": str(secret_file),

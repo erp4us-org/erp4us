@@ -299,7 +299,7 @@ def settle_commitments(main_outcomes, west, west_outcome, legacy, main_bins,
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run against a fresh, explicitly named test stack")
     wait_until_ready(INVENTORY)
     manage("run", "--rm", "-T", "--no-deps", "inventory-seed", "provision-warehouse")

@@ -65,7 +65,7 @@ class Structure:
         self.language = language
 
     def uuid(self, kind, key):
-        return str(uuid5(NAMESPACE_URL, f"https://erp4us.org/seed/{self.history.profile}/structure/{kind}/{key}"))
+        return str(uuid5(NAMESPACE_URL, f"https://notbs.org/seed/{self.history.profile}/structure/{kind}/{key}"))
 
     def article(self, sku, name=None):
         """The article, registered first when it is new to the company."""

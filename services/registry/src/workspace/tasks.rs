@@ -17,8 +17,8 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use erp4us_identity::Scope;
-use erp4us_record_file::task::TakenOver;
+use nabs_identity::Scope;
+use nabs_record_file::task::TakenOver;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sources::{Failed, Now, SOURCES};
@@ -76,7 +76,7 @@ struct Collected {
     /// Every take-over of the company, also of absent people.
     taken: BTreeMap<String, TakenOver>,
     /// Blocked orders also told to sales (notifications only).
-    blocked_for_sales: Vec<erp4us_record_file::task::WorkItem>,
+    blocked_for_sales: Vec<nabs_record_file::task::WorkItem>,
 }
 
 async fn company(tasks: &Tasks, scope: Scope) -> Result<Option<Company>, StatusCode> {
@@ -242,8 +242,8 @@ fn item_id(id: &str) -> Result<(&'static sources::Kind, Uuid), StatusCode> {
 }
 
 fn problem(status: StatusCode, title: &str, detail: &str) -> Response {
-    erp4us_owner_http::problem::Problem::new(status)
-        .with_type("https://erp4us.org/problems/workspace-task", title)
+    nabs_owner_http::problem::Problem::new(status)
+        .with_type("https://notbs.org/problems/workspace-task", title)
         .with_detail(detail)
         .into_response()
 }

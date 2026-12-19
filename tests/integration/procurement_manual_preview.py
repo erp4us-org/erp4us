@@ -16,7 +16,7 @@ def register_article(name):
 
 
 def exercise(origin, manage):
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Manual purchase preview tests require an isolated, named project")
 
     buyer = token(subject="synthetic-manual-preview-buyer")

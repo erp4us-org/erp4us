@@ -13,14 +13,14 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     routing::{get, post, put},
 };
-use erp4us_article_catalog::NewDocumentUse;
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, Database,
     bson::{Document, doc},
     error::{ErrorKind, WriteFailure},
     options::{CollectionOptions, ReadConcern, WriteConcern},
 };
+use nabs_article_catalog::NewDocumentUse;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
 use uuid::Uuid;

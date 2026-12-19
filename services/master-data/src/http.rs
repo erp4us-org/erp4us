@@ -18,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use erp4us_identity::{Auth, Denial};
+use nabs_identity::{Auth, Denial};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -257,7 +257,7 @@ pub(crate) fn router(
         )
         .layer(DefaultBodyLimit::max(4096))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-        .merge(erp4us_service_runtime::version::router("master-data"))
+        .merge(nabs_service_runtime::version::router("master-data"))
         .route("/health/ready", get(ready))
         .with_state(store)
 }
@@ -638,7 +638,7 @@ pub(crate) fn unavailable(operation: &str, _error: mongodb::error::Error) -> Res
 }
 
 pub(crate) fn problem(status: StatusCode, detail: &'static str) -> Response {
-    erp4us_owner_http::problem::Problem::new(status)
+    nabs_owner_http::problem::Problem::new(status)
         .with_detail(detail)
         .into_response()
 }

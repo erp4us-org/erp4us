@@ -26,5 +26,5 @@ service_password=$(openssl rand -hex 32)
     printf 'DEV_SALES_MONGO_PASSWORD=%s\n' "$(openssl rand -hex 32)"
     printf 'DEV_INVENTORY_MONGO_PASSWORD=%s\n' "$(openssl rand -hex 32)"
     printf 'DEV_PROCUREMENT_MONGO_PASSWORD=%s\n' "$(openssl rand -hex 32)"
-} > "${ERP4US_ENV_FILE:-.env}"
+} > "${NABS_ENV_FILE:-.env}"
 printf 'Created .env with local development credentials.\n'

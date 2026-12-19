@@ -1,11 +1,11 @@
 use super::{Accepted, DB_LIMIT, DispatchStore};
 use crate::store::dispatch::wire::{PendingCommand, StockPosted};
-use erp4us_messaging::{Envelope, HeaderMap};
 use mongodb::{
     IndexModel,
     bson::{Binary, Document, doc, spec::BinarySubtype},
     options::IndexOptions,
 };
+use nabs_messaging::{Envelope, HeaderMap};
 use tokio::time::timeout;
 use uuid::Uuid;
 

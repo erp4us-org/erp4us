@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Procurement review API
+  title: NABS Procurement review API
   version: 2.3.0
 security:
   - AccessToken: []

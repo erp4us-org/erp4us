@@ -19,7 +19,7 @@ COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.delivery.ya
 SUBJECT = f"v1.business.{TENANT}.sales.event.order.confirmed.v2"
 # Partial-delivery orders still confirm each line with v1.
 LINE_SUBJECT = f"v1.business.{TENANT}.sales.event.order.confirmed.v1"
-STREAM = "ERP4US_BUSINESS_EVENTS_V1"
+STREAM = "NABS_BUSINESS_EVENTS_V1"
 
 
 def manage(*args):
@@ -131,7 +131,7 @@ def main():
     }
     assert event["schemaVersion"] == "2.1.0" and event["protocolVersion"] == "1.0.0"
     assert f"Nats-Msg-Id: {event_id}".lower() in headers.lower()
-    assert f"Erp4us-Message-Id: {event_id}".lower() in headers.lower()
+    assert f"Nabs-Message-Id: {event_id}".lower() in headers.lower()
     assert subject_count() == baseline + 1
     assert confirm(command)[2] == confirmed
     manage("restart", "sales-relay")

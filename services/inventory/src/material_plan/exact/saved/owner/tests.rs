@@ -408,7 +408,7 @@ async fn mongo_admits_exact_plans_and_replays_allocations() {
     let mut zero = input.clone();
     for leaf in &mut zero.leaves {
         leaf.covered_stock = leaf.gross_stock.clone();
-        leaf.net_shortage_stock.value = erp4us_values::Decimal::ZERO;
+        leaf.net_shortage_stock.value = nabs_values::Decimal::ZERO;
         leaf.demand_id = None;
     }
     let (covered_id, _) = admit(&owner, &headers, covered, zero.clone())

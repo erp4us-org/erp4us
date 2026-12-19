@@ -1,8 +1,8 @@
 use super::*;
 use crate::{receipt_wire, receipt_wire::tests::fixture};
-use erp4us_messaging::{Contract, Delivery, HeaderMap, Scope as SubjectScope, consumer, stream};
 use futures_util::StreamExt;
 use mongodb::Client;
+use nabs_messaging::{Contract, Delivery, HeaderMap, Scope as SubjectScope, consumer, stream};
 use serde_json::{Value, json};
 
 #[path = "../../../../../tests/integration/receipt_transport.rs"]
@@ -54,10 +54,10 @@ impl Sample {
     fn decode(&self, value: &Value, replay: bool) -> Envelope<ReceiptPosted> {
         let mut headers = self.headers.clone();
         let message = value["messageId"].as_str().unwrap();
-        headers.insert("Erp4us-Message-Id", message);
-        headers.insert("Erp4us-Correlation-Id", message);
+        headers.insert("Nabs-Message-Id", message);
+        headers.insert("Nabs-Correlation-Id", message);
         headers.insert(
-            "Erp4us-Organization-Id",
+            "Nabs-Organization-Id",
             value["organizationId"].as_str().unwrap(),
         );
         let scope = Scope {

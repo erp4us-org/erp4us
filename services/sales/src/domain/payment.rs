@@ -1,5 +1,5 @@
 use super::{invoice::Invoice, parse_date};
-use erp4us_values::{Currency, Money};
+use nabs_values::{Currency, Money};
 use serde::{Deserialize, Serialize};
 use time::Date;
 use uuid::Uuid;

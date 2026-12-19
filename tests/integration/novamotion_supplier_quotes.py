@@ -13,7 +13,7 @@ from novamotion_companies import fixture_id
 from smoke import base, request, wait_until_ready
 
 
-PROCUREMENT = f"http://127.0.0.1:{os.getenv('ERP4US_PROCUREMENT_PORT', '8094')}"
+PROCUREMENT = f"http://127.0.0.1:{os.getenv('NABS_PROCUREMENT_PORT', '8094')}"
 DRAFTS = "/v1/procurement/supplier-quote-drafts"
 CATALOG = "/v1/supplier-catalog"
 # Per-piece prices by company and Article family, in canonical decimal form.
@@ -144,7 +144,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error("verification requires Python assertions")
-    if args.seed and os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if args.seed and os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         parser.error("--seed requires an isolated, named Compose project")
     profile = company_catalog()
     goods = [company for company in profile["companies"] if company["catalog"] == "goods"]

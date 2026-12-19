@@ -68,8 +68,8 @@ async fn only_a_confirmed_proposal_sends_the_reviewed_dates_and_changes() {
             proposal["confirm"].as_str().unwrap(),
             &[
                 ("authorization", super::BEARER),
-                ("x-erp4us-tenant", &super::TENANT.to_string()),
-                ("x-erp4us-organization", &super::ORGANIZATION.to_string()),
+                ("x-nabs-tenant", &super::TENANT.to_string()),
+                ("x-nabs-organization", &super::ORGANIZATION.to_string()),
             ],
             None,
         )

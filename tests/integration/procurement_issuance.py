@@ -83,7 +83,7 @@ def exercise(proposal, original_terms, original_command, requested_key, requeste
     assert all(reply[1]["Cache-Control"] == "no-store" for reply in responses)
     refs = ("plan_id", "proposal_id", "order_id", "line_id")
     assert all(batch[key] == proposal[key] for key in refs)
-    # The issuer's name is recorded when the token has one (erp4us#699).
+    # The issuer's name is recorded when the token has one (core#699).
     assert set(batch) - {"issued_by_name"} == {
         *refs, "batch_id", "terms_revision", "policy_id", "policy_revision",
         "state", "currency", "total", "issued_at", "issued_by", "purchase_orders"}

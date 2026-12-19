@@ -98,7 +98,7 @@ impl LinePath {
 
 async fn issued_line(
     api: &Api,
-    identity: erp4us_identity::Scope,
+    identity: nabs_identity::Scope,
     target: Target,
 ) -> Result<ConfirmationLine, StatusCode> {
     api.terms

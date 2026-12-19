@@ -10,8 +10,8 @@ use axum::{
     extract::{Path, State},
     http::HeaderMap,
 };
-use erp4us_identity::Scope;
 use mail_parser::{DecodeProblems, HeaderName, MessageParser, MessagePart, PartFlags};
+use nabs_identity::Scope;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use tokio::sync::Semaphore;

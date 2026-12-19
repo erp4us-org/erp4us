@@ -201,7 +201,7 @@ pub(crate) async fn indexes(db: &Database) -> Result<()> {
 
 /// The command as the API receives it, validated.
 pub(crate) struct Command {
-    pub scope: erp4us_identity::Scope,
+    pub scope: nabs_identity::Scope,
     pub order_id: Uuid,
     pub shipment_id: Uuid,
     pub lines: Vec<ShippedQuantity>,
@@ -311,7 +311,7 @@ pub(crate) async fn order_rows(
 async fn shipping_customer(
     session: &mut ClientSession,
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     order_id: Uuid,
 ) -> Result<Option<Uuid>> {
     let mut key = preview::scoped(scope.tenant, scope.organization);
@@ -373,7 +373,7 @@ fn shipment_key(command: &Command) -> Result<Bson> {
 async fn next_number(
     session: &mut ClientSession,
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
 ) -> Result<String> {
     let sequence = db
         .collection::<Document>(SEQUENCES)
@@ -398,7 +398,7 @@ async fn next_number(
 async fn book_out(
     session: &mut ClientSession,
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     row: &Document,
     line: &OpenLine,
     quantity: i32,
@@ -630,7 +630,7 @@ fn duplicate(error: &Error) -> bool {
 /// The recorded shipments of one order, oldest first.
 async fn of_order(
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     order_id: Uuid,
 ) -> Result<Vec<Shipment>> {
     shipments(db)

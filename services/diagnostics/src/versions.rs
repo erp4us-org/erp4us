@@ -1,16 +1,16 @@
 //! The builds the services run, read from their `GET /v1/version`. The targets come from
-//! the deployment (`ERP4US_VERSION_TARGETS=name=host:port,...`), never from HTTP callers.
+//! the deployment (`NABS_VERSION_TARGETS=name=host:port,...`), never from HTTP callers.
 
 use super::PROBE_TIMEOUT;
 use axum::{body::Bytes, http::header};
-use erp4us_service_runtime::version::{PATH, Version};
 use futures_util::future::join_all;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
+use nabs_service_runtime::version::{PATH, Version};
 use tokio::{net::TcpStream, time::timeout};
 
-const CONFIG: &str = "ERP4US_VERSION_TARGETS";
+const CONFIG: &str = "NABS_VERSION_TARGETS";
 const LIMIT: usize = 32;
 const MAX_BODY: usize = 4096;
 

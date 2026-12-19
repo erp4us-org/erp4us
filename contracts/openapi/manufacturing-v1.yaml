@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Manufacturing planning
+  title: NABS Manufacturing planning
   version: 1.6.0
   description: Gross planning against a stored, revisioned manufacturing structure, plus proposed synthetic run release and measurement contracts, plus revision-aware BOM authoring, multi-level explosion and where-used navigation (additive in 1.1.0). Manufacturing does not post stock.
 security:
@@ -187,8 +187,8 @@ paths:
         '503': { description: Catalog storage unavailable }
   /v1/manufacturing/orders/{order_id}/lines/{line_id}/production-runs/{sku}/{revision}/release:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/RunId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/RunId' } }
       - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/RunId' } }
       - { in: path, name: line_id, required: true, schema: { $ref: '#/components/schemas/RunId' } }
       - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/RunSku' } }
@@ -241,8 +241,8 @@ paths:
         '503': { description: A safe decision or confirmed write outcome is unavailable; use scoped recovery or retry the identical command }
   /v1/manufacturing/orders/{order_id}/lines/{line_id}/production-runs/{sku}/{revision}/completion:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/RunId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/RunId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/RunId' } }
       - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/RunId' } }
       - { in: path, name: line_id, required: true, schema: { $ref: '#/components/schemas/RunId' } }
       - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/RunSku' } }
@@ -599,8 +599,8 @@ paths:
         The assistant's typed read tools of this owner that the caller may run in the requested
         scope (bom_where_used, bom_components). An authenticated caller without any of their permissions gets an empty list.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       responses:
         '200':
           description: The tools.
@@ -617,8 +617,8 @@ paths:
         Runs one read tool with the caller's own credentials and the permission its catalog entry
         names. Arguments are checked against the tool's parameters; nothing is written.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: name, required: true, schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Name' } }
       requestBody:
         required: true
@@ -641,8 +641,8 @@ components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
-    Tenant: { name: X-Erp4us-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
-    Organization: { name: X-Erp4us-Organization, in: header, required: true, schema: { type: string, format: uuid } }
+    Tenant: { name: X-Nabs-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
+    Organization: { name: X-Nabs-Organization, in: header, required: true, schema: { type: string, format: uuid } }
   responses:
     StockRunCompletion:
       description: Immutable scoped completion evidence

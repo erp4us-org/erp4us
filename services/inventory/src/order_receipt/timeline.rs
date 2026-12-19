@@ -10,9 +10,9 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use erp4us_record_file::{Entry, Link, RecordRef, Source, Timeline};
 use futures_util::TryStreamExt;
 use mongodb::bson::{Document, doc};
+use nabs_record_file::{Entry, Link, RecordRef, Source, Timeline};
 use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
@@ -134,7 +134,7 @@ fn timeline(
     Ok(timeline.finish())
 }
 
-fn scoped(scope: erp4us_identity::Scope) -> Document {
+fn scoped(scope: nabs_identity::Scope) -> Document {
     doc! {
         "_id.tenantId": scope.tenant.to_string(),
         "_id.organizationId": scope.organization.to_string(),

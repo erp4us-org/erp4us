@@ -4,8 +4,8 @@ use crate::store::{
     directory::{Entry, Filter},
     scoped,
 };
-use erp4us_identity::Scope;
 use mongodb::{Client, bson::doc};
+use nabs_identity::Scope;
 use uuid::Uuid;
 
 async fn draft(orders: &Store, scope: Scope) -> Uuid {

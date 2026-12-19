@@ -17,7 +17,7 @@ for _attempt in $(seq 1 30); do
                 } catch (error) {
                     if (error.codeName !== "NotYetInitialized") throw error;
                     const result = rs.initiate({
-                        _id: "erp4us", members: [{_id: 0, host: "mongo:27017"}]
+                        _id: "nabs", members: [{_id: 0, host: "mongo:27017"}]
                     });
                     if (result.ok !== 1) throw new Error("Replica-set initialization failed");
                 }

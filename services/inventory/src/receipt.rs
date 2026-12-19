@@ -4,7 +4,7 @@
 
 use crate::netting::{Item, MAX_PIECES, positive};
 use crate::values::count_unit;
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,7 +482,7 @@ pub(crate) use source::{fixture_auth, fixture_headers};
 ))]
 pub(super) async fn proof_router(
     db: &mongodb::Database,
-    auth: erp4us_identity::Auth,
+    auth: nabs_identity::Auth,
     automation: Option<crate::preview::Warehouse>,
 ) -> std::io::Result<axum::Router> {
     let store = mongo::Store::open(db)

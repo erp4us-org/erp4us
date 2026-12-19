@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Inventory
+  title: NABS Inventory
   version: 1.21.0
   description: Inventory-owned stock evidence and reservation outcomes. An outstanding quantity is not a purchase commitment or authorization to ship.
 security:
@@ -1059,8 +1059,8 @@ paths:
         its article (physical stock where the pool tracks it, and free stock). Lines released
         by an order change or cancellation and fully shipped lines are left out. Procurement reads this to show what is missing for the order. A read only.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       responses:
         '200':
@@ -1075,8 +1075,8 @@ paths:
         '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/timeline/{kind}/{id}:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       - { in: path, name: kind, required: true, schema: { type: string, enum: [goods-receipt, order-purchase-order, sales-order] } }
       - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
@@ -1105,8 +1105,8 @@ paths:
         '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/purchase-orders/{purchase_order_id}/receipts:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       - { in: path, name: purchase_order_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getPurchaseOrderReceipts
@@ -1163,8 +1163,8 @@ paths:
         '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
   /v1/inventory/stock-versions/migrate:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
     post:
       operationId: migrateStockVersions
       description: >
@@ -1216,8 +1216,8 @@ paths:
         missing ones. An article Inventory keeps no stock for yet expects nothing (opening stock).
         A read only.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
         - { in: query, name: product_revision, schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' } }
         - { in: query, name: version_id, description: Select one stocked version. Required for mixed stock., schema: { $ref: '#/components/schemas/CanonicalId' } }
@@ -1235,8 +1235,8 @@ paths:
         '503': { description: Inventory storage unavailable or stored rows inconsistent }
   /v1/inventory/stock-corrections:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
     get:
       operationId: listStockCorrections
       description: >
@@ -1309,8 +1309,8 @@ paths:
         '503': { description: 'Inventory storage unavailable, busy or stored rows inconsistent' }
   /v1/inventory/stock-imports:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
     post:
       operationId: checkStockImport
       description: >
@@ -1350,8 +1350,8 @@ paths:
         its check and, once applied, its result. `only=errors` returns at most 100 error rows of
         each; the counts stay those of the whole file. A read only.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: import_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: query, name: only, schema: { type: string, enum: [errors] } }
       responses:
@@ -1376,8 +1376,8 @@ paths:
         check, so applying again, concurrently or after an interruption books nothing twice; an
         applied import answers its recorded result. The request body is ignored.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: import_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       responses:
         '200':
@@ -1393,8 +1393,8 @@ paths:
         '503': { description: Inventory storage unavailable; applying again continues }
   /v1/inventory/instances:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
     get:
       operationId: findDeliveredInstances
       description: >
@@ -1427,8 +1427,8 @@ paths:
         '503': { description: Storage unavailable }
   /v1/inventory/instances/{instance_id}/changes:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       - { in: path, name: instance_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: readInstanceChanges
@@ -1489,8 +1489,8 @@ paths:
         '503': { description: Storage or version evidence unavailable }
   /v1/inventory/sales-orders/{order_id}/shipments:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getSalesOrderShipments
@@ -1568,8 +1568,8 @@ paths:
         stock of one article, the open order lines waiting for it in the order received goods
         are allocated to them, and the issued purchase orders still bringing it. A read only.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
         - { in: query, name: product_revision, schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,32}$' } }
       responses:
@@ -1592,8 +1592,8 @@ paths:
         a revision first, then by revision), each as getArticleStock reports it. For a question
         about an article whose revision the caller does not know. A read only.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: query, name: sku, required: true, schema: { $ref: '#/components/schemas/ReceiptSku' } }
       responses:
         '200':
@@ -1622,11 +1622,11 @@ paths:
       description: Requires inventory.reservation.read in the verified organization. A line can take time to appear after Sales confirmation.
       parameters:
         - in: header
-          name: X-Erp4us-Tenant
+          name: X-Nabs-Tenant
           required: true
           schema: { type: string, format: uuid }
         - in: header
-          name: X-Erp4us-Organization
+          name: X-Nabs-Organization
           required: true
           schema: { type: string, format: uuid }
         - in: path
@@ -1651,11 +1651,11 @@ paths:
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan:
     parameters:
       - in: header
-        name: X-Erp4us-Tenant
+        name: X-Nabs-Tenant
         required: true
         schema: { type: string, format: uuid }
       - in: header
-        name: X-Erp4us-Organization
+        name: X-Nabs-Organization
         required: true
         schema: { type: string, format: uuid }
       - in: path
@@ -1781,8 +1781,8 @@ paths:
         backed by active bins in the pinned warehouse. Verify the contiguous receipt history (up to 50 receipts
         per input with located lots) and held balances; do not substitute free or other allocated stock.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: path, name: order_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: path, name: line_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
         - { in: path, name: sku, required: true, schema: { $ref: '#/components/schemas/ExecutionSku' } }
@@ -1807,11 +1807,11 @@ paths:
   /v1/inventory/reservations/{order_id}/{line_id}/material-plan/procurement-handoff:
     parameters:
       - in: header
-        name: X-Erp4us-Tenant
+        name: X-Nabs-Tenant
         required: true
         schema: { type: string, format: uuid }
       - in: header
-        name: X-Erp4us-Organization
+        name: X-Nabs-Organization
         required: true
         schema: { type: string, format: uuid }
       - in: path
@@ -2094,8 +2094,8 @@ paths:
         The assistant's typed read tools of this owner that the caller may run in the requested
         scope (article_stock, stock_age, bin_usage, delivered_instances, instance_components). An authenticated caller without any of their permissions gets an empty list.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       responses:
         '200':
           description: The tools.
@@ -2127,8 +2127,8 @@ paths:
         part follow it with within_serial_number.
         An empty list means no recorded components, not proof of absence.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: name, required: true, schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Name' } }
       requestBody:
         required: true
@@ -2182,13 +2182,13 @@ components:
       schema: { type: integer, minimum: 1, maximum: 50, default: 50 }
     ReceiptTenant:
       in: header
-      name: X-Erp4us-Tenant
+      name: X-Nabs-Tenant
       required: true
       description: Exactly one canonical selector. It selects tenant but does not grant access.
       schema: { $ref: '#/components/schemas/CanonicalId' }
     ReceiptOrganization:
       in: header
-      name: X-Erp4us-Organization
+      name: X-Nabs-Organization
       required: true
       description: Exactly one canonical selector. It selects organization but does not grant access.
       schema: { $ref: '#/components/schemas/CanonicalId' }

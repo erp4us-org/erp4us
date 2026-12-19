@@ -29,7 +29,7 @@ env:
 
 jobs:
   verify:
-    if: github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main'
+    if: github.repository == 'notbs-org/core' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -76,7 +76,7 @@ jobs:
           retention-days: 30
 
   publish:
-    if: github.repository == 'erp4us-org/erp4us' && github.ref == 'refs/heads/main' && inputs.publish
+    if: github.repository == 'notbs-org/core' && github.ref == 'refs/heads/main' && inputs.publish
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 30

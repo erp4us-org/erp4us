@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us runtime diagnostics preview
+  title: NABS runtime diagnostics preview
   version: 0.1.0
   description: >
     Read-only observation of one disposable loopback Compose project. The optional host
@@ -10,7 +10,7 @@ info:
     response body to 64 KiB in addition to the page and record shape limits.
 externalDocs:
   description: Approved local preview boundary for issue #122
-  url: https://github.com/erp4us-org/erp4us/issues/122#issuecomment-7336715050
+  url: https://github.com/notbs-org/core/issues/122#issuecomment-7336715050
 security:
   - AccessToken: []
 paths:

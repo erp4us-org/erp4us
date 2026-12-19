@@ -9,10 +9,10 @@ license.workspace = true
 [dependencies]
 axum = "=0.8.9"
 base64 = "=0.22.1"
-erp4us-identity.workspace = true
-erp4us-messaging.workspace = true
-erp4us-owner-http = { workspace = true, features = ["problem"] }
-erp4us-service-runtime.workspace = true
+nabs-identity.workspace = true
+nabs-messaging.workspace = true
+nabs-owner-http = { workspace = true, features = ["problem"] }
+nabs-service-runtime.workspace = true
 futures-util = "=0.3.32"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["client", "http1"] }

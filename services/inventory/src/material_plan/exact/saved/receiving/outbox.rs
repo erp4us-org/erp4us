@@ -5,15 +5,15 @@ use crate::{
     netting::Item,
     preview::scoped,
 };
-use erp4us_identity::Scope;
-use erp4us_messaging::{
-    Actor, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer, Route,
-    Scope as SubjectScope, Version,
-};
 use mongodb::{
     Database, IndexModel,
     bson::{DateTime, Document, doc},
     options::{IndexOptions, ReadConcern, WriteConcern},
+};
+use nabs_identity::Scope;
+use nabs_messaging::{
+    Actor, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer, Route,
+    Scope as SubjectScope, Version,
 };
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -47,7 +47,7 @@ impl Contract for Fact {
     const SCHEMA_VERSION: &'static str = "2.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=2.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V2");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V2");
 
     fn validate(&self) -> Result<(), Error> {
         let item = Item {

@@ -15,12 +15,12 @@ from fixture_stock_broker import stock_credentials, stock_users
 
 ROOT = Path(__file__).resolve().parents[2]
 PORTS = {
-    "ERP4US_PORT": "18180",
-    "ERP4US_MANUFACTURING_PORT": "18190",
-    "ERP4US_DIAGNOSTICS_PORT": "18191",
-    "ERP4US_SALES_PORT": "18192",
-    "ERP4US_INVENTORY_PORT": "18193",
-    "ERP4US_PROCUREMENT_PORT": "18194",
+    "NABS_PORT": "18180",
+    "NABS_MANUFACTURING_PORT": "18190",
+    "NABS_DIAGNOSTICS_PORT": "18191",
+    "NABS_SALES_PORT": "18192",
+    "NABS_INVENTORY_PORT": "18193",
+    "NABS_PROCUREMENT_PORT": "18194",
 }
 FILES = (
     "compose.yaml", "compose.delivery.yaml", "compose.manufacturing.yaml",
@@ -49,41 +49,41 @@ def fresh_ports():
 
 def fixture_environment(directory, project):
     env = {name: value for name, value in os.environ.items()
-           if not name.startswith(("DEV_", "COMPOSE_", "ERP4US_"))}
+           if not name.startswith(("DEV_", "COMPOSE_", "NABS_"))}
     identity = directory / "identity"
     env.update(PORTS)
     env.update(
         CI="1",
         COMPOSE_PROJECT_NAME=project,
         COMPOSE_PARALLEL_LIMIT="1",
-        ERP4US_IDENTITY_DIR=str(identity),
-        ERP4US_ENV_FILE=str(directory / "compose.env"),
-        ERP4US_MASTER_DATA_IMAGE=f"{project}-master-data",
-        ERP4US_PROCUREMENT_BUDGET_POLICY_FILE=str(ROOT / "contracts/examples/procurement/budget-policy-v1.json"),
-        ERP4US_REAL_OIDC_E2E="1",
-        ERP4US_EXECUTION_E2E="1",
-        ERP4US_PURCHASE_TERMS_E2E="1",
-        ERP4US_PREVIEW_BUDGET_APPROVALS="1",
-        ERP4US_BUDGET_APPROVAL_E2E="1",
-        ERP4US_PREVIEW_PURCHASE_ISSUANCE="1",
-        ERP4US_PURCHASE_ISSUANCE_E2E="1",
-        ERP4US_PREVIEW_RECEIVING="1",
-        ERP4US_RECEIVING_BROWSER_E2E="1",
+        NABS_IDENTITY_DIR=str(identity),
+        NABS_ENV_FILE=str(directory / "compose.env"),
+        NABS_MASTER_DATA_IMAGE=f"{project}-master-data",
+        NABS_PROCUREMENT_BUDGET_POLICY_FILE=str(ROOT / "contracts/examples/procurement/budget-policy-v1.json"),
+        NABS_REAL_OIDC_E2E="1",
+        NABS_EXECUTION_E2E="1",
+        NABS_PURCHASE_TERMS_E2E="1",
+        NABS_PREVIEW_BUDGET_APPROVALS="1",
+        NABS_BUDGET_APPROVAL_E2E="1",
+        NABS_PREVIEW_PURCHASE_ISSUANCE="1",
+        NABS_PURCHASE_ISSUANCE_E2E="1",
+        NABS_PREVIEW_RECEIVING="1",
+        NABS_RECEIVING_BROWSER_E2E="1",
     )
     run(["sh", "scripts/init-dev.sh"], env, timeout=30)
     run(["python3", "scripts/preview-identity.py", "prepare-execution", str(identity)], env, timeout=30)
     policy = json.loads((identity / "identity-policy.json").read_text())
-    if policy["issuer"] != "https://127.0.0.1:19443/realms/erp4us-execution":
+    if policy["issuer"] != "https://127.0.0.1:19443/realms/nabs-execution":
         raise RuntimeError("The generated policy does not use the isolated execution issuer")
     for role, permission in (
-        ("ERP4US_MFG_COMPLETER_ACTOR_ID", "manufacturing.production-run.complete"),
-        ("ERP4US_SALES_DISPATCHER_ACTOR_ID", "sales.order.dispatch"),
+        ("NABS_MFG_COMPLETER_ACTOR_ID", "manufacturing.production-run.complete"),
+        ("NABS_SALES_DISPATCHER_ACTOR_ID", "sales.order.dispatch"),
     ):
         [actor] = [entry["actor_id"] for entry in policy["principals"].values()
                    if any(permission in grant["permissions"] for grant in entry["grants"])]
         env[role] = actor
     credentials = stock_credentials()
-    env.update({f"ERP4US_NATS_{name.upper()}": value for name, value in credentials.items()})
+    env.update({f"NABS_NATS_{name.upper()}": value for name, value in credentials.items()})
 
     marker = "    # Isolated execution fixture appends its scoped users here."
     config = (ROOT / "infrastructure/compose/article-nats.conf").read_text()
@@ -92,15 +92,15 @@ def fixture_environment(directory, project):
     broker = directory / "execution-nats.conf"
     broker.write_text(before.rstrip() + ",\n" + users + tail)
     broker.chmod(0o444)  # Its parent is private; only the broker mounts this file.
-    env["ERP4US_EXECUTION_NATS_CONFIG"] = str(broker)
+    env["NABS_EXECUTION_NATS_CONFIG"] = str(broker)
     return env
 
 
 def reconcile_inventory(compose, env):
     credentials = dict(line.split("=", 1) for line in
-                       Path(env["ERP4US_ENV_FILE"]).read_text().splitlines())
+                       Path(env["NABS_ENV_FILE"]).read_text().splitlines())
     password = credentials["DEV_INVENTORY_MONGO_PASSWORD"]
-    uri = f"mongodb://inventory_app:{password}@mongo:27017/inventory?replicaSet=erp4us&readConcernLevel=majority"
+    uri = f"mongodb://inventory_app:{password}@mongo:27017/inventory?replicaSet=nabs&readConcernLevel=majority"
     script = (ROOT / "tests/integration/verify_execution_inventory.js").read_text()
     run([*compose, "exec", "-T", "mongo", "mongosh", "--quiet", "--nodb",
          "--file", "/dev/stdin"], env, timeout=30,
@@ -110,12 +110,12 @@ def reconcile_inventory(compose, env):
 def main(check_only=False, browser="chromium"):
     if not check_only:
         fresh_ports()
-    project = f"erp4us-execution-{uuid4().hex[:12]}"
-    with TemporaryDirectory(prefix="erp4us-execution-") as raw_directory:
+    project = f"nabs-execution-{uuid4().hex[:12]}"
+    with TemporaryDirectory(prefix="nabs-execution-") as raw_directory:
         directory = Path(raw_directory)
         env = fixture_environment(directory, project)
         compose = ["docker", "--context", "default", "compose", "-p", project,
-                   "--env-file", env["ERP4US_ENV_FILE"]]
+                   "--env-file", env["NABS_ENV_FILE"]]
         for path in FILES:
             compose.extend(("-f", path))
         run([*compose, "config", "--quiet"], env, timeout=30)
@@ -124,7 +124,7 @@ def main(check_only=False, browser="chromium"):
         try:
             run([*compose, "up", "--build", "-d", "preview-identity"], env, timeout=2400)
             run(["python3", "scripts/preview-identity.py", "configure-execution",
-                 env["ERP4US_IDENTITY_DIR"]], env, timeout=120)
+                 env["NABS_IDENTITY_DIR"]], env, timeout=120)
             run([*compose, "up", "--build", "-d", "master-data", "manufacturing", "sales",
                  "sales-relay", "inventory", "procurement", "diagnostics", "article-relay"],
                 env, timeout=4200)

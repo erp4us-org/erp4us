@@ -24,9 +24,9 @@ use axum::{
     routing::{get, post},
 };
 use domain::{CreateDraft, Draft, OrderView};
-use erp4us_identity::{Auth, Denial, NamedScope, Scope};
-use erp4us_owner_http::set_no_store_bearer_headers;
-use erp4us_service_runtime::{
+use nabs_identity::{Auth, Denial, NamedScope, Scope};
+use nabs_owner_http::set_no_store_bearer_headers;
+use nabs_service_runtime::{
     config,
     lifecycle::{Lifecycle, ShutdownSignal},
     mongo::{self, Ping},
@@ -193,7 +193,7 @@ fn traceparent(headers: &HeaderMap) -> Option<&str> {
     values
         .next()
         .and_then(|value| value.to_str().ok())
-        .filter(|value| values.next().is_none() && erp4us_messaging::valid_traceparent(value))
+        .filter(|value| values.next().is_none() && nabs_messaging::valid_traceparent(value))
 }
 
 fn retry(
@@ -324,8 +324,8 @@ async fn serve() -> io::Result<()> {
     let dispatcher = execution.map(preview::dispatcher).transpose()?;
     let orders = open_orders().await?;
     let auth = Auth::load(
-        &required("ERP4US_IDENTITY_POLICY")?,
-        &required("ERP4US_ISSUER_JWKS")?,
+        &required("NABS_IDENTITY_POLICY")?,
+        &required("NABS_ISSUER_JWKS")?,
     )?;
     #[cfg(feature = "preview-execution-proof")]
     let dispatch = match dispatcher {
@@ -336,11 +336,11 @@ async fn serve() -> io::Result<()> {
     let ping = Arc::new(Ping::new(orders.database().clone()));
     let lifecycle = Lifecycle::default();
     let probe_lifecycle = lifecycle.clone();
-    let bind = config::parse_or("ERP4US_BIND", String::from("127.0.0.1:8092"))
-        .map_err(io::Error::other)?;
+    let bind =
+        config::parse_or("NABS_BIND", String::from("127.0.0.1:8092")).map_err(io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let signal = ShutdownSignal::install()?;
-    let partial_orders_enabled = match env::var("ERP4US_PARTIAL_FULFILLMENT_REFERENCE").as_deref() {
+    let partial_orders_enabled = match env::var("NABS_PARTIAL_FULFILLMENT_REFERENCE").as_deref() {
         Ok("1") => true,
         Err(env::VarError::NotPresent) | Ok("0") => false,
         _ => {
@@ -351,7 +351,7 @@ async fn serve() -> io::Result<()> {
     };
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-        .merge(erp4us_service_runtime::version::router("sales"))
+        .merge(nabs_service_runtime::version::router("sales"))
         .route(
             "/health/ready",
             get(move || async move {
@@ -413,7 +413,7 @@ async fn serve() -> io::Result<()> {
     let result = axum::serve(
         listener,
         router.layer(axum::middleware::map_response(
-            erp4us_owner_http::problem::fill_empty_errors,
+            nabs_owner_http::problem::fill_empty_errors,
         )),
     )
     .with_graceful_shutdown(async move {

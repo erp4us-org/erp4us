@@ -11,11 +11,11 @@ use axum::{
     extract::{Path, State, rejection::PathRejection},
     http::{HeaderMap, StatusCode},
 };
-use erp4us_identity::Scope;
 use mongodb::{
     Database,
     bson::{Bson, Document, doc, from_document},
 };
+use nabs_identity::Scope;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},

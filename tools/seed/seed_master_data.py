@@ -4,10 +4,10 @@ Master Data HTTP API. Every name, place and mailbox is invented.
 
 The same profile always produces the same data, and reruns only add what is missing:
 
-    ERP4US_SEED_TOKEN=... python3 tools/seed/seed_master_data.py \\
+    NABS_SEED_TOKEN=... python3 tools/seed/seed_master_data.py \\
         --tenant <uuid> --organization <uuid> --profile machine-builder
 
-The bearer token comes from --token-env (default ERP4US_SEED_TOKEN) or --token-file and needs
+The bearer token comes from --token-env (default NABS_SEED_TOKEN) or --token-file and needs
 master-data.{unit,partner,article}.register, master-data.{partner,article}.read,
 master-data.partner.roles.assign, master-data.article-commercial.write and
 master-data.company-profile.{read,write} in that scope.
@@ -318,7 +318,7 @@ class Client:
     def __init__(self, base_url, tenant, organization, token):
         self.base = base_url.rstrip("/")
         self.headers = {"Accept": "application/json", "Authorization": f"Bearer {token}",
-                        "X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization}
+                        "X-Nabs-Tenant": tenant, "X-Nabs-Organization": organization}
 
     def call(self, method, path, body=None, expect=(200,), content_type=None):
         headers = dict(self.headers)
@@ -454,7 +454,7 @@ def flow(profile_name, data):
             {"sku": sku, "quantity": each(2)} for sku in stocked[:2]]},
     ]
     for number, quotation in enumerate(quotations, start=1):
-        quotation["id"] = str(uuid5(NAMESPACE_URL, f"https://erp4us.org/seed/{profile_name}/quotation/{number}"))
+        quotation["id"] = str(uuid5(NAMESPACE_URL, f"https://notbs.org/seed/{profile_name}/quotation/{number}"))
     return {"stock": stock, "quotations": quotations}
 
 
@@ -529,7 +529,7 @@ def main(argv=None):
     parser.add_argument("--tenant")
     parser.add_argument("--organization")
     parser.add_argument("--profile", choices=sorted(PROFILES), required=True)
-    parser.add_argument("--token-env", default="ERP4US_SEED_TOKEN", help="environment variable with the bearer token")
+    parser.add_argument("--token-env", default="NABS_SEED_TOKEN", help="environment variable with the bearer token")
     parser.add_argument("--token-file", help="file with the bearer token")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--inventory-url", help="also book opening stock through this Inventory")

@@ -13,12 +13,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
 use mongodb::{bson::doc, options::ReadConcern};
+use nabs_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
 use std::time::Duration;
 use uuid::Uuid;
 
-const PROCUREMENT_HEADER: &str = "x-erp4us-test-procurement";
+const PROCUREMENT_HEADER: &str = "x-nabs-test-procurement";
 const PEER_READ: &str = "inventory.material-plan.buy-allocation.peer-read";
 const MAX_REPLY_BYTES: usize = 7 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,7 +31,7 @@ pub(super) fn router(inventory: Inventory, procurement_actor: Uuid) -> Router {
         )
         .with_state((inventory, procurement_actor))
         .layer(axum::middleware::map_response(
-            erp4us_owner_http::problem::fill_empty_errors,
+            nabs_owner_http::problem::fill_empty_errors,
         ))
 }
 

@@ -1,8 +1,8 @@
 //! A component requirement refers to a release of one specific article.
 use super::article::{owner_scope, peer};
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_identity::Scope;
-use erp4us_owner_http::{
+use nabs_identity::Scope;
+use nabs_owner_http::{
     Method, Request,
     hyper_transport::{JsonResponseError, check_no_store_json_response},
 };

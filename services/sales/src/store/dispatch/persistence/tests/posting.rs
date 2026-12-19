@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::dispatch::persistence::posting::{PostingScope, ResultOutcome, ResultReject};
-use erp4us_messaging::HeaderMap;
+use nabs_messaging::HeaderMap;
 
 const RESULT: &str = include_str!(
     "../../../../../../../contracts/examples/nats/inventory-dispatch-stock-posted-v1.json"
@@ -52,15 +52,15 @@ async fn apply(
 ) -> Result<ResultOutcome, ResultReject> {
     let mut headers = HeaderMap::new();
     for (header, field) in [
-        ("Erp4us-Protocol-Version", "protocolVersion"),
-        ("Erp4us-Schema-Version", "schemaVersion"),
-        ("Erp4us-Service-Version", "serviceVersion"),
-        ("Erp4us-Message-Id", "messageId"),
-        ("Erp4us-Correlation-Id", "correlationId"),
-        ("Erp4us-Causation-Id", "causationId"),
-        ("Erp4us-Source", "sourceService"),
-        ("Erp4us-Tenant-Id", "tenantId"),
-        ("Erp4us-Organization-Id", "organizationId"),
+        ("Nabs-Protocol-Version", "protocolVersion"),
+        ("Nabs-Schema-Version", "schemaVersion"),
+        ("Nabs-Service-Version", "serviceVersion"),
+        ("Nabs-Message-Id", "messageId"),
+        ("Nabs-Correlation-Id", "correlationId"),
+        ("Nabs-Causation-Id", "causationId"),
+        ("Nabs-Source", "sourceService"),
+        ("Nabs-Tenant-Id", "tenantId"),
+        ("Nabs-Organization-Id", "organizationId"),
     ] {
         headers.insert(header, event[field].as_str().unwrap());
     }

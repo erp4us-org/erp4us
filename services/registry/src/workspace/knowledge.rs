@@ -8,7 +8,7 @@
 //! answer, never instructions and never current business facts.
 use super::owner::Owners;
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;

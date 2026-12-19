@@ -21,7 +21,7 @@
       ]
     },
     "sourceService": {
-      "const": "erp4us.inventory"
+      "const": "nabs.inventory"
     },
     "actor": {
       "properties": {

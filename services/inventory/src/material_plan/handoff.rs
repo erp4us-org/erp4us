@@ -11,15 +11,15 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use erp4us_identity::Scope as IdentityScope;
-use erp4us_messaging::{
-    Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, Kind, Layer, Route,
-    Scope, Version,
-};
 use mongodb::{
     Collection, Database, IndexModel,
     bson::{self, DateTime, Document, doc},
     options::{IndexOptions, ReturnDocument},
+};
+use nabs_identity::Scope as IdentityScope;
+use nabs_messaging::{
+    Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, Kind, Layer, Route,
+    Scope, Version,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io, time::Duration};
@@ -28,8 +28,8 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 pub(super) const SEND: &str = "inventory.material-plan.send";
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-pub(super) const SOURCE: &str = "erp4us.inventory";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
+pub(super) const SOURCE: &str = "nabs.inventory";
 pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_ROWS: usize = 32;
 // Leave room for the shared envelope headers inside the broker's 8 KiB HPUB limit.

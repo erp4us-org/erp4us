@@ -1,11 +1,11 @@
 use super::{Calculation, Failure};
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use ring::hmac;
 use serde::{Deserialize, Deserializer, de::Error};
 use std::{env, fs::File, io, io::Read};
 use uuid::Uuid;
 
-const KEY_FILE: &str = "ERP4US_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE";
+const KEY_FILE: &str = "NABS_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE";
 const KEY_BYTES: usize = 32;
 
 pub(crate) type Token = [u8; KEY_BYTES];
@@ -73,7 +73,7 @@ fn review_message(
     // Domain and encoding version are independent of the business rounding policy.
     // Sign the typed, server-generated snapshot, never the client's raw JSON.
     serde_json::to_vec(&(
-        "erp4us.procurement.supplier-quote-review.v1",
+        "nabs.procurement.supplier-quote-review.v1",
         identity.tenant,
         identity.organization,
         identity.actor,

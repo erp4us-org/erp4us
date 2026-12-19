@@ -9,14 +9,14 @@ use crate::model::{
     VersionRecord, WRITING, built_in_category, scoped, search_terms,
 };
 use crate::search::{ChunkRecord, IndexJob};
-use erp4us_identity::Scope;
-use erp4us_service_runtime::mongo;
 use mongodb::{
     Client, Collection, Database, IndexModel,
     bson::{Bson, DateTime, Document, doc},
     error::{Error, ErrorKind, WriteFailure},
     options::{ClientOptions, IndexOptions, ReturnDocument},
 };
+use nabs_identity::Scope;
+use nabs_service_runtime::mongo;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;

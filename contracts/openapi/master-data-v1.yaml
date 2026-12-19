@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Master Data
+  title: NABS Master Data
   version: 0.16.0
 servers:
   - url: http://127.0.0.1:8080
@@ -2521,8 +2521,8 @@ paths:
         or purchase_price), direction (asc or desc) and limit (1–50). An authenticated caller without
         any of their permissions gets an empty list.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       responses:
         '200':
           description: The tools.
@@ -2539,8 +2539,8 @@ paths:
         Runs one read tool with the caller's own credentials and the permission its catalog entry
         names. Arguments are checked against the tool's parameters; nothing is written.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: name, required: true, schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Name' } }
       requestBody:
         required: true
@@ -2582,14 +2582,14 @@ components:
       schema: { $ref: '#/components/schemas/ClassificationText' }
     ClassificationTypes:
       in: header
-      name: X-Erp4us-Classification-Types
+      name: X-Nabs-Classification-Types
       description: >
         Opt into the boolean v1 variant. One header with the exact value boolean opts in;
         absence or any other value retains legacy behavior. This is not a permission.
       schema: { type: string, const: boolean }
     ClassificationConstraints:
       in: header
-      name: X-Erp4us-Classification-Constraints
+      name: X-Nabs-Classification-Constraints
       description: >
         One header with the exact value numeric-range opts into bounded definitions.
         Absence or any other value leaves bounded definitions unavailable on definition reads
@@ -2597,7 +2597,7 @@ components:
       schema: { type: string, const: numeric-range }
     ClassificationMultiSelect:
       in: header
-      name: X-Erp4us-Classification-Multi-Select
+      name: X-Nabs-Classification-Multi-Select
       description: >
         Exactly one header with value true opts into multi-select. Without it, attribute
         discovery excludes multi-select definitions and exact definition reads and assignment
@@ -2636,13 +2636,13 @@ components:
       schema: { type: string, format: uuid }
     Tenant:
       in: header
-      name: X-Erp4us-Tenant
+      name: X-Nabs-Tenant
       description: Requested tenant; access requires a matching grant.
       required: true
       schema: { type: string, format: uuid }
     Organization:
       in: header
-      name: X-Erp4us-Organization
+      name: X-Nabs-Organization
       description: Requested organization within the tenant; access requires a matching grant.
       required: true
       schema: { type: string, format: uuid }

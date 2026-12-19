@@ -9,11 +9,11 @@ use crate::{
     material_plan::shortages::{self, Frozen, FrozenError},
     netting::readiness::InputEvidence,
 };
-use erp4us_identity::Scope;
 use mongodb::{
     ClientSession,
     bson::{Document, doc},
 };
+use nabs_identity::Scope;
 use time::OffsetDateTime;
 use uuid::Uuid;
 

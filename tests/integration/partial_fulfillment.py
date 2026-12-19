@@ -254,7 +254,7 @@ def receive(order_number, source, source_bin, destination, receiving_bin):
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run against a fresh, explicitly named test stack")
     wait_until_ready(SALES)
     wait_until_ready(INVENTORY)

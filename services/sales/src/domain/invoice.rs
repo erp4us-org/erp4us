@@ -1,6 +1,6 @@
 //! Bill whole delivery notes. Order terms and delivered quantities come only from Sales.
 use super::{Customer, Line, MAX_LINES, Offer, Shipment, each, offer};
-use erp4us_values::{Currency, Decimal, Money, Quantity, Rounding, UnitPrice, percent_of};
+use nabs_values::{Currency, Decimal, Money, Quantity, Rounding, UnitPrice, percent_of};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use time::{Date, Duration};

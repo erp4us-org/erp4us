@@ -7,13 +7,13 @@ pub(super) mod settlement;
 use super::{Layout, Reject, stock, store};
 use crate::values::count_unit;
 use crate::{consumer::FactLine, line_key, netting::Item, preview, stock_admission};
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Database,
     bson::{self, DateTime, Document, doc},
     error::{Error, Result},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

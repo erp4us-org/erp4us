@@ -11,7 +11,7 @@ use super::{
     store::{self, Failure, Line, Received},
 };
 use crate::{Scope, drafts, required, terms_store::WriteGuard};
-use erp4us_messaging::{
+use nabs_messaging::{
     Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer,
     Outcome, Quarantine, Route, Scope as Subject, Version, Worker, consumer,
 };
@@ -20,9 +20,9 @@ use std::{io, time::Duration};
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
-pub(crate) const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const SOURCE: &str = "erp4us.procurement";
-const INVENTORY: &str = "erp4us.inventory";
+pub(crate) const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
+const SOURCE: &str = "nabs.procurement";
+const INVENTORY: &str = "nabs.inventory";
 const DURABLE: &str = "procurement-purchase-receipts-v1";
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 const ACK_WAIT: Duration = Duration::from_secs(30);
@@ -37,7 +37,7 @@ const APPLY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_LINES: usize = 50;
 
 fn valid_sku(sku: &str) -> bool {
-    erp4us_article_code::is_valid(sku)
+    nabs_article_code::is_valid(sku)
 }
 
 fn valid_revision(revision: Option<&str>) -> bool {
@@ -343,7 +343,7 @@ fn decode<T: Contract>(json: &str) -> Result<Envelope<T>, Error> {
 impl Outgoing {
     fn decode(json: &str) -> Result<Self, Error> {
         let probe: MessageType = serde_json::from_str(json).map_err(Error::Deserialize)?;
-        let subject: erp4us_messaging::Subject = probe.message_type.parse()?;
+        let subject: nabs_messaging::Subject = probe.message_type.parse()?;
         match (
             subject.resource.as_str(),
             subject.action.as_str(),
@@ -813,7 +813,7 @@ mod tests {
 
     #[test]
     fn receipts_go_back_to_inventory_only_for_unavailable_storage() {
-        use erp4us_messaging::Settlement;
+        use nabs_messaging::Settlement;
         let action = |delivered, result| worker().settle(delivered, outcome(result));
         assert_eq!(action(1, Ok(Received::Applied)), Settlement::Ack);
         assert_eq!(action(3, Ok(Received::Unchanged)), Settlement::Ack);
@@ -875,7 +875,7 @@ mod tests {
         assert_eq!(Some(scope.organization_id), organization);
         assert_eq!(receipt, payload);
         let mut other: Envelope<PurchaseReceiptRecorded> = serde_json::from_str(example).unwrap();
-        other.source_service = "erp4us.sales".into();
+        other.source_service = "nabs.sales".into();
         assert!(permitted(other).is_none());
         let mut unscoped: Envelope<PurchaseReceiptRecorded> =
             serde_json::from_str(example).unwrap();

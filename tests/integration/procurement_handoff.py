@@ -17,9 +17,9 @@ from smoke import env, mongo_eval, request, wait_until_ready
 
 
 COMPOSE = [*INVENTORY_COMPOSE, "-f", "compose.procurement.yaml"]
-PROCUREMENT = f"http://127.0.0.1:{os.getenv('ERP4US_PROCUREMENT_PORT', '8094')}"
+PROCUREMENT = f"http://127.0.0.1:{os.getenv('NABS_PROCUREMENT_PORT', '8094')}"
 SUBJECT = f"v1.business.{TENANT}.inventory.event.material-plan.netted.v1"
-STREAM = "ERP4US_BUSINESS_EVENTS_V1"
+STREAM = "NABS_BUSINESS_EVENTS_V1"
 DURABLE = "procurement-material-plans-v1"
 
 
@@ -35,7 +35,7 @@ def publish_fixture(event):
               "Correlation-Id": "correlationId", "Causation-Id": "causationId",
               "Tenant-Id": "tenantId", "Organization-Id": "organizationId"}
     headers = "NATS/1.0\r\nContent-Type: application/json\r\n" + "".join(
-        f"Erp4us-{header}: {event[field]}\r\n" for header, field in fields.items()
+        f"Nabs-{header}: {event[field]}\r\n" for header, field in fields.items()
     ) + f"Nats-Msg-Id: {event['messageId']}\r\n\r\n"
     inbox = f"_INBOX.procurement-test.{uuid4().hex}"
     lines = broker_probe(COMPOSE, "provisioner", env["DEV_NATS_ADMIN_PASSWORD"], [
@@ -131,7 +131,7 @@ def exercise(plan, expected):
     assert handoff(send=True, bearer=reader)[0] == 403
     assert request(path, b'{"buyRows":[]}', origin=INVENTORY)[0] == 400
 
-    check_metrics = os.getenv("ERP4US_PIPELINE_DIAGNOSTICS_E2E") == "1"
+    check_metrics = os.getenv("NABS_PIPELINE_DIAGNOSTICS_E2E") == "1"
     if check_metrics:
         manage("stop", "procurement-worker")
     manage("stop", "nats")
@@ -203,7 +203,7 @@ def exercise(plan, expected):
     wait_until_ready(PROCUREMENT)
     assert draft()[2] == proposal and handoff(send=True)[2]["event_id"] == sent["event_id"]
     print("Pending handoff survived outage; one exact draft survived replay, rejected conflicts and foreign scope")
-    if os.getenv("ERP4US_PURCHASE_TERMS_E2E") == "1":
+    if os.getenv("NABS_PURCHASE_TERMS_E2E") == "1":
         from procurement_terms import PRICES, exercise as exercise_terms
         from procurement_manual_drafts import exercise as exercise_manual_drafts
         from procurement_manual_preview import exercise as exercise_manual_preview
@@ -212,12 +212,12 @@ def exercise(plan, expected):
         exercise_manual_drafts(PROCUREMENT, manage)
         exercise_manual_preview(PROCUREMENT, manage)
         quote_compose = manage
-        if os.getenv("ERP4US_BUDGET_APPROVAL_E2E") == "1":
+        if os.getenv("NABS_BUDGET_APPROVAL_E2E") == "1":
             # The quote proof recreates Procurement; preserve the active policy
             # for the approval and issuance checks that follow.
             quote_compose = partial(manage, "-f", "compose.procurement-approvals.yaml")
         prepare_quotes = None
-        if os.getenv("ERP4US_PURCHASE_ISSUANCE_E2E") == "1":
+        if os.getenv("NABS_PURCHASE_ISSUANCE_E2E") == "1":
             from procurement_configured_selection import prepare
 
             def prepare_quotes(call):

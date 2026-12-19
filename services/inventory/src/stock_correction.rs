@@ -420,7 +420,7 @@ pub(crate) struct Command {
 /// The corrections of one article, newest first.
 pub(crate) async fn list(
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     sku: &str,
 ) -> Result<Vec<Correction>> {
     corrections(db)

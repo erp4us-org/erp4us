@@ -202,7 +202,7 @@ def main():
         compose = [compose_bin]
     else:
         compose = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.manufacturing.yaml"]
-        if env_file := os.getenv("ERP4US_TEST_ENV_FILE"):
+        if env_file := os.getenv("NABS_TEST_ENV_FILE"):
             compose += ["--env-file", env_file]
     wait_until_ready()
     fixture = json.loads(FIXTURE.read_text())
@@ -213,7 +213,7 @@ def main():
     assert catalog(reader, sku_prefix="NM-") == EMPTY
     seed = [*compose, "--profile", "disposable-catalog", "run", "--rm", "-T", "--no-deps"]
     denied = subprocess.run(
-        [*seed, "-e", "ERP4US_DISPOSABLE_CATALOG_SEED=0", "master-data-catalog-seed"],
+        [*seed, "-e", "NABS_DISPOSABLE_CATALOG_SEED=0", "master-data-catalog-seed"],
         capture_output=True, text=True, timeout=60,
     )
     assert denied.returncode != 0 and "requires the disposable Compose profile" in denied.stderr

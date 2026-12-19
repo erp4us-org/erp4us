@@ -21,13 +21,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use erp4us_identity::Auth;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{Bson, Document, doc},
     error::{Error, ErrorKind, WriteFailure},
     options::IndexOptions,
 };
+use nabs_identity::Auth;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -598,7 +598,7 @@ async fn attempt(
 }
 
 fn released_event(scope: Scope, record: &Record, at: &str) -> mongodb::error::Result<Document> {
-    use erp4us_messaging::{Kind, Layer, Route, Scope as Tenant};
+    use nabs_messaging::{Kind, Layer, Route, Scope as Tenant};
     let message_id = Uuid::new_v4().to_string();
     let subject = Route {
         layer: Layer::Business,
@@ -622,7 +622,7 @@ fn released_event(scope: Scope, record: &Record, at: &str) -> mongodb::error::Re
         "actor": { "kind": "user", "id": scope.actor.to_string() },
         "correlationId": &message_id,
         "traceparent": format!("00-{}-{}-00", Uuid::new_v4().simple(), &span[..16]),
-        "sourceService": "erp4us.master-data",
+        "sourceService": "nabs.master-data",
         "payload": {
             "articleId": record.article_id.to_string(),
             "versionId": record.id.to_string(),

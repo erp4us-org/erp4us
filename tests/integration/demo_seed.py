@@ -27,7 +27,7 @@ def run_seed(profile):
          "--sales-url", SALES, "--procurement-url", PROCUREMENT, "--manufacturing-url", MANUFACTURING,
          "--tenant", DEMO_TENANT,
          "--organization", COMPANIES[profile], "--profile", profile, "--into-empty-company", "--json"],
-        env={**os.environ, "ERP4US_SEED_TOKEN": bearer}, capture_output=True, text=True, timeout=1800,
+        env={**os.environ, "NABS_SEED_TOKEN": bearer}, capture_output=True, text=True, timeout=1800,
         check=False)
     assert result.returncode == 0, result.stderr[-3000:]
     return json.loads(result.stdout)

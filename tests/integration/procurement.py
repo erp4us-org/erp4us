@@ -164,8 +164,8 @@ def check_owner_get(exchange, access, tenant, organization):
     order, line = event['orderId'], event['lineId']
     buy = exchange['buys'][0]
     headers = {'Authorization': access['caller'],
-               'x-erp4us-test-procurement': access['procurement'],
-               'x-erp4us-tenant': tenant, 'x-erp4us-organization': organization}
+               'x-nabs-test-procurement': access['procurement'],
+               'x-nabs-tenant': tenant, 'x-nabs-organization': organization}
 
     def get(status, order=order, line=line, allocation=buy, **changes):
         connection = HTTPConnection('127.0.0.1', exchange['port'], timeout=5)
@@ -194,17 +194,17 @@ def check_owner_get(exchange, access, tenant, organization):
     assert first == get(200)
     get(401, Authorization=None)
     get(403, Authorization=access['no-read'])
-    get(403, **{'x-erp4us-test-procurement': None})
-    get(403, **{'x-erp4us-test-procurement': 'Bearer invalid'})
-    get(403, **{'x-erp4us-test-procurement': access['wrong-peer']})
-    get(403, **{'x-erp4us-tenant': str(uuid4())})
-    get(403, **{'x-erp4us-organization': str(uuid4())})
-    get(403, **{'x-erp4us-organization': caller_only_org})
-    get(404, **{'x-erp4us-organization': empty_org})
+    get(403, **{'x-nabs-test-procurement': None})
+    get(403, **{'x-nabs-test-procurement': 'Bearer invalid'})
+    get(403, **{'x-nabs-test-procurement': access['wrong-peer']})
+    get(403, **{'x-nabs-tenant': str(uuid4())})
+    get(403, **{'x-nabs-organization': str(uuid4())})
+    get(403, **{'x-nabs-organization': caller_only_org})
+    get(404, **{'x-nabs-organization': empty_org})
     get(404, allocation=str(uuid4()))
     get(404, allocation=exchange['make'])
     get(404, *exchange['legacy'])
-    get(503, *exchange['corrupt'], **{'x-erp4us-organization': empty_org})
+    get(503, *exchange['corrupt'], **{'x-nabs-organization': empty_org})
 
 
 @contextmanager
@@ -231,7 +231,7 @@ def finish(owner, name):
         raise RuntimeError(f'{name} exact owner proof failed')
 
 
-with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
+with TemporaryDirectory(prefix='nabs-exact-handoff-') as exchange, \
         restartable_exact_plan_broker(exact_tenant) as (broker, restart_broker), \
         fixture_replica_databases(databases) as (uris, _, _):
     exchange_file = Path(exchange, 'handoff.json')
@@ -251,8 +251,8 @@ with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
         for _, name, _ in stages:
             env.pop(name, None)
         env[uri_name] = urlsplit(uris[owner])._replace(path=f'/{databases[owner]}').geturl()
-        env['ERP4US_EXACT_HANDOFF_FILE'] = str(exchange_file)
-        env['ERP4US_EXACT_BROKER_TEST_ACCESS'] = json.dumps({
+        env['NABS_EXACT_HANDOFF_FILE'] = str(exchange_file)
+        env['NABS_EXACT_BROKER_TEST_ACCESS'] = json.dumps({
             'port_file': str(broker_port_file),
             'passwords': {name: broker['passwords'][name] for name in ('provisioner', *roles)},
         })
@@ -260,16 +260,16 @@ with TemporaryDirectory(prefix='erp4us-exact-handoff-') as exchange, \
 
     set_broker_port(broker['port'])
     inventory, inventory_env = stage(stages[0], 'inventory_exact_plan_relay', 'inventory_exact_receipt_relay')
-    inventory_env.update(ERP4US_EXACT_TEST_EMPTY_ORG=empty_org,
-                         ERP4US_EXACT_TEST_RECEIVER=access['receiver'],
-                         ERP4US_EXACT_TEST_RECEIVER_NO_SOURCE=access['receiver-no-source'])
+    inventory_env.update(NABS_EXACT_TEST_EMPTY_ORG=empty_org,
+                         NABS_EXACT_TEST_RECEIVER=access['receiver'],
+                         NABS_EXACT_TEST_RECEIVER_NO_SOURCE=access['receiver-no-source'])
     with owner_process(inventory, inventory_env) as inventory_owner:
         await_file(exchange_file, inventory_owner)
         check_owner_get(json.loads(exchange_file.read_text()), access, exact_tenant, exact_org)
         set_broker_port(restart_broker())
         command, env = stage(stages[1], 'procurement_exact_inventory', 'procurement_exact_receipts')
-        env['ERP4US_EXACT_TEST_CALLER'] = access['caller']
-        env['ERP4US_EXACT_TEST_PEER'] = access['procurement']
+        env['NABS_EXACT_TEST_CALLER'] = access['caller']
+        env['NABS_EXACT_TEST_PEER'] = access['procurement']
         with owner_process(command, env) as procurement_owner:
             await_file(Path(exchange, 'receipt-owner.json'), procurement_owner)
             finish(inventory_owner, 'Inventory')

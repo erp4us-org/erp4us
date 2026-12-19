@@ -13,7 +13,7 @@ from smoke import request, wait_until_ready
 
 
 def exercise(origin, manage, prepare_planned_quotes=None):
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Supplier quote tests require an isolated, named project")
 
     # Enable first writes only in this isolated owner proof. The normal Compose
@@ -21,7 +21,7 @@ def exercise(origin, manage, prepare_planned_quotes=None):
     with TemporaryDirectory(prefix="supplier-quote-review-") as directory:
         overlay = Path(directory) / "compose.json"
         overlay.write_text(json.dumps({"services": {"procurement": {
-            "environment": {"ERP4US_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE": "/tmp/quote-review-key"},
+            "environment": {"NABS_PROCUREMENT_SUPPLIER_QUOTE_REVIEW_KEY_FILE": "/tmp/quote-review-key"},
             "entrypoint": ["/bin/sh", "-ec",
                            "umask 077; head -c 32 /dev/urandom > /tmp/quote-review-key; "
                            "exec /usr/local/bin/procurement serve"],

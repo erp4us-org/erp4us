@@ -7,8 +7,8 @@ type Role = 'production' | 'catalog-steward';
 type Login = (page: Page, role: Role) => Promise<void>;
 type Headers = Record<string, string>;
 
-const tenantHeader = 'X-Erp4us-Tenant';
-const organizationHeader = 'X-Erp4us-Organization';
+const tenantHeader = 'X-Nabs-Tenant';
+const organizationHeader = 'X-Nabs-Organization';
 const scope = {
   [tenantHeader]: 'ddcae139-c1e8-47d2-8b48-349cb6f30ce5',
   [organizationHeader]: '3e793fb5-75a7-45f6-8f66-45a58fcec674',

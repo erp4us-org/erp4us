@@ -11,7 +11,7 @@ async fn posts_joined_novamotion_dispatch() {
     let (_, db, drop_database) = receipt_fixture().await;
     assert!(!drop_database, "the shared fixture owns cleanup");
     assert!(db.list_collection_names().await.unwrap().is_empty());
-    let path = std::env::var_os("ERP4US_JOINED_DISPATCH_CONFIRMATION_FILE")
+    let path = std::env::var_os("NABS_JOINED_DISPATCH_CONFIRMATION_FILE")
         .expect("Sales fixture confirmation path");
     let mut bytes = Vec::new();
     const WIRE_LIMIT: u64 = 7 * 1024;
@@ -24,7 +24,7 @@ async fn posts_joined_novamotion_dispatch() {
     // Sales confirms orders with `order.confirmed.v2`.
     let sale: Envelope<crate::consumer::OrderConfirmed> = serde_json::from_slice(&bytes).unwrap();
     sale.validate().unwrap();
-    assert_eq!(sale.source_service, "erp4us.sales");
+    assert_eq!(sale.source_service, "nabs.sales");
     let scope = (sale.tenant_id.unwrap(), sale.organization_id.unwrap());
     assert_eq!(scope.0.to_string(), "ddcae139-c1e8-47d2-8b48-349cb6f30ce5");
     assert_eq!(scope.1.to_string(), "3e793fb5-75a7-45f6-8f66-45a58fcec674");

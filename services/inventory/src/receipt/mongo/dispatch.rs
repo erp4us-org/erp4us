@@ -10,7 +10,7 @@ use crate::{
     dispatch as domain,
     preview::{AUTOMATION_PRODUCT, AUTOMATION_REVISION, AUTOMATION_WAREHOUSE, Warehouse},
 };
-use erp4us_messaging::HeaderMap;
+use nabs_messaging::HeaderMap;
 
 pub(super) const DISPATCHES: &str = "dispatch_stock_postings";
 

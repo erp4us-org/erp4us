@@ -11,9 +11,9 @@ from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZA
 ATTRIBUTES = "/v1/classification/attributes"
 CLASSES = "/v1/classification/classes"
 CATALOG_READER = "synthetic-classified-catalog-reader"
-BOOLEAN_TYPES = {"X-Erp4us-Classification-Types": "boolean"}
-NUMERIC_RANGE = {"X-Erp4us-Classification-Constraints": "numeric-range"}
-MULTI_SELECT = {"X-Erp4us-Classification-Multi-Select": "true"}
+BOOLEAN_TYPES = {"X-Nabs-Classification-Types": "boolean"}
+NUMERIC_RANGE = {"X-Nabs-Classification-Constraints": "numeric-range"}
+MULTI_SELECT = {"X-Nabs-Classification-Multi-Select": "true"}
 
 
 def exercise(request):
@@ -699,7 +699,7 @@ def exercise(request):
     assert request(galvanized_path, bearer=reader)[0] == 406
     assert request(galvanized_path, bearer=legacy_reader, **boolean_opt_in)[0] == 403
     assert request(galvanized_path, bearer=reader, extra_headers={
-        "X-Erp4us-Classification-Types": "Boolean",
+        "X-Nabs-Classification-Types": "Boolean",
     })[0] == 406
 
     # Legacy discovery must paginate past the boolean row, not discard it after applying the limit.
@@ -885,7 +885,7 @@ def exercise(request):
         409, **range_opt_in)
     assert request(pole_path, bearer=reader)[0] == 406
     assert request(pole_path, bearer=reader, extra_headers={
-        "X-Erp4us-Classification-Constraints": "Numeric-range",
+        "X-Nabs-Classification-Constraints": "Numeric-range",
     })[0] == 406
     assert request(galvanized_path, bearer=reader, **range_opt_in)[0] == 406
     retain(pole_path, pole_definition, opt_in=NUMERIC_RANGE)

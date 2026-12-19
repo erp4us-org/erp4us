@@ -14,7 +14,7 @@
 //!
 //! [`Metered`] applies the ledger at the provider boundary, so intent routing,
 //! assistant chat, embeddings and any later route are admitted by the same code.
-use erp4us_model_adapter::v1::{
+use nabs_model_adapter::v1::{
     CallBudget, ModelDescriptor, ModelProvider, ModelRequest, ProviderError, ProviderResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -593,7 +593,7 @@ impl<P: ModelProvider + Sync> ModelProvider for Metered<P> {
             .await
             .map_err(|_| ProviderError::BudgetExceeded)?;
         let response = self.inner.invoke(request, budget).await;
-        let charge = |used: erp4us_model_adapter::v1::TokenUsage| {
+        let charge = |used: nabs_model_adapter::v1::TokenUsage| {
             self.cost.charge(used.input_tokens, used.output_tokens)
         };
         let settlement = match &response {

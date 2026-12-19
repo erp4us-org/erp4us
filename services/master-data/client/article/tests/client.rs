@@ -1,4 +1,4 @@
-use erp4us_article_catalog::{
+use nabs_article_catalog::{
     BROWSE_PATH, Browse, BrowseOptions, BrowseSort, ClassRevision, ClassifiedBrowse,
     ClassifiedFilter, ClassifiedSearch, Client, ClientError, Criterion, Method, OwnerError,
     Predicate, REGISTER_PATH, RegisterArticle, RenameArticle, Request, Response, SEARCH_PATH,
@@ -128,7 +128,7 @@ fn classified_opt_ins_are_per_operation_and_preserved_on_continuation() {
                 assert_eq!(request.http().path, classified.path());
                 assert_eq!(
                     request.opt_in_header(),
-                    Some(("X-Erp4us-Classification-Multi-Select", "true"))
+                    Some(("X-Nabs-Classification-Multi-Select", "true"))
                 );
                 assert_eq!(
                     request.http().query,
@@ -151,7 +151,7 @@ fn classified_opt_ins_are_per_operation_and_preserved_on_continuation() {
                 assert_eq!(request.http().method, Method::Post);
                 assert_eq!(
                     request.opt_in_header(),
-                    Some(("X-Erp4us-Classification-Types", "boolean"))
+                    Some(("X-Nabs-Classification-Types", "boolean"))
                 );
                 let position = json!({"sku":"PART-1", "name":"Part"});
                 let body = request.http().body.as_ref().unwrap();

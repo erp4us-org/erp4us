@@ -1,5 +1,5 @@
-use erp4us_owner_http::{ResponseMetadata, ResponseWithMetadata};
-use erp4us_sales::{
+use nabs_owner_http::{ResponseMetadata, ResponseWithMetadata};
+use nabs_sales::{
     AsyncClient, AsyncScopedTransport, DISPATCH_MAX_BYTES, DispatchConflict,
     DispatchRequestOutcome, DispatchState, Error, Method, RequestDispatch, Response, Scope,
     ValidationError,
@@ -63,7 +63,7 @@ fn pending_intent_is_reopened_then_replayed_as_posted_without_changing_the_comma
     );
     let client = AsyncClient::with_transport(AsyncScopedTransport::new(
         SCOPE,
-        |scope, request: erp4us_sales::Request, cap| {
+        |scope, request: nabs_sales::Request, cap| {
             let (method, status, response) = exchanges.borrow_mut().next().unwrap();
             assert_eq!(scope, SCOPE);
             assert_eq!(cap, DISPATCH_MAX_BYTES);
@@ -271,7 +271,7 @@ fn lost_or_unusable_write_reply_is_uncertain_and_never_resent_by_the_client() {
         let send = RefCell::new(Some(response));
         let client = AsyncClient::with_transport(AsyncScopedTransport::new(
             SCOPE,
-            |_, request: erp4us_sales::Request, _| {
+            |_, request: nabs_sales::Request, _| {
                 if request.method == Method::Get {
                     return ready(Ok(reply(200, &example["accepted"])));
                 }

@@ -183,7 +183,7 @@ pub(super) async fn list(
 /// Loads released parents one level per indexed query until no new parent appears.
 async fn load_parents(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     graph: &mut Graph,
     sku: &str,
     revision: Option<&str>,

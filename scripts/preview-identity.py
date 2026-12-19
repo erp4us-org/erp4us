@@ -12,17 +12,17 @@ from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEMO = ROOT / ".erp4us-preview"
-ISSUER = "https://127.0.0.1:9443/realms/erp4us-preview"
+DEMO = ROOT / ".nabs-preview"
+ISSUER = "https://127.0.0.1:9443/realms/nabs-preview"
 ORIGIN = "http://127.0.0.1:4200"
-EXECUTION_REALM = "erp4us-execution"
+EXECUTION_REALM = "nabs-execution"
 EXECUTION_ISSUER = f"https://127.0.0.1:19443/realms/{EXECUTION_REALM}"
 EXECUTION_ORIGIN = "http://127.0.0.1:14200"
-SCOPED_DEMO_REALM = "erp4us-alpha3-demo"
+SCOPED_DEMO_REALM = "nabs-alpha3-demo"
 SCOPED_DEMO_ISSUER = f"https://127.0.0.1:9443/realms/{SCOPED_DEMO_REALM}"
 SCOPED_DEMO_PROFILE = ROOT / "contracts/examples/identity/alpha3-scoped-demo-principal.json"
-CLIENT = "erp4us-workspace"
-AUDIENCE = "erp4us-master-data"
+CLIENT = "nabs-workspace"
+AUDIENCE = "nabs-master-data"
 NOVA = ("ddcae139-c1e8-47d2-8b48-349cb6f30ce5", "3e793fb5-75a7-45f6-8f66-45a58fcec674")
 OTHER = ("a260610d-ebcf-4bb7-b871-9d221ace30a8", "2886c61e-85d8-4688-813a-b59c6641f9f8")
 USERS = {"production": "142a290f-4bbc-438e-aefe-e3697a8bcd16", "auditor": "154474cf-c105-473e-9843-38dd023d8a39",
@@ -31,11 +31,11 @@ APPROVERS = {
     "department-approver": ("f54dff7f-ac9b-4551-b7f1-c60b58dcb360", "department"),
     "budget-approver": ("0c875371-a771-4f09-b781-e040d251ab2a", "budget"),
 }
-BUDGET_PREVIEW = os.getenv("ERP4US_PREVIEW_BUDGET_APPROVALS") == "1"
-ISSUANCE_PREVIEW = os.getenv("ERP4US_PREVIEW_PURCHASE_ISSUANCE") == "1"
-RECEIVING_PREVIEW = os.getenv("ERP4US_PREVIEW_RECEIVING") == "1"
-SUPPLIER_QUOTE_PROOF = os.getenv("ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF") == "1"
-MATERIAL_EVIDENCE_PROOF = os.getenv("ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF") == "1"
+BUDGET_PREVIEW = os.getenv("NABS_PREVIEW_BUDGET_APPROVALS") == "1"
+ISSUANCE_PREVIEW = os.getenv("NABS_PREVIEW_PURCHASE_ISSUANCE") == "1"
+RECEIVING_PREVIEW = os.getenv("NABS_PREVIEW_RECEIVING") == "1"
+SUPPLIER_QUOTE_PROOF = os.getenv("NABS_PREVIEW_SUPPLIER_QUOTE_PROOF") == "1"
+MATERIAL_EVIDENCE_PROOF = os.getenv("NABS_PREVIEW_MATERIAL_EVIDENCE_PROOF") == "1"
 PURCHASE_READ = "procurement.purchase-order.read"
 PURCHASE_ISSUE = "procurement.purchase-order.issue"
 PACK_READ = "master-data.article-pack-rule.read"
@@ -158,12 +158,12 @@ def prepare(demo=DEMO, *, execution=False, scoped_demo=False):
         if RECEIVING_PREVIEW and not (BUDGET_PREVIEW and ISSUANCE_PREVIEW):
             raise SystemExit("The receiving test realm requires both the budget and purchase issuance preview options")
         if ISSUANCE_PREVIEW and not BUDGET_PREVIEW:
-            raise SystemExit("The purchase issuance preview requires ERP4US_PREVIEW_BUDGET_APPROVALS=1")
+            raise SystemExit("The purchase issuance preview requires NABS_PREVIEW_BUDGET_APPROVALS=1")
         if execution and not RECEIVING_PREVIEW:
             raise SystemExit("The isolated execution realm requires the receiving proof")
         issuer = EXECUTION_ISSUER if execution else ISSUER
         origin = EXECUTION_ORIGIN if execution else ORIGIN
-        realm = EXECUTION_REALM if execution else "erp4us-preview"
+        realm = EXECUTION_REALM if execution else "nabs-preview"
         users = preview_accounts(execution)
         policy = identity_policy(issuer, execution=execution)
     if demo.exists():
@@ -184,7 +184,7 @@ def prepare(demo=DEMO, *, execution=False, scoped_demo=False):
     key = demo / "provider/localhost.key"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
-        "-subj", "/CN=erp4us local preview", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-subj", "/CN=nabs local preview", "-addext", "subjectAltName=IP:127.0.0.1",
         "-out", str(certificate), "-keyout", str(key),
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Docker mounts only the provider/realm subdirectories. Their 0700 parent
@@ -201,7 +201,7 @@ def prepare(demo=DEMO, *, execution=False, scoped_demo=False):
                      "redirectUris": [origin + "/auth/callback"], "webOrigins": [origin],
                      "attributes": {"pkce.code.challenge.method": "S256",
                                      "post.logout.redirect.uris": origin + "/local-access"},
-                     "protocolMappers": [{"name": "erp4us resource audience", "protocol": "openid-connect",
+                     "protocolMappers": [{"name": "NABS resource audience", "protocol": "openid-connect",
                                           "protocolMapper": "oidc-audience-mapper", "config": {
                                               "included.custom.audience": AUDIENCE,
                                               "access.token.claim": "true", "id.token.claim": "false",

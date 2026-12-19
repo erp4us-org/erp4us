@@ -140,12 +140,12 @@ fn checked_dispatch_encodes_the_exact_inventory_result_without_stock_internals()
 fn refuses_foreign_scope_wrong_source_versions_or_nonroot_causation() {
     let other = OTHER.to_string();
     for (field, header, value) in [
-        ("organizationId", "Erp4us-Organization-Id", other.as_str()),
-        ("sourceService", "Erp4us-Source", "erp4us.inventory"),
-        ("correlationId", "Erp4us-Correlation-Id", other.as_str()),
-        ("causationId", "Erp4us-Causation-Id", other.as_str()),
-        ("protocolVersion", "Erp4us-Protocol-Version", "1.0.1"),
-        ("schemaVersion", "Erp4us-Schema-Version", "1.1.0"),
+        ("organizationId", "Nabs-Organization-Id", other.as_str()),
+        ("sourceService", "Nabs-Source", "nabs.inventory"),
+        ("correlationId", "Nabs-Correlation-Id", other.as_str()),
+        ("causationId", "Nabs-Causation-Id", other.as_str()),
+        ("protocolVersion", "Nabs-Protocol-Version", "1.0.1"),
+        ("schemaVersion", "Nabs-Schema-Version", "1.1.0"),
     ] {
         let mut wrong = Example::read();
         wrong.replace_metadata(field, header, value);
@@ -156,13 +156,13 @@ fn refuses_foreign_scope_wrong_source_versions_or_nonroot_causation() {
         .subject
         .replace(&foreign.allowed.tenant.to_string(), &other);
     foreign.body["messageType"] = json!(foreign.subject);
-    foreign.replace_metadata("tenantId", "Erp4us-Tenant-Id", &other);
+    foreign.replace_metadata("tenantId", "Nabs-Tenant-Id", &other);
     assert!(foreign.decode().is_err());
 
     let mut wrong_header = Example::read();
     wrong_header
         .headers
-        .insert("Erp4us-Organization-Id", other.as_str());
+        .insert("Nabs-Organization-Id", other.as_str());
     assert!(wrong_header.decode().is_err());
 
     let sample = Example::read();

@@ -6,8 +6,8 @@ use super::{
     admin::ProfileSelection,
 };
 use crate::workspace::assistant::Admission;
-use erp4us_identity::Scope;
 use mongodb::Database;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io, sync::Arc};

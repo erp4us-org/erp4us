@@ -6,8 +6,8 @@
 
 use crate::values;
 use axum::http::HeaderMap;
-use erp4us_identity::{Auth, Scope};
-use erp4us_values::Money;
+use nabs_identity::{Auth, Scope};
+use nabs_values::Money;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -80,7 +80,7 @@ impl<'a> Intent<'a> {
                     && name.chars().count() <= 120
                     && !name.chars().any(char::is_control)
             }
-            ArticleLookup::ExactSku(sku) => erp4us_article_code::is_valid(sku),
+            ArticleLookup::ExactSku(sku) => nabs_article_code::is_valid(sku),
         };
         if !valid {
             return Err(InvalidIntent::InvalidArticle);

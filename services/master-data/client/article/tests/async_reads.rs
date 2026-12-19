@@ -3,12 +3,12 @@
 #[path = "support/workspace_goals.rs"]
 mod workspace_goals;
 
-use erp4us_article_catalog::{
+use nabs_article_catalog::{
     AsyncClient, CatalogClassification, CatalogFilters, CatalogOptions, CatalogRequest,
     ClassRevision, ClientError, Criterion, Lifecycle, NewDocumentUse, OwnerError, Predicate, Scope,
     ValidationError,
 };
-use erp4us_owner_http::hyper_transport::{Error, HeaderValue, Peer};
+use nabs_owner_http::hyper_transport::{Error, HeaderValue, Peer};
 use serde_json::{Value, json};
 use std::{io::ErrorKind, time::Duration};
 use tokio::{
@@ -126,7 +126,7 @@ async fn read_request(
     }
     assert!(!headers.iter().any(|(name, _)| {
         name.to_ascii_lowercase()
-            .starts_with("x-erp4us-classification-")
+            .starts_with("x-nabs-classification-")
     }));
     if let Some(expected) = request {
         assert_eq!(header("Content-Type"), "application/json");

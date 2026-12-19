@@ -1,11 +1,11 @@
 import { defineConfig } from '@playwright/test';
 
-const requestedPort = process.env.ERP4US_PLAYWRIGHT_FIXTURE_PORT;
+const requestedPort = process.env.NABS_PLAYWRIGHT_FIXTURE_PORT;
 const execution =
-  process.env.ERP4US_REAL_OIDC_E2E === '1' &&
-  process.env.ERP4US_EXECUTION_E2E === '1';
+  process.env.NABS_REAL_OIDC_E2E === '1' &&
+  process.env.NABS_EXECUTION_E2E === '1';
 const fixturePort =
-  process.env.ERP4US_REAL_OIDC_E2E !== '1' &&
+  process.env.NABS_REAL_OIDC_E2E !== '1' &&
   requestedPort &&
   /^[1-9]\d{3,4}$/.test(requestedPort) &&
   Number(requestedPort) <= 65535

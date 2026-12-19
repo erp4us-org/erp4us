@@ -19,8 +19,8 @@ use axum::{
     extract::{Path, Request, State},
     http::{StatusCode, Uri},
 };
-use erp4us_article_catalog::{Lifecycle, NewDocumentUse};
 use mongodb::bson::{Bson, DateTime, Document, Uuid as BsonUuid, doc};
+use nabs_article_catalog::{Lifecycle, NewDocumentUse};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 
@@ -231,7 +231,7 @@ fn lines_bson(lines: &[Line]) -> Reply<Bson> {
     })
 }
 
-async fn load_draft(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Reply<BomDoc> {
+async fn load_draft(app: &App, scope: nabs_identity::Scope, key: &Key) -> Reply<BomDoc> {
     match store::get(&app.boms, scope, &key.0, &key.1).await? {
         None => Err(Api::not_found("No such BOM revision")),
         Some(document) if document.status == Status::Released => Err(Api::conflict(
@@ -256,7 +256,7 @@ fn check_version(document: &BomDoc, expected: i64) -> Reply<()> {
 }
 
 /// After a conditional update matched nothing, say why.
-async fn why_not_updated(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Api {
+async fn why_not_updated(app: &App, scope: nabs_identity::Scope, key: &Key) -> Api {
     match store::get(&app.boms, scope, &key.0, &key.1).await {
         Ok(None) => Api::not_found("No such BOM revision"),
         Ok(Some(document)) if document.status == Status::Released => Api::conflict(
@@ -277,7 +277,7 @@ async fn why_not_updated(app: &App, scope: erp4us_identity::Scope, key: &Key) ->
 /// Resolves facts for `skus` and the released pins; checks pins and cycles of the result.
 async fn admit(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     bearer: &axum::http::HeaderValue,
     root: &BomDoc,
     candidates: &[Candidate],
@@ -310,7 +310,7 @@ async fn admit(
 
 async fn structure_check(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     document: &BomDoc,
 ) -> Reply<Recipes> {
     let recipes = recipes(app, scope, document.pinned().collect()).await?;
@@ -320,7 +320,7 @@ async fn structure_check(
     Ok(recipes)
 }
 
-fn new_document(scope: erp4us_identity::Scope, key: Key, name: String, facts: &Facts) -> BomDoc {
+fn new_document(scope: nabs_identity::Scope, key: Key, name: String, facts: &Facts) -> BomDoc {
     let now = DateTime::now();
     BomDoc {
         id: None,
@@ -463,7 +463,7 @@ pub(super) async fn create(
     .await
 }
 
-async fn existing(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Reply<BomDoc> {
+async fn existing(app: &App, scope: nabs_identity::Scope, key: &Key) -> Reply<BomDoc> {
     if let Some(document) = store::get(&app.boms, scope, &key.0, &key.1).await? {
         return Ok(document);
     }
@@ -475,7 +475,7 @@ async fn existing(app: &App, scope: erp4us_identity::Scope, key: &Key) -> Reply<
 
 pub(super) async fn legacy_pin_taken(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     (sku, revision): &Key,
 ) -> Reply<bool> {
     let Some(record) = load_record(app, scope).await? else {
@@ -555,7 +555,7 @@ pub(super) async fn set_line(
 
 async fn save_lines(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     key: &Key,
     draft: &mut BomDoc,
 ) -> Reply<Json<Detail>> {
@@ -690,7 +690,7 @@ impl Assessment {
 /// Checks a draft against the Article owner and the released structures it depends on.
 async fn assess(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     bearer: &axum::http::HeaderValue,
     draft: &BomDoc,
 ) -> Reply<Assessment> {
@@ -860,7 +860,7 @@ impl std::fmt::Display for ArticleLifecycle {
 /// The released revision must also be explodable by the legacy requirements preview.
 async fn compatibility(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     document: &BomDoc,
 ) -> Result<(), Issue> {
     let unavailable = || {

@@ -18,9 +18,9 @@ from identity_fixture import (ACTOR, EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_
                               OTHER_TENANT, TENANT, token)
 
 
-env = dict(line.split("=", 1) for line in Path(os.getenv("ERP4US_TEST_ENV_FILE", ".env")).read_text().splitlines()
+env = dict(line.split("=", 1) for line in Path(os.getenv("NABS_TEST_ENV_FILE", ".env")).read_text().splitlines()
            if line.strip() and not line.lstrip().startswith("#"))
-base = f"http://127.0.0.1:{os.getenv('ERP4US_PORT', env.get('ERP4US_PORT', '8080'))}"
+base = f"http://127.0.0.1:{os.getenv('NABS_PORT', env.get('NABS_PORT', '8080'))}"
 DEFAULT_BEARER = object()
 FOREIGN_ARTICLE_SCOPES = (
     (TENANT, OTHER_ORGANIZATION), (OTHER_TENANT, ORGANIZATION), (OTHER_TENANT, EXTERNAL_ORGANIZATION),
@@ -35,7 +35,7 @@ def request(path, data=None, bearer=DEFAULT_BEARER, scope=(TENANT, ORGANIZATION)
     if bearer is not None:
         headers["Authorization"] = f"Bearer {bearer}"
     if scope is not None:
-        headers["X-Erp4us-Tenant"], headers["X-Erp4us-Organization"] = scope
+        headers["X-Nabs-Tenant"], headers["X-Nabs-Organization"] = scope
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = Request(origin + path, data=data, headers=headers, method=method)
@@ -76,7 +76,7 @@ def mongo_tool(project, tool, *args):
 def mongo_eval(compose, code, *, process_env=None):
     command = mongo_tool(
         compose, "mongosh", "--quiet", "--norc",
-        "mongodb://mongo:27017/master_data?replicaSet=erp4us", "--eval", code,
+        "mongodb://mongo:27017/master_data?replicaSet=nabs", "--eval", code,
     )
     return json.loads(subprocess.check_output(command, text=True, env=process_env))
 
@@ -105,7 +105,7 @@ def verify_outbox(compose, article, traceparent):
         "actor": {"kind": "user", "id": article["created_by"]},
         "correlationId": event["messageId"],
         "traceparent": traceparent,
-        "sourceService": "erp4us.master-data",
+        "sourceService": "nabs.master-data",
         "payload": {"articleId": article["id"], "revision": article["revision"]},
     }
 
@@ -167,11 +167,11 @@ def verify_units():
 
 
 def verify_restore(compose, path, article, payload, classification):
-    target = [*compose, "-p", f"erp4us-restore-{uuid4().hex}"]
-    port = os.getenv("ERP4US_RESTORE_PORT", "8081")
+    target = [*compose, "-p", f"nabs-restore-{uuid4().hex}"]
+    port = os.getenv("NABS_RESTORE_PORT", "8081")
     config = json.loads(subprocess.check_output([*compose, "config", "--format", "json"], text=True))
     image = config["services"]["master-data"]["image"]
-    target_env = {**os.environ, "ERP4US_PORT": port, "ERP4US_MASTER_DATA_IMAGE": image}
+    target_env = {**os.environ, "NABS_PORT": port, "NABS_MASTER_DATA_IMAGE": image}
 
     count_articles = "print(db.articles.countDocuments({}))"
     snapshot_count = mongo_eval(compose, count_articles)

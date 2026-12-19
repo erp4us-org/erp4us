@@ -20,7 +20,7 @@
       "properties": {
         "protocolVersion": {"const": "1.0.0"},
         "schemaVersion": {"const": "2.0.0"},
-        "sourceService": {"const": "erp4us.inventory"},
+        "sourceService": {"const": "nabs.inventory"},
         "actor": {"properties": {"id": {"$ref": "#/$defs/id"}}}
       }
     },

@@ -20,11 +20,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use erp4us_identity::{Auth, Denial, Scope};
 use intent::{
     Catalog, Clarification, Intent, MAX_ASSISTANT_QUESTION_BYTES, MAX_QUESTION_BYTES, Parse,
     PartnerRole,
 };
+use nabs_identity::{Auth, Denial, Scope};
 use owner::{ArticleRanking, Missing, Observation, Owners, PlannedPurchaseLine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -913,7 +913,7 @@ async fn health(State(workspace): State<Arc<Workspace>>, headers: HeaderMap) -> 
 }
 
 fn config_path() -> Option<PathBuf> {
-    env::var_os("ERP4US_WORKSPACE_INTENT_CONFIG").map(PathBuf::from)
+    env::var_os("NABS_WORKSPACE_INTENT_CONFIG").map(PathBuf::from)
 }
 
 pub(super) fn load(

@@ -16,12 +16,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
-use erp4us_values::Quantity;
 use futures_util::TryStreamExt;
 use mongodb::{
     Database,
     bson::{Bson, Document, doc},
 };
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
@@ -455,7 +455,7 @@ async fn article_stock(
 ) -> Result<Json<ArticleStock>, StatusCode> {
     let scope = authorize(&state.auth, &headers, READ)?;
     let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !erp4us_article_code::is_valid(&query.sku)
+    if !nabs_article_code::is_valid(&query.sku)
         || query
             .product_revision
             .as_deref()
@@ -477,7 +477,7 @@ async fn article_stock(
 
 async fn stock_of(
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     query: &ArticleQuery,
 ) -> mongodb::error::Result<Result<Vec<WarehouseStock>, StatusCode>> {
     let revision = query
@@ -491,7 +491,7 @@ async fn stock_of(
 /// Balances of one article in the scope's count unit; `None` reads every product revision.
 async fn balances_of(
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     sku: &str,
     revision: Option<Bson>,
 ) -> mongodb::error::Result<Vec<Document>> {
@@ -519,7 +519,7 @@ async fn balances_of(
 
 async fn warehouses_of(
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     balances: &[Document],
 ) -> mongodb::error::Result<Result<Vec<WarehouseStock>, StatusCode>> {
     let mut warehouses = Vec::with_capacity(balances.len());
@@ -539,7 +539,7 @@ async fn article_stock_revisions(
 ) -> Result<Json<ArticleRevisions>, StatusCode> {
     let scope = authorize(&state.auth, &headers, READ)?;
     let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !erp4us_article_code::is_valid(&query.sku) {
+    if !nabs_article_code::is_valid(&query.sku) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let db = &state.db;
@@ -579,7 +579,7 @@ async fn article_stock_revisions(
 
 async fn warehouse_stock(
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     balance: &Document,
 ) -> mongodb::error::Result<Result<WarehouseStock, StatusCode>> {
     const BROKEN: StatusCode = StatusCode::SERVICE_UNAVAILABLE;

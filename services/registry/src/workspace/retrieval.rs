@@ -2,7 +2,7 @@
 //! Data can make one visible. The fixtures have no transport or model access.
 use super::owner::{Owner, Owners};
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, env, io, path::Path};
 use time::OffsetDateTime;
@@ -169,7 +169,7 @@ impl Fixtures {
 }
 
 pub(super) fn load() -> io::Result<Option<Fixtures>> {
-    env::var_os("ERP4US_ARTICLE_RETRIEVAL_FIXTURE")
+    env::var_os("NABS_ARTICLE_RETRIEVAL_FIXTURE")
         .map(|path| {
             super::admin::read_config(Path::new(&path)).and_then(|bytes| Fixtures::parse(&bytes))
         })

@@ -1,7 +1,7 @@
 //! Opt-in manufacturing execution. Callers must authorize before either
 //! lookup, independently verify readiness, and enforce both uniqueness keys.
 
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -32,7 +32,7 @@ struct Item {
 
 impl Item {
     fn valid(&self) -> bool {
-        erp4us_article_code::is_valid(&self.sku)
+        nabs_article_code::is_valid(&self.sku)
             && self.revision.as_ref().is_none_or(|rev| {
                 (1..=32).contains(&rev.len())
                     && rev

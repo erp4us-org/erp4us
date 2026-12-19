@@ -30,8 +30,8 @@ const INITIAL: Snapshot = Snapshot {
     state: RuntimeState::Running,
     change: None,
 };
-const OLD: &str = "ghcr.io/erp4us-org/erp4us-runtime-manufacturing:1111@sha256:aaaa";
-const NEW: &str = "ghcr.io/erp4us-org/erp4us-runtime-manufacturing:2222@sha256:bbbb";
+const OLD: &str = "ghcr.io/notbs-org/runtime-manufacturing:1111@sha256:aaaa";
+const NEW: &str = "ghcr.io/notbs-org/runtime-manufacturing:2222@sha256:bbbb";
 
 #[derive(Clone)]
 struct TestHost(Arc<Mutex<TestRuntime>>);
@@ -203,7 +203,7 @@ impl Host for TestHost {
                 to: release,
                 images: vec!["sales".into()],
                 configuration_changed: false,
-                erpctl_changed: true,
+                nabsctl_changed: true,
             })
         }
         .boxed()

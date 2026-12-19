@@ -10,20 +10,20 @@ use crate::{
     required,
     store::{Store, partial},
 };
-use erp4us_identity::Scope as IdentityScope;
-use erp4us_messaging::{
+use nabs_identity::Scope as IdentityScope;
+use nabs_messaging::{
     Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer,
     Route, Scope, Subject, Version,
 };
-use erp4us_values::Quantity;
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const SOURCE: &str = "erp4us.sales";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
+const SOURCE: &str = "nabs.sales";
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]

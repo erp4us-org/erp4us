@@ -340,8 +340,8 @@ async fn call(gateway: &Gateway, method: &str, path: &str, tenant: Uuid) -> (u16
         path,
         &[
             ("authorization", BEARER),
-            ("x-erp4us-tenant", &tenant),
-            ("x-erp4us-organization", &organization),
+            ("x-nabs-tenant", &tenant),
+            ("x-nabs-organization", &organization),
         ],
         None,
     )
@@ -446,9 +446,9 @@ async fn confirming_sends_the_exact_request_once_with_the_persons_own_credential
     let sent = writes(&owner);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].headers["authorization"], BEARER);
-    assert_eq!(sent[0].headers["x-erp4us-tenant"], TENANT.to_string());
+    assert_eq!(sent[0].headers["x-nabs-tenant"], TENANT.to_string());
     assert_eq!(
-        sent[0].headers["x-erp4us-organization"],
+        sent[0].headers["x-nabs-organization"],
         ORGANIZATION.to_string()
     );
     let body: Value = serde_json::from_str(&sent[0].body).unwrap();

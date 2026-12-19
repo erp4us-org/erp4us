@@ -141,8 +141,8 @@ mod tests {
         body::Bytes,
         extract::{Path, State},
     };
-    use erp4us_identity::Scope;
     use mongodb::{Client, bson::doc};
+    use nabs_identity::Scope;
     use serde_json::{Value, json};
 
     fn fixture() -> (Scope, Uuid, Uuid, Value, Document) {

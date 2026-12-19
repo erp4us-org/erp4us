@@ -7,8 +7,8 @@ use crate::{
     delivery::Outgoing,
     domain::{Status, Unit, from_v1_pieces, v1_pieces},
 };
-use erp4us_identity::Scope;
-use erp4us_values::Decimal;
+use nabs_identity::Scope;
+use nabs_values::Decimal;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +175,7 @@ impl Request {
         if !matches!(order.schema_version, 1 | 2)
             || source.message_id != confirmation.message_id
             || source.timestamp != confirmation.confirmed_at
-            || source.source_service != "erp4us.sales"
+            || source.source_service != "nabs.sales"
             || source.tenant_id != Some(self.line.tenant_id)
             || source.organization_id != Some(self.line.organization_id)
             || source.order_id != order.draft.id
@@ -299,7 +299,7 @@ async fn open(store: &Store) -> io::Result<DispatchStore> {
 
 #[cfg(feature = "preview-execution-proof")]
 pub(crate) async fn router(
-    auth: erp4us_identity::Auth,
+    auth: nabs_identity::Auth,
     store: &Store,
     dispatcher: Scope,
 ) -> io::Result<axum::Router> {

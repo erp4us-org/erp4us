@@ -1,6 +1,6 @@
 //! Inventory's deadline and error mapping for trusted owner peers.
 use axum::http::StatusCode;
-use erp4us_owner_http::hyper_transport::Peer;
+use nabs_owner_http::hyper_transport::Peer;
 use std::time::Duration;
 
 pub(crate) const OWNER_TIMEOUT: Duration = Duration::from_secs(3);

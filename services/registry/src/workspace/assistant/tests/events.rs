@@ -17,8 +17,8 @@ async fn stream(gateway: &Gateway, tenant: Uuid) -> hyper::body::Incoming {
     let request = Request::post("/v1/workspace/goals")
         .header("host", "gateway")
         .header("authorization", BEARER)
-        .header("x-erp4us-tenant", tenant.to_string())
-        .header("x-erp4us-organization", ORGANIZATION.to_string())
+        .header("x-nabs-tenant", tenant.to_string())
+        .header("x-nabs-organization", ORGANIZATION.to_string())
         .header("content-type", "application/json")
         .header("accept", "text/event-stream, application/json")
         .body(Body::from(

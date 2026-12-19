@@ -2,13 +2,13 @@
 //! re-print of an issued document looks the same after the profile changed.
 use super::{Store, scoped};
 use crate::domain::Letterhead;
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, Database, IndexModel,
     bson::{self, Binary, doc, spec::BinarySubtype},
     error::Error,
     options::{IndexOptions, ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]

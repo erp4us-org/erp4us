@@ -1,12 +1,12 @@
 use super::{SavedOrder, Store, partial};
 use crate::domain::OrderView;
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, IndexModel,
     bson::{Document, doc},
     error::Error,
     options::IndexOptions,
 };
+use nabs_identity::Scope;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, time::Duration};
 use uuid::Uuid;

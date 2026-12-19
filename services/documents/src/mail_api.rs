@@ -29,7 +29,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
 };
-use erp4us_identity::Scope;
 use futures_util::TryStreamExt;
 use lettre::Address;
 use mail_parser::{AddressList, MessageParser};
@@ -38,6 +37,7 @@ use mongodb::{
     bson::{DateTime, Document, doc},
     options::IndexOptions,
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{str::FromStr, sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -1422,7 +1422,7 @@ pub(crate) struct ListQuery {
     number: Option<String>,
     /// Received mail whose analysis found this customer order number.
     customer_order: Option<String>,
-    /// Also mail deleted in erp4us, for the administrator's full list.
+    /// Also mail deleted in NABS, for the administrator's full list.
     include_deleted: Option<bool>,
     before: Option<String>,
     limit: Option<i64>,

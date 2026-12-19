@@ -3,7 +3,7 @@ use crate::{
     delivery::ConfirmedOrder,
     store::dispatch::{Request, ShipCompleteIntent},
 };
-use erp4us_identity::Scope as IdentityScope;
+use nabs_identity::Scope as IdentityScope;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -113,7 +113,7 @@ fn pending_bytes_match_the_wire_fixture_and_keep_the_original_identity() {
     assert_eq!(prior.message_id, stamp.message_id);
     expected.replace_metadata(
         "serviceVersion",
-        "Erp4us-Service-Version",
+        "Nabs-Service-Version",
         env!("CARGO_PKG_VERSION"),
     );
     let pending = PendingCommand::prepare(&saved, stamp).unwrap();
@@ -178,12 +178,12 @@ fn rejects_wrong_scope_source_causation_or_version_even_when_headers_agree() {
     let pending = pending();
     let other = OTHER.to_string();
     for (field, header, value) in [
-        ("organizationId", "Erp4us-Organization-Id", other.as_str()),
-        ("sourceService", "Erp4us-Source", "erp4us.sales"),
-        ("causationId", "Erp4us-Causation-Id", other.as_str()),
-        ("correlationId", "Erp4us-Correlation-Id", other.as_str()),
-        ("protocolVersion", "Erp4us-Protocol-Version", "1.0.1"),
-        ("schemaVersion", "Erp4us-Schema-Version", "1.1.0"),
+        ("organizationId", "Nabs-Organization-Id", other.as_str()),
+        ("sourceService", "Nabs-Source", "nabs.sales"),
+        ("causationId", "Nabs-Causation-Id", other.as_str()),
+        ("correlationId", "Nabs-Correlation-Id", other.as_str()),
+        ("protocolVersion", "Nabs-Protocol-Version", "1.0.1"),
+        ("schemaVersion", "Nabs-Schema-Version", "1.1.0"),
     ] {
         let mut wrong = Example::read(RESULT);
         wrong.replace_metadata(field, header, value);
@@ -193,12 +193,12 @@ fn rejects_wrong_scope_source_causation_or_version_even_when_headers_agree() {
     let tenant = foreign.envelope["tenantId"].as_str().unwrap();
     foreign.subject = foreign.subject.replace(tenant, &other);
     foreign.envelope["messageType"] = json!(foreign.subject);
-    foreign.replace_metadata("tenantId", "Erp4us-Tenant-Id", &other);
+    foreign.replace_metadata("tenantId", "Nabs-Tenant-Id", &other);
     assert!(foreign.decode(&pending).is_err());
 
     let result = Example::read(RESULT);
     let mut headers = result.headers();
-    headers.insert("Erp4us-Organization-Id", other.as_str());
+    headers.insert("Nabs-Organization-Id", other.as_str());
     assert!(
         StockPosted::decode(
             &result.subject,

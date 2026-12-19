@@ -1,15 +1,15 @@
 //! The printable purchase order: an A4 business letter to the supplier, built only from the
 //! issued order and the letterhead and supplier address taken at issue, so every print of the
-//! same order renders the same bytes. The letter layout is shared with Sales (`erp4us-letter`).
+//! same order renders the same bytes. The letter layout is shared with Sales (`nabs-letter`).
 use super::{
     ArticleVersion, Part,
     store::{PostalAddress, PurchaseOrder},
 };
 use crate::terms::Supplier;
-use erp4us_letter::{
+use nabs_letter::{
     BOLD, Document, LEFT, Letter, Letterhead, REGULAR, RIGHT, Recipient, amount, date, fit,
 };
-use erp4us_values::{Money, UnitPrice};
+use nabs_values::{Money, UnitPrice};
 
 const ROW: f32 = 26.0;
 const POSITION: f32 = LEFT;

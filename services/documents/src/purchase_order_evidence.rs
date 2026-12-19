@@ -5,7 +5,7 @@ use crate::{
     uploads::readable,
 };
 use axum::http::{HeaderMap, StatusCode};
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::Serialize;
 use uuid::Uuid;
 

@@ -2,8 +2,8 @@
 services:
   master-data:
     environment:
-      MASTER_DATA_SESSION_DISPLAY_NAMES: /etc/erp4us/session-display-names.json
-      MASTER_DATA_SESSION_SCOPE_NAMES: /etc/erp4us/session-scope-names.json
+      MASTER_DATA_SESSION_DISPLAY_NAMES: /etc/nabs/session-display-names.json
+      MASTER_DATA_SESSION_SCOPE_NAMES: /etc/nabs/session-scope-names.json
     volumes:
-      - ./tests/integration/fixtures/session-display-names.json:/etc/erp4us/session-display-names.json:ro
-      - ./tests/integration/fixtures/session-scope-names.json:/etc/erp4us/session-scope-names.json:ro
+      - ./tests/integration/fixtures/session-display-names.json:/etc/nabs/session-display-names.json:ro
+      - ./tests/integration/fixtures/session-scope-names.json:/etc/nabs/session-scope-names.json:ro

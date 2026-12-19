@@ -1,5 +1,5 @@
 //! Receivables for the open-items view and the export of customer invoices for the tax
-//! advisor. erp4us keeps no ledger (ROADMAP): open items are read from the invoices and their
+//! advisor. NABS keeps no ledger (ROADMAP): open items are read from the invoices and their
 //! recorded payments, and an export is a logged run whose files are generated on demand.
 use crate::{
     Sales, command_rejection,
@@ -25,13 +25,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_booking_batch::{
+use nabs_booking_batch::{
     Archive, Batch, Created, Date as BatchDate, Direction, Document, Settings, document_path,
     rate_key,
 };
-use erp4us_identity::{NamedScope, Scope};
-use erp4us_owner_http::problem::Problem;
-use erp4us_values::{Currency, Money};
+use nabs_identity::{NamedScope, Scope};
+use nabs_owner_http::problem::Problem;
+use nabs_values::{Currency, Money};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use time::{Date, OffsetDateTime};

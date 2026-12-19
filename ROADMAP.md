@@ -1,40 +1,40 @@
 # Roadmap
 
-## Goal 1: a machine builder runs their business with erp4us
+## Goal 1: a machine builder runs their business with NABS
 
 A small machine-building company sells machines and spare parts. It buys every part from suppliers
-(no own production) and has at most one small warehouse. It can run the whole process in erp4us,
+(no own production) and has at most one small warehouse. It can run the whole process in NABS,
 mostly by talking to the assistant:
 
 **quotation → order → purchase → goods receipt → shipment**
 
-**No own accounting.** erp4us issues invoices, checks supplier invoices against order and receipt,
+**No own accounting.** NABS issues invoices, checks supplier invoices against order and receipt,
 and shows which invoices are open, due or paid. Bookkeeping stays with the company's tax advisor:
-erp4us exports invoices in both directions with their documents in the advisor's import format.
+NABS exports invoices in both directions with their documents in the advisor's import format.
 It keeps no ledger, chart of accounts, postings or period close.
 
 | Step | What the user can do | State | Issues |
 |---|---|---|---|
-| 0. Foundation | Exact quantities and money, consistent errors and service boundaries | in progress | [#633](https://github.com/erp4us-org/erp4us/issues/633) [#634](https://github.com/erp4us-org/erp4us/issues/634) |
-| 1. Master data | Customers, suppliers, articles with unit and price, sold from Master Data | done | [#636](https://github.com/erp4us-org/erp4us/issues/636) [#671](https://github.com/erp4us-org/erp4us/issues/671) |
-| 2. Quotation | Quotation with several lines, price basis per N units | done | [#637](https://github.com/erp4us-org/erp4us/issues/637) [#673](https://github.com/erp4us-org/erp4us/issues/673) |
-| 3. Order | Convert the quotation into an order and confirm it | done | [#638](https://github.com/erp4us-org/erp4us/issues/638) |
-| 4. Purchase | See what is missing for an order, create purchase orders to suppliers | done | [#639](https://github.com/erp4us-org/erp4us/issues/639) |
-| 5. Goods receipt | Book incoming goods and allocate them to waiting orders | done | [#640](https://github.com/erp4us-org/erp4us/issues/640) |
-| 6. Shipment | Ship complete or partial orders with serial numbers where required and a delivery note | done | [#641](https://github.com/erp4us-org/erp4us/issues/641) |
-| 7. Assistant | Ask about any step and let it prepare the next action; answers from documents | done, documents in progress | [#642](https://github.com/erp4us-org/erp4us/issues/642) [#643](https://github.com/erp4us-org/erp4us/issues/643) [#675](https://github.com/erp4us-org/erp4us/issues/675) |
-| 8. Install | Self-host the whole stack with a few commands | done, including confirmed updates | [Platform #262](https://github.com/erp4us-org/erp4us-platform/issues/262) |
+| 0. Foundation | Exact quantities and money, consistent errors and service boundaries | in progress | [#633](https://github.com/notbs-org/core/issues/633) [#634](https://github.com/notbs-org/core/issues/634) |
+| 1. Master data | Customers, suppliers, articles with unit and price, sold from Master Data | done | [#636](https://github.com/notbs-org/core/issues/636) [#671](https://github.com/notbs-org/core/issues/671) |
+| 2. Quotation | Quotation with several lines, price basis per N units | done | [#637](https://github.com/notbs-org/core/issues/637) [#673](https://github.com/notbs-org/core/issues/673) |
+| 3. Order | Convert the quotation into an order and confirm it | done | [#638](https://github.com/notbs-org/core/issues/638) |
+| 4. Purchase | See what is missing for an order, create purchase orders to suppliers | done | [#639](https://github.com/notbs-org/core/issues/639) |
+| 5. Goods receipt | Book incoming goods and allocate them to waiting orders | done | [#640](https://github.com/notbs-org/core/issues/640) |
+| 6. Shipment | Ship complete or partial orders with serial numbers where required and a delivery note | done | [#641](https://github.com/notbs-org/core/issues/641) |
+| 7. Assistant | Ask about any step and let it prepare the next action; answers from documents | done, documents in progress | [#642](https://github.com/notbs-org/core/issues/642) [#643](https://github.com/notbs-org/core/issues/643) [#675](https://github.com/notbs-org/core/issues/675) |
+| 8. Install | Self-host the whole stack with a few commands | done, including confirmed updates | [Platform #262](https://github.com/notbs-org/platform/issues/262) |
 
-The [Workspace](https://github.com/erp4us-org/erp4us-ui) covers the business process.
-See [Using erp4us](https://erp4us-org.github.io/docs/using-erp4us/) for current screens.
+The [Workspace](https://github.com/notbs-org/ui) covers the business process.
+See [Using NABS](https://notbs-org.github.io/docs/using-erp4us/) for current screens.
 
 ### Remaining work
 
-- Invoices for delivered orders and incoming payments ([#768](https://github.com/erp4us-org/erp4us/issues/768)).
-- Article versions through purchasing, stock and shipped units ([#753](https://github.com/erp4us-org/erp4us/issues/753)).
-- Supplier order confirmations by mail and proposals from incoming mail ([#689](https://github.com/erp4us-org/erp4us/issues/689), [#652](https://github.com/erp4us-org/erp4us/issues/652)).
-- Company profile changes prepared by the assistant ([#696](https://github.com/erp4us-org/erp4us/issues/696)).
-- Every Goal 1 action without a language model ([#690](https://github.com/erp4us-org/erp4us/issues/690)).
+- Invoices for delivered orders and incoming payments ([#768](https://github.com/notbs-org/core/issues/768)).
+- Article versions through purchasing, stock and shipped units ([#753](https://github.com/notbs-org/core/issues/753)).
+- Supplier order confirmations by mail and proposals from incoming mail ([#689](https://github.com/notbs-org/core/issues/689), [#652](https://github.com/notbs-org/core/issues/652)).
+- Company profile changes prepared by the assistant ([#696](https://github.com/notbs-org/core/issues/696)).
+- Every Goal 1 action without a language model ([#690](https://github.com/notbs-org/core/issues/690)).
 
 The reference scenario for the whole goal is the end-to-end test
 [tests/integration/machine_builder.py](tests/integration/machine_builder.py).
@@ -42,7 +42,7 @@ All work for this goal is in the milestone **Goal 1: Quotation to shipment** of 
 
 ## Capability map
 
-The long-term scope of erp4us: 16 business stages and 4 cross-cutting areas. Each goal is a
+The long-term scope of NABS: 16 business stages and 4 cross-cutting areas. Each goal is a
 vertical cut through this map that a real business can use end to end. Issues carry a `stage:NN`
 or `area:X0N` label. ● = part of Goal 1.
 
@@ -93,4 +93,4 @@ and integrations, data export and localisation (stage 14).
 ## How we decide
 
 The goal above decides priority. Propose changes in
-[discussions](https://github.com/erp4us-org/erp4us/discussions) or as an issue.
+[discussions](https://github.com/notbs-org/core/discussions) or as an issue.

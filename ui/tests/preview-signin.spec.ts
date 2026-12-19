@@ -14,7 +14,7 @@ import { verifySupplierQuoteOwners } from './supplier-quote-owner-probe';
 
 test.use({ ignoreHTTPSErrors: true }); // Only for the locally generated preview certificate.
 
-const execution = process.env.ERP4US_EXECUTION_E2E === '1';
+const execution = process.env.NABS_EXECUTION_E2E === '1';
 const origin = execution ? 'http://127.0.0.1:14200' : 'http://127.0.0.1:4200';
 if (execution) test.describe.configure({ timeout: 60000 });
 
@@ -34,8 +34,8 @@ async function login(
     | 'sales-dispatcher',
 ) {
   const identity = execution
-    ? process.env.ERP4US_IDENTITY_DIR
-    : '../.erp4us-preview';
+    ? process.env.NABS_IDENTITY_DIR
+    : '../.nabs-preview';
   if (!identity) throw new Error('The isolated execution identity is required');
   const passwords: Record<string, string> = JSON.parse(
     readFileSync(join(identity, 'credentials.json'), 'utf8'),
@@ -72,7 +72,7 @@ async function login(
     await Promise.all([
       page.waitForURL(
         execution
-          ? 'https://127.0.0.1:19443/realms/erp4us-execution/**'
+          ? 'https://127.0.0.1:19443/realms/nabs-execution/**'
           : 'https://127.0.0.1:9443/**',
         { waitUntil: 'commit' },
       ),
@@ -106,7 +106,7 @@ test('real OIDC: production planner calculates the NovaMotion bill of materials'
   page,
 }) => {
   test.skip(
-    process.env.ERP4US_REAL_OIDC_E2E !== '1',
+    process.env.NABS_REAL_OIDC_E2E !== '1',
     'Requires the dedicated Keycloak preview stack',
   );
   await login(page, 'production');
@@ -136,7 +136,7 @@ test('real OIDC: the other tenant cannot read NovaMotion manufacturing data', as
   page,
 }) => {
   test.skip(
-    process.env.ERP4US_REAL_OIDC_E2E !== '1',
+    process.env.NABS_REAL_OIDC_E2E !== '1',
     'Requires the dedicated Keycloak preview stack',
   );
   // Read the actual access token from the session-call request in memory. Send
@@ -155,8 +155,8 @@ test('real OIDC: the other tenant cannot read NovaMotion manufacturing data', as
   const result = await page.request.get('/v1/manufacturing/products', {
     headers: {
       Authorization: authorization,
-      'X-Erp4us-Tenant': 'ddcae139-c1e8-47d2-8b48-349cb6f30ce5',
-      'X-Erp4us-Organization': '3e793fb5-75a7-45f6-8f66-45a58fcec674',
+      'X-Nabs-Tenant': 'ddcae139-c1e8-47d2-8b48-349cb6f30ce5',
+      'X-Nabs-Organization': '3e793fb5-75a7-45f6-8f66-45a58fcec674',
     },
   });
   expect(result.status()).toBe(403);
@@ -175,8 +175,8 @@ test('real OIDC: buyer reviews and explicitly saves a scoped supplier quote', as
 }) => {
   test.skip(
     execution ||
-      process.env.ERP4US_REAL_OIDC_E2E !== '1' ||
-      process.env.ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF !== '1',
+      process.env.NABS_REAL_OIDC_E2E !== '1' ||
+      process.env.NABS_PREVIEW_SUPPLIER_QUOTE_PROOF !== '1',
     'Requires the disposable Keycloak quote proof',
   );
   test.setTimeout(60_000);
@@ -195,7 +195,7 @@ test('real OIDC: platform monitor sees actual application health', async ({
   page,
 }) => {
   test.skip(
-    process.env.ERP4US_REAL_OIDC_E2E !== '1',
+    process.env.NABS_REAL_OIDC_E2E !== '1',
     'Requires the dedicated Keycloak preview stack',
   );
   await login(page, 'platform-monitor');
@@ -249,19 +249,19 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
   browser,
 }) => {
   test.skip(
-    process.env.ERP4US_REAL_OIDC_E2E !== '1',
+    process.env.NABS_REAL_OIDC_E2E !== '1',
     'Requires the dedicated Keycloak preview stack',
   );
-  const issuance = process.env.ERP4US_PURCHASE_ISSUANCE_E2E === '1';
-  const receiptProbe = process.env.ERP4US_RECEIVING_OWNER_E2E === '1';
-  const receiptBrowser = process.env.ERP4US_RECEIVING_BROWSER_E2E === '1';
+  const issuance = process.env.NABS_PURCHASE_ISSUANCE_E2E === '1';
+  const receiptProbe = process.env.NABS_RECEIVING_OWNER_E2E === '1';
+  const receiptBrowser = process.env.NABS_RECEIVING_BROWSER_E2E === '1';
   if ((receiptProbe || receiptBrowser) && !issuance)
     throw new Error('Receiving proof needs the issued NovaMotion order');
   if (receiptProbe && receiptBrowser)
     throw new Error(
       'The two receiving proofs require separate fresh warehouses',
     );
-  if (process.env.ERP4US_BUDGET_APPROVAL_E2E === '1') {
+  if (process.env.NABS_BUDGET_APPROVAL_E2E === '1') {
     test.setTimeout(
       execution
         ? 420000
@@ -405,7 +405,7 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
   const proposalRef = page.getByText(/^Proposal ID:/);
   await expect(proposalRef).toBeVisible();
   const ref = await proposalRef.innerText();
-  if (process.env.ERP4US_PURCHASE_TERMS_E2E === '1') {
+  if (process.env.NABS_PURCHASE_TERMS_E2E === '1') {
     for (const [sku, price] of Object.entries({
       'NM-ENDPLATE': '30.10',
       'NM-MOTOR': '149.95',
@@ -433,13 +433,13 @@ test('real OIDC: production user saves and confirms a priced order; an authorize
     .click();
   await match.getByRole('link', { name: 'Check reservation' }).click();
   await expect(proposalRef).toHaveText(ref);
-  if (process.env.ERP4US_PURCHASE_TERMS_E2E === '1') {
+  if (process.env.NABS_PURCHASE_TERMS_E2E === '1') {
     await expect(page.getByText(/Draft total: EUR 1882\.40/)).toBeVisible();
     await expect(
       page.getByRole('button', { name: 'Save draft purchase terms' }),
     ).toBeDisabled();
   }
-  if (process.env.ERP4US_BUDGET_APPROVAL_E2E === '1') {
+  if (process.env.NABS_BUDGET_APPROVAL_E2E === '1') {
     await expect(
       page.getByRole('button', { name: /Approve stage/ }),
     ).toHaveCount(0);

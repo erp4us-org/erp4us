@@ -36,7 +36,7 @@ def check_broker_permissions(compose, tenant):
     output = broker_probe(compose, "provisioner", env["DEV_NATS_ADMIN_PASSWORD"],
                           [f"SUB {heartbeat} 1"], seconds=18)
     assert any(line.startswith(f"HMSG {heartbeat} ") for line in output.splitlines())
-    assert "Erp4us-Protocol-Version: 1.0.0" in output
+    assert "Nabs-Protocol-Version: 1.0.0" in output
     assert '"nats":"connected"' in output
     print("NATS event type, layer, inbox and administration permissions; Core heartbeat checks passed")
 
@@ -163,7 +163,7 @@ def main():
         "SUB _INBOX.article-relay.smoke 1",
         f"PUB {subject} _INBOX.article-relay.smoke 2", "{}",
     ])
-    assert '"stream":"ERP4US_BUSINESS_EVENTS_V1"' in response
+    assert '"stream":"NABS_BUSINESS_EVENTS_V1"' in response
     eventually(lambda: quarantined() == previous_quarantined + 1, "quarantine receipt")
 
     followup = register()
@@ -221,7 +221,7 @@ def main():
     assert denied.returncode != 0
     assert "No retry-exhausted quarantine entry" in denied.stderr
     stream, sequence = rejected["_id"].split(":")
-    assert stream == "ERP4US_BUSINESS_EVENTS_V1"
+    assert stream == "NABS_BUSINESS_EVENTS_V1"
     accepted = replay(sequence)
     assert accepted.returncode == 0, accepted.stderr
     recovered = eventually(lambda: receipts(probe), "receipt after operator replay")

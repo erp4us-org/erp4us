@@ -21,7 +21,7 @@ pub(super) struct Selection {
 fn selection(input: &str) -> Option<Vec<&str>> {
     let skus: Vec<_> = input.split(',').take(51).collect();
     (skus.len() <= 50
-        && skus.iter().all(|sku| erp4us_article_code::is_valid(sku))
+        && skus.iter().all(|sku| nabs_article_code::is_valid(sku))
         && skus.iter().collect::<BTreeSet<_>>().len() == skus.len())
     .then_some(skus)
 }

@@ -8,11 +8,11 @@ use crate::run_release::{
     },
     store::tests::fixture_options,
 };
-use erp4us_messaging::{ConnectOptions, Connection, Contract, Delivery, stream};
 use mongodb::{
     Client,
     event::{EventHandler, command::CommandEvent},
 };
+use nabs_messaging::{ConnectOptions, Connection, Contract, Delivery, stream};
 use std::{num::NonZeroU16, sync::Arc};
 use tokio::sync::Notify;
 

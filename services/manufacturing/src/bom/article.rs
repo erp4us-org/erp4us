@@ -1,10 +1,10 @@
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_article_catalog::{
+use nabs_article_catalog::{
     Article, AsyncClient, CATALOG_PATH, CatalogOptions, CatalogRequest, ClientError, Lifecycle,
     NewDocumentUse, OwnerError, Scope as OwnerScope,
 };
-use erp4us_identity::Scope;
-use erp4us_owner_http::{
+use nabs_identity::Scope;
+use nabs_owner_http::{
     Method, Request,
     hyper_transport::{
         Error as TransportError, JsonResponseError, Peer, check_no_store_json_response,

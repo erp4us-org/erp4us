@@ -6,21 +6,21 @@
 //! as the change; `documents relay` publishes them in order with the persisted message ID and
 //! marks one sent only after the broker acknowledged it. Mail text never leaves in an event.
 use crate::{mail::Purpose, mail_match::MailReference};
-use erp4us_messaging::{
-    Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer,
-    Route, TenantScope, Version,
-};
 use mongodb::{
     Collection,
     bson::{self, DateTime, Document, doc},
+};
+use nabs_messaging::{
+    Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer,
+    Route, TenantScope, Version,
 };
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const SOURCE: &str = "erp4us.documents";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
+const SOURCE: &str = "nabs.documents";
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One record the mail belongs to, with how it was found.

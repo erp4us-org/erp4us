@@ -1,4 +1,4 @@
-"""Rehearse detached erp4us manifest signing offline with a test key."""
+"""Rehearse detached NABS manifest signing offline with a test key."""
 
 import argparse
 import hashlib
@@ -11,7 +11,7 @@ import tempfile
 
 
 MAX_MANIFEST_BYTES = 1024 * 1024
-SIGNING_CONTEXT = b"erp4us-release-manifest-v1\0"
+SIGNING_CONTEXT = b"nabs-release-manifest-v1\0"
 
 
 class SigningError(Exception):
@@ -42,7 +42,7 @@ def sign(args):
             message = Path(work) / "message"
             signed = Path(work) / "signature"
             snapshot.write_bytes(contents)
-            validate = (args.erpctl.resolve(), "release", "validate", snapshot, "--channel", args.channel)
+            validate = (args.nabsctl.resolve(), "release", "validate", snapshot, "--channel", args.channel)
             run(validate, "manifest validation or channel check failed")
             message.write_bytes(SIGNING_CONTEXT + hashlib.sha256(contents).digest())
             run(
@@ -68,7 +68,7 @@ def sign(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--erpctl", type=Path, required=True)
+    parser.add_argument("--nabsctl", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--signature", type=Path, required=True, help="new detached signature path")
     parser.add_argument("--channel", choices=("nightly", "preview", "stable"), required=True)

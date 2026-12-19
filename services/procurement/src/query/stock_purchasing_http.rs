@@ -23,7 +23,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     routing::{get, post},
 };
-use erp4us_values::UnitPrice;
+use nabs_values::UnitPrice;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio::time::Instant;
@@ -291,7 +291,7 @@ impl StatedLine {
         }
         match (self.sku, self.text) {
             (Some(sku), None)
-                if erp4us_article_code::is_valid(&sku)
+                if nabs_article_code::is_valid(&sku)
                     && self.product_revision.as_deref().is_none_or(revision) =>
             {
                 Some(Wanted::Article {

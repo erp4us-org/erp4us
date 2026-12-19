@@ -48,11 +48,11 @@ runs:
         context: .
         file: services/${{ inputs.service }}/Dockerfile
         platforms: linux/${{ inputs.arch }}
-        tags: erp4us-ci-${{ inputs.service }}:latest
+        tags: nabs-ci-${{ inputs.service }}:latest
         labels: org.opencontainers.image.revision=${{ github.sha }}
         build-args: |
-          ERP4US_BUILD_COMMIT=${{ github.sha }}
-          ERP4US_BUILD_DATE=${{ steps.build.outputs.date }}
+          NABS_BUILD_COMMIT=${{ github.sha }}
+          NABS_BUILD_DATE=${{ steps.build.outputs.date }}
           SECURITY_REFRESH=${{ steps.build.outputs.security-refresh }}
           ${{ inputs.source-date-epoch && format('SOURCE_DATE_EPOCH={0}', inputs.source-date-epoch) || '' }}
         outputs: type=oci,dest=${{ runner.temp }}/${{ inputs.service }}.tar${{ inputs.source-date-epoch && ',rewrite-timestamp=true' || '' }}
@@ -70,7 +70,7 @@ runs:
         SOURCE_DATE_EPOCH_INPUT: ${{ inputs.source-date-epoch }}
       run: |
         archive="$RUNNER_TEMP/$SERVICE.tar"
-        image="erp4us-ci-$SERVICE:latest"
+        image="nabs-ci-$SERVICE:latest"
         evidence="$RUNNER_TEMP/$SERVICE-evidence"
         revision="$GITHUB_SHA"
         if [[ -n "$REUSE_INPUT" ]]; then

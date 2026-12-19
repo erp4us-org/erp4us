@@ -53,7 +53,7 @@ def prepare(directory):
         "policy.json": json.dumps(policy),
         "approval.json": json.dumps({
             "publisherId": "synthetic:sdk-publisher",
-            "bundleSha256": "2a1d0ad7b8ab85dd26e00d6f8123eedf2fedf7f39501bc9f2298a64be491e65f",
+            "bundleSha256": "6fb0e873737e7b680753891a7f805288de5b5bdd78c04d3e57434e6037f017bb",
             "tenantId": identity.TENANT, "organizationId": identity.ORGANIZATION,
             "operatorActorId": identity.ACTOR,
         }),
@@ -75,7 +75,7 @@ def bearer(role):
 
 def request(path, status, *, method="GET", body=None, role="reader",
             tenant=identity.TENANT, organization=identity.ORGANIZATION):
-    headers = {"X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization,
+    headers = {"X-Nabs-Tenant": tenant, "X-Nabs-Organization": organization,
                "Content-Type": "application/json"}
     if role:
         headers["Authorization"] = bearer(role)
@@ -137,8 +137,8 @@ def counterpart(port, method, response):
 def owner(request):
     assert request.path == ARTICLE
     assert request.headers["Authorization"] == bearer("reader")
-    assert request.headers["X-Erp4us-Tenant"] == identity.TENANT
-    assert request.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+    assert request.headers["X-Nabs-Tenant"] == identity.TENANT
+    assert request.headers["X-Nabs-Organization"] == identity.ORGANIZATION
     return RECORD
 
 

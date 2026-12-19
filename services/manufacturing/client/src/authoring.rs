@@ -13,7 +13,7 @@ pub enum RequirementKind {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct VersionRequirement {
     pub kind: RequirementKind,
-    pub version_id: erp4us_owner_http::Uuid,
+    pub version_id: nabs_owner_http::Uuid,
 }
 
 #[derive(Clone, Debug, Serialize)]

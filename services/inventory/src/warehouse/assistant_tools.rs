@@ -17,10 +17,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use erp4us_assistant_tools::{
+use nabs_assistant_tools::{
     CATALOG_PATH, Catalog, Column, ColumnType, Param, ParamType, Spec, Table, quantity,
 };
-use erp4us_identity::{Denial, Scope};
+use nabs_identity::{Denial, Scope};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, time::Duration};
 

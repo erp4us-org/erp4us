@@ -13,11 +13,11 @@ def identity(budget=False, issuance=False, receiving=False, material_evidence=Fa
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with patch.dict(os.environ, {
-        'ERP4US_PREVIEW_BUDGET_APPROVALS': str(int(budget)),
-        'ERP4US_PREVIEW_PURCHASE_ISSUANCE': str(int(issuance)),
-        'ERP4US_PREVIEW_RECEIVING': str(int(receiving)),
-        'ERP4US_PREVIEW_MATERIAL_EVIDENCE_PROOF': str(int(material_evidence)),
-        'ERP4US_PREVIEW_SUPPLIER_QUOTE_PROOF': str(int(supplier_quote)),
+        'NABS_PREVIEW_BUDGET_APPROVALS': str(int(budget)),
+        'NABS_PREVIEW_PURCHASE_ISSUANCE': str(int(issuance)),
+        'NABS_PREVIEW_RECEIVING': str(int(receiving)),
+        'NABS_PREVIEW_MATERIAL_EVIDENCE_PROOF': str(int(material_evidence)),
+        'NABS_PREVIEW_SUPPLIER_QUOTE_PROOF': str(int(supplier_quote)),
     }):
         spec.loader.exec_module(module)
     return module
@@ -49,7 +49,7 @@ def check_receiving():
         fixture.prepare(demo)
         credentials = demo / 'credentials.json'
         policy = demo / 'identity-policy.json'
-        realm = demo / 'realm/erp4us-preview-realm.json'
+        realm = demo / 'realm/nabs-preview-realm.json'
         assert {user['id'] for user in json.loads(realm.read_text())['users']} == set(fixture.USERS.values())
         originals = [(path, path.read_bytes()) for path in (credentials, policy, realm)]
         try:
@@ -118,7 +118,7 @@ def check_material_evidence():
             demo = Path(directory) / name
             module.prepare(demo, execution=execution)
             policy = json.loads((demo / 'identity-policy.json').read_text())
-            realm = module.EXECUTION_REALM if execution else 'erp4us-preview'
+            realm = module.EXECUTION_REALM if execution else 'nabs-preview'
             users = json.loads((demo / f'realm/{realm}-realm.json').read_text())['users']
             assert {user['id'] for user in users} == set(policy['principals'])
 
@@ -168,7 +168,7 @@ def check_supplier_quote():
         fixture.prepare(demo)
         policy = json.loads((demo / 'identity-policy.json').read_text())
         assert policy['principals'] == original | {buyer: expected_buyer, steward: expected_steward}
-        users = json.loads((demo / 'realm/erp4us-preview-realm.json').read_text())['users']
+        users = json.loads((demo / 'realm/nabs-preview-realm.json').read_text())['users']
         assert {user['id'] for user in users} == set(policy['principals'])
         assert [user['id'] for user in users if user['username'] == username] == [steward]
 

@@ -4,7 +4,7 @@ use crate::{
     Scope,
     material_plan::{STREAM, canonical_id, pieces, required_revision, revision, sku},
 };
-use erp4us_messaging::{
+use nabs_messaging::{
     Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope as SubjectScope,
 };
 use serde::{Deserialize, Serialize};
@@ -77,7 +77,7 @@ pub(super) fn decode(
         return None;
     }
     let event = Envelope::<ReceiptPosted>::decode(route, headers, body).ok()?;
-    if event.source_service != "erp4us.inventory"
+    if event.source_service != "nabs.inventory"
         || event.tenant_id != Some(scope.tenant_id)
         || event.organization_id != Some(scope.organization_id)
         || event.message_id != event.correlation_id
@@ -174,7 +174,7 @@ pub(super) mod tests {
         }
         assert!(decode(scope, &subject.replace(".v1", ".v2"), &headers, &bytes).is_none());
         let mut conflicting = headers;
-        conflicting.insert("Erp4us-Source", "erp4us.sales");
+        conflicting.insert("Nabs-Source", "nabs.sales");
         assert!(decode(scope, &subject, &conflicting, &bytes).is_none());
     }
 
@@ -210,7 +210,7 @@ pub(super) mod tests {
         invalid["actor"]["displayName"] = json!("not part of the fact");
         assert!(decode(scope, &subject, &headers, &materialize(&invalid)).is_none());
         let other = Uuid::new_v4().to_string();
-        headers.insert("Erp4us-Correlation-Id", other.as_str());
+        headers.insert("Nabs-Correlation-Id", other.as_str());
         invalid = fixture;
         invalid["correlationId"] = json!(other);
         assert!(decode(scope, &subject, &headers, &materialize(&invalid)).is_none());

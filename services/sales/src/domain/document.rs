@@ -5,10 +5,10 @@
 //! right, fold marks on the left edge and the company details in a three-column footer. Text
 //! uses the standard Helvetica fonts in WinAnsi encoding; characters outside it print as `?`.
 use super::{Customer, DeliveryNote, Draft, Letterhead, Line, Offer, Status, invoice::Invoice};
-use erp4us_letter::{
+use nabs_letter::{
     BOLD, Document, LEFT, Letter, REGULAR, RIGHT, Recipient, amount, date, fit, width, win_ansi,
 };
-use erp4us_values::{Decimal, Money, UnitPrice};
+use nabs_values::{Decimal, Money, UnitPrice};
 use pdf_writer::Name;
 
 const ROW: f32 = 26.0;
@@ -494,7 +494,7 @@ pub(crate) fn render_delivery_note(
             pages.text(REGULAR, 7.5, ARTICLE, below, bytes);
         }
         pages.grey(false);
-        let or_dash = |quantity: &Option<erp4us_values::Quantity>| {
+        let or_dash = |quantity: &Option<nabs_values::Quantity>| {
             quantity
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), ToString::to_string)
@@ -643,7 +643,7 @@ mod tests {
         let saved: Offer = serde_json::from_value(serde_json::to_value(&offer).unwrap()).unwrap();
         let order = saved.copy_for_order();
         let changed = order.lines()[0]
-            .with_quantity(erp4us_values::Quantity::parse("300", "EA").unwrap())
+            .with_quantity(nabs_values::Quantity::parse("300", "EA").unwrap())
             .unwrap();
         assert_eq!(changed.article_version, Some(version));
         let text = String::from_utf8_lossy(&render(&heading(), &one, None)).into_owned();

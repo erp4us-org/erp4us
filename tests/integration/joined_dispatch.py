@@ -64,7 +64,7 @@ def main():
             raise RuntimeError(f"expected ignored dispatch proof not found: {test}")
 
     with (
-        TemporaryDirectory(prefix="erp4us-joined-dispatch-") as directory,
+        TemporaryDirectory(prefix="nabs-joined-dispatch-") as directory,
         restartable_stock_broker() as (access, restart_broker),
         fixture_replica_databases(databases) as (uris, mongo, internal),
     ):
@@ -82,8 +82,8 @@ def main():
             for name in uri_names.values():
                 env.pop(name, None)
             env[uri_names[owner]] = database_uri(uris[owner], databases[owner])
-            env["ERP4US_JOINED_DISPATCH_CONFIRMATION_FILE"] = str(confirmation)
-            env["ERP4US_STOCK_BROKER_TEST_ACCESS"] = json.dumps({
+            env["NABS_JOINED_DISPATCH_CONFIRMATION_FILE"] = str(confirmation)
+            env["NABS_STOCK_BROKER_TEST_ACCESS"] = json.dumps({
                 "port": broker["port"],
                 "passwords": {role: broker["passwords"][role] for role in roles},
             })

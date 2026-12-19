@@ -7,7 +7,7 @@
     "messageType": {"pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.documents\\.event\\.mail\\.(received|matched|assigned|done|deleted)\\.v1$"},
     "protocolVersion": {"const": "1.0.0"},
     "schemaVersion": {"const": "1.0.0"},
-    "sourceService": {"const": "erp4us.documents"},
+    "sourceService": {"const": "nabs.documents"},
     "payload": {
       "type": "object", "additionalProperties": false,
       "required": ["mailId", "direction", "messageId", "references", "provenance"],

@@ -18,7 +18,7 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 def upload(body, media_type, *, bearer=None, scope=(TENANT, ORGANIZATION), path="/v1/imports"):
     headers = {"Accept": "application/json", "Content-Type": media_type,
-               "X-Erp4us-Tenant": scope[0], "X-Erp4us-Organization": scope[1]}
+               "X-Nabs-Tenant": scope[0], "X-Nabs-Organization": scope[1]}
     if bearer is not False:
         headers["Authorization"] = f"Bearer {bearer or token()}"
     try:

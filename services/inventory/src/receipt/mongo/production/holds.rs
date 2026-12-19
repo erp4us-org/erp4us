@@ -1,5 +1,5 @@
 use super::*;
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 
 pub(in crate::receipt::mongo) struct LeafHold {
     pub(in crate::receipt::mongo) pool: i32,

@@ -15,10 +15,10 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 from identity_fixture import DIRECTORY_READ, ORGANIZATION, OTHER_ORGANIZATION, OTHER_TENANT, TENANT
 
 
-REALM = "erp4us-directory-proof"
+REALM = "nabs-directory-proof"
 ISSUER = f"https://keycloak:8443/realms/{REALM}"
 OWNER = "http://master-data:8080"
-AUDIENCE = "erp4us-master-data"
+AUDIENCE = "nabs-master-data"
 TOKEN_CLIENT = "test-token-client"
 DIRECTORY_CLIENT = "directory-reader"
 ADMIN = "10000000-0000-4000-8000-000000000001"
@@ -119,7 +119,7 @@ def wait_jwks(directory):
 
 def owner_http(path, bearer, scope=(TENANT, ORGANIZATION)):
     headers = {"Authorization": f"Bearer {bearer}"}
-    headers["X-Erp4us-Tenant"], headers["X-Erp4us-Organization"] = scope
+    headers["X-Nabs-Tenant"], headers["X-Nabs-Organization"] = scope
     client = build_opener(ProxyHandler({}))
     try:
         response = client.open(Request(OWNER + path, headers=headers), timeout=12)

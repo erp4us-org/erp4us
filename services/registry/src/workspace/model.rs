@@ -6,8 +6,8 @@ use super::{
     intent::{Catalog, Clarification, Intent, validate_proposal},
     usage::{Cost, Denied, Ledger, Metered, PUBLIC_DEMO_CEILING_MICRO_EUR},
 };
-use erp4us_identity::Scope;
-use erp4us_model_adapter::v1::{
+use nabs_identity::Scope;
+use nabs_model_adapter::v1::{
     CallBudget, FallbackReason, ModelAdapter, ModelError, ModelOutcome, ModelOutput, ModelProvider,
     ModelRequest, OpenAiProvider, TrustedHttps,
 };
@@ -609,8 +609,8 @@ impl OpenAi {
     }
 }
 
-fn provider_config_error(error: erp4us_model_adapter::v1::OpenAiConfigError) -> ConfigError {
-    use erp4us_model_adapter::v1::OpenAiConfigError;
+fn provider_config_error(error: nabs_model_adapter::v1::OpenAiConfigError) -> ConfigError {
+    use nabs_model_adapter::v1::OpenAiConfigError;
     match error {
         OpenAiConfigError::InvalidEndpoint | OpenAiConfigError::InvalidModel => {
             ConfigError::InvalidProvider

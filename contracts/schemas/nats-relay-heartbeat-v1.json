@@ -6,7 +6,7 @@
     "messageType": {"const": "v1.diagnostics.system.article-delivery.event.service.heartbeat.v1"},
     "protocolVersion": {"const": "1.0.0"},
     "schemaVersion": {"const": "1.0.0"},
-    "sourceService": {"const": "erp4us.article-delivery"},
+    "sourceService": {"const": "nabs.article-delivery"},
     "payload": {
       "type": "object", "required": ["instanceId", "uptimeSeconds", "nats"],
       "properties": {

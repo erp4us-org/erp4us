@@ -16,8 +16,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_owner_http::problem::Problem;
-use erp4us_values::Quantity;
+use nabs_owner_http::problem::Problem;
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;
@@ -125,7 +125,7 @@ impl ShipmentView {
     pub(super) async fn with_instances(
         mut self,
         db: &mongodb::Database,
-        scope: erp4us_identity::Scope,
+        scope: nabs_identity::Scope,
     ) -> mongodb::error::Result<Self> {
         if self.lines.iter().all(|line| line.serials.is_empty()) {
             return Ok(self);

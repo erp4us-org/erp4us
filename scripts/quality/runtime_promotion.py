@@ -20,11 +20,11 @@ BACKEND_ROLES = ("article-delivery", "diagnostics", "inventory", "manufacturing"
 UI_ROLE = "workspace-ui"
 REGISTRY_ROLE = "registry"
 ROLES = {*BACKEND_ROLES, UI_ROLE}
-BACKEND_WORKFLOW = ("erp4us-org/erp4us", ".github/workflows/ci.yml")
+BACKEND_WORKFLOW = ("notbs-org/core", ".github/workflows/ci.yml")
 PRODUCERS = {
     "backend": (*BACKEND_WORKFLOW, ("compose", "quality-gate", "backend-runtime-candidate")),
     REGISTRY_ROLE: (*BACKEND_WORKFLOW, ("quality-gate", "registry-image")),
-    "ui": ("erp4us-org/erp4us-ui", ".github/workflows/backend-compatibility.yml",
+    "ui": ("notbs-org/ui", ".github/workflows/backend-compatibility.yml",
            ("runtime-image", "runtime-verification", "manufacturing-sales-procurement (static-runtime)",
             "real-oidc (static-runtime)", "backend-compatibility-gate", "main-runtime-candidate")),
 }
@@ -218,7 +218,7 @@ def verify_ui(root, source):
     for name, statement in statements.items():
         if backend.read_json(runtime / name) != statement:
             raise ValueError(f"UI {name} differs from the OCI attestation")
-    backend.verify_scan(backend.read_json(root / "scan/trivy.json"), "erp4us-ci-workspace-ui:latest",
+    backend.verify_scan(backend.read_json(root / "scan/trivy.json"), "nabs-ci-workspace-ui:latest",
                         index_ids | {digest, config_digest}, config["rootfs"]["diff_ids"])
     return {
         "role": UI_ROLE, "platform": "linux/amd64", "manifest_digest": digest,

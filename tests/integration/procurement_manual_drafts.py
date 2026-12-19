@@ -19,7 +19,7 @@ def register_partner(role, **kwargs):
 
 
 def exercise(origin, manage):
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Manual drafts tests require an isolated, named project")
 
     draft_id = str(uuid4())

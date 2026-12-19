@@ -1,4 +1,4 @@
-# erp4us-manufacturing
+# nabs-manufacturing
 
 Scoped client for the Manufacturing HTTP API: BOM directory, detail, explosion and where-used reads,
 BOM draft authoring and release, production runs, standalone stock runs and measured KG runs
@@ -6,7 +6,7 @@ BOM draft authoring and release, production runs, standalone stock runs and meas
 (`WholeEa`, `KgQuantity`).
 
 ```rust
-use erp4us_manufacturing::{AsyncClient, AsyncScopedTransport};
+use nabs_manufacturing::{AsyncClient, AsyncScopedTransport};
 
 let transport = AsyncScopedTransport::with_requests(scope, |scope, request, max_bytes| {
     peer.send_scoped(&verified_bearer, scope, request, max_bytes, &[200, 201, 400, 409, 422])
@@ -19,7 +19,7 @@ let report = bom.validate_draft(&draft.summary.sku, &draft.summary.revision).awa
 
 The blocking `Client::new(scope, send)` covers BOM reads and authoring.
 
-No feature flags. `Peer` comes from `erp4us-owner-http` with `hyper-transport`.
+No feature flags. `Peer` comes from `nabs-owner-http` with `hyper-transport`.
 
 ## Behavior
 

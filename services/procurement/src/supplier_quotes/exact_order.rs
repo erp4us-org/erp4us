@@ -5,8 +5,8 @@ use crate::{
     budget_policy::JsonObject,
     material_plan::{canonical_id, required_revision, revision, sku},
 };
-use erp4us_values::{Decimal, Money, line_net, line_ratio};
 use jiff::Timestamp;
+use nabs_values::{Decimal, Money, line_net, line_ratio};
 use procurement::values::{is_multiple_of, positive_in, times};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;

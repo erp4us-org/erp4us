@@ -19,7 +19,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
-use erp4us_identity::Scope as Identity;
+use nabs_identity::Scope as Identity;
 use serde::Serialize;
 use tokio::time::Instant;
 use uuid::Uuid;

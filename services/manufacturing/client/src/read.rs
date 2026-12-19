@@ -158,7 +158,7 @@ pub enum ArticleStatus {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ArticleFacts {
-    pub matching_version_ids: Option<Vec<erp4us_owner_http::Uuid>>,
+    pub matching_version_ids: Option<Vec<nabs_owner_http::Uuid>>,
     pub lifecycle: ArticleLifecycle,
     pub new_document_use: NewDocumentUse,
     pub replacement_count: u32,

@@ -138,12 +138,12 @@ components:
       scheme: bearer
   parameters:
     Tenant:
-      name: x-erp4us-tenant
+      name: x-nabs-tenant
       in: header
       required: true
       schema: {type: string, format: uuid}
     Organization:
-      name: x-erp4us-organization
+      name: x-nabs-organization
       in: header
       required: true
       schema: {type: string, format: uuid}
@@ -215,7 +215,7 @@ components:
   schemas:
     BundleSha256:
       type: string
-      const: 2a1d0ad7b8ab85dd26e00d6f8123eedf2fedf7f39501bc9f2298a64be491e65f
+      const: 6fb0e873737e7b680753891a7f805288de5b5bdd78c04d3e57434e6037f017bb
     Manifest:
       type: object
       description: Verified pinned SDK manifest, for display and discovery only.

@@ -23,7 +23,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::get,
 };
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Collection, Database,
@@ -31,6 +30,7 @@ use mongodb::{
     error::{Error, Result},
     options::{CollectionOptions, ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;

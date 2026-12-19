@@ -10,10 +10,10 @@ import time
 from uuid import UUID, uuid5
 
 
-DIRECTORY = Path(os.getenv("ERP4US_TEST_IDENTITY_DIR", ".dev-auth"))
+DIRECTORY = Path(os.getenv("NABS_TEST_IDENTITY_DIR", ".dev-auth"))
 KEY = DIRECTORY / "issuer-test.key"
-ISSUER = "https://issuer.erp4us.test/realms/synthetic"
-AUDIENCE = "erp4us-master-data"
+ISSUER = "https://issuer.nabs.test/realms/synthetic"
+AUDIENCE = "nabs-master-data"
 TENANT = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5"
 OTHER_TENANT = "a260610d-ebcf-4bb7-b871-9d221ace30a8"
 # A second company in the same installation: its own tenant, deliberately the same organization ID.
@@ -608,7 +608,7 @@ def initialize():
                     "permissions": ["inventory.warehouse.read", "inventory.warehouse.write"]}],
     }
 
-    if os.getenv("ERP4US_TEST_RECEIPT_TIMING") == "1":
+    if os.getenv("NABS_TEST_RECEIPT_TIMING") == "1":
         inventory_read = "inventory.purchase-receipt.read"
         source_read = "procurement.purchase-order.receipt-source.read"
         for subject, actor, permissions in (
@@ -628,7 +628,7 @@ def initialize():
                 }],
             }
 
-    if os.getenv("ERP4US_TEST_NOVAMOTION_V2") == "1":
+    if os.getenv("NABS_TEST_NOVAMOTION_V2") == "1":
         profile = company_catalog()
         for company in profile["companies"]:
             organization = company["organization"]
@@ -688,7 +688,7 @@ def initialize():
                     }],
                 }
 
-    if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
+    if os.getenv("NABS_TEST_SCOPED_DEMO") == "1":
         policy["principals"][SCOPED_DEMO_SUBJECT] = scoped_demo_principal()
 
     for filename, contents in (("issuer-jwks.json", jwks), ("identity-policy.json", policy)):

@@ -29,7 +29,7 @@ flowchart LR
 
 ## The assistant
 
-The assistant is the main way to use erp4us. It turns a question ("What is missing for order 42?",
+The assistant is the main way to use nabs. It turns a question ("What is missing for order 42?",
 "Which purchase orders are late?") into scoped, read-only calls to the owning services and answers
 with the facts it used. For changes it prepares a command; nothing is written until a permitted
 person confirms it. A language model is optional: deterministic search and direct navigation work

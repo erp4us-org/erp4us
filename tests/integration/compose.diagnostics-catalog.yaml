@@ -2,17 +2,17 @@
 services:
   diagnostics:
     environment:
-      ERP4US_DIAGNOSTICS_CATALOG_FILE: /etc/erp4us/service-catalog.json
-      ERP4US_DIAGNOSTICS_MONGODB_FILE: /etc/erp4us/mongo-allowlist.json
-      ERP4US_DIAGNOSTICS_MONGODB_URI_FILE: /etc/erp4us/mongo-observer-uri
-      ERP4US_DIAGNOSTICS_RUNTIME_PROJECT: ${COMPOSE_PROJECT_NAME:?Use an isolated Compose project}
+      NABS_DIAGNOSTICS_CATALOG_FILE: /etc/nabs/service-catalog.json
+      NABS_DIAGNOSTICS_MONGODB_FILE: /etc/nabs/mongo-allowlist.json
+      NABS_DIAGNOSTICS_MONGODB_URI_FILE: /etc/nabs/mongo-observer-uri
+      NABS_DIAGNOSTICS_RUNTIME_PROJECT: ${COMPOSE_PROJECT_NAME:?Use an isolated Compose project}
     volumes:
-      - ${ERP4US_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/service-catalog.json:/etc/erp4us/service-catalog.json:ro
-      - ${ERP4US_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/mongo-allowlist.json:/etc/erp4us/mongo-allowlist.json:ro
-      - ${ERP4US_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/mongo-observer-uri:/etc/erp4us/mongo-observer-uri:ro
+      - ${NABS_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/service-catalog.json:/etc/nabs/service-catalog.json:ro
+      - ${NABS_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/mongo-allowlist.json:/etc/nabs/mongo-allowlist.json:ro
+      - ${NABS_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/mongo-observer-uri:/etc/nabs/mongo-observer-uri:ro
       - type: bind
-        source: ${ERP4US_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/runtime
-        target: /run/erp4us/runtime-observation
+        source: ${NABS_DIAGNOSTICS_TEST_DIR:?Run diagnostics_catalog.py}/runtime
+        target: /run/nabs/runtime-observation
         read_only: true
         bind:
           create_host_path: false

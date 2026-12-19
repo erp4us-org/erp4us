@@ -8,28 +8,28 @@ use crate::{
     preview::{self, Warehouses},
     values::counted,
 };
-use erp4us_messaging::{
+use futures_util::StreamExt;
+use mongodb::bson::{DateTime, Document, doc};
+use nabs_messaging::{
     AckKind, Actor, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, HeaderMap,
     Kind, Layer, Route, Scope, Version, consumer, stream,
 };
-use erp4us_values::Quantity;
-use futures_util::StreamExt;
-use mongodb::bson::{DateTime, Document, doc};
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
 const DURABLE: &str = "inventory-purchase-orders-v1";
-const PROCUREMENT: &str = "erp4us.procurement";
-const SOURCE: &str = "erp4us.inventory";
+const PROCUREMENT: &str = "nabs.procurement";
+const SOURCE: &str = "nabs.inventory";
 const ACK_WAIT: Duration = Duration::from_secs(30);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn valid_item(sku: &str, revision: Option<&str>) -> bool {
-    erp4us_article_code::is_valid(sku)
+    nabs_article_code::is_valid(sku)
         && revision.is_none_or(|revision| {
             (1..=32).contains(&revision.len())
                 && revision
@@ -229,7 +229,7 @@ contract!(
 
 /// The receipt event of a receipt by the verified actor; it starts a correlation.
 pub(super) fn recorded(
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     payload: PurchaseReceiptRecorded,
 ) -> Result<Envelope<PurchaseReceiptRecorded>, Error> {
     let message_id = Uuid::new_v4();
@@ -280,7 +280,7 @@ fn permitted(subject: &str, headers: &HeaderMap, body: &[u8]) -> Option<Scoped> 
                 .is_some_and(|actor| Uuid::parse_str(&actor.id).is_ok_and(|id| !id.is_nil()));
         valid.then_some((event.tenant_id?, event.organization_id?))
     }
-    let parsed: erp4us_messaging::Subject = subject.parse().ok()?;
+    let parsed: nabs_messaging::Subject = subject.parse().ok()?;
     if parsed.domain != "procurement" || parsed.resource != "purchase-order" {
         return None;
     }
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn the_receipt_event_is_a_tenant_fact_of_the_receiving_actor() {
-        let scope = erp4us_identity::Scope {
+        let scope = nabs_identity::Scope {
             tenant: WAREHOUSE.tenant,
             organization: WAREHOUSE.organization,
             actor: Uuid::from_u128(9),
@@ -667,19 +667,16 @@ mod tests {
         let event: Envelope<PurchaseOrderIssued> = serde_json::from_str(raw).unwrap();
         let mut headers = HeaderMap::new();
         for (key, value) in [
-            (
-                "Erp4us-Protocol-Version",
-                event.protocol_version.to_string(),
-            ),
-            ("Erp4us-Schema-Version", event.schema_version.to_string()),
-            ("Erp4us-Service-Version", event.service_version.to_string()),
-            ("Erp4us-Message-Id", event.message_id.to_string()),
+            ("Nabs-Protocol-Version", event.protocol_version.to_string()),
+            ("Nabs-Schema-Version", event.schema_version.to_string()),
+            ("Nabs-Service-Version", event.service_version.to_string()),
+            ("Nabs-Message-Id", event.message_id.to_string()),
             ("Nats-Msg-Id", event.message_id.to_string()),
-            ("Erp4us-Correlation-Id", event.correlation_id.to_string()),
-            ("Erp4us-Source", event.source_service),
-            ("Erp4us-Tenant-Id", event.tenant_id.unwrap().to_string()),
+            ("Nabs-Correlation-Id", event.correlation_id.to_string()),
+            ("Nabs-Source", event.source_service),
+            ("Nabs-Tenant-Id", event.tenant_id.unwrap().to_string()),
             (
-                "Erp4us-Organization-Id",
+                "Nabs-Organization-Id",
                 event.organization_id.unwrap().to_string(),
             ),
             ("Content-Type", "application/json".into()),

@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Documents
+  title: NABS Documents
   version: 1.11.0
   description: Immutable, checksum-verified business documents with owner-authorized references. Bytes live in private object storage and are only reachable through a short-lived, actor-bound URL and grant redeemed at this service. All current references must be readable to return a document or its versions. Upload and link changes additionally require separate attach authorization for the affected references. If an owner cannot answer, the request fails closed.
 security:
@@ -576,7 +576,7 @@ paths:
         - { name: number, in: query, description: 'Mail naming one of our record numbers, e.g. PO-00000007, also before it is tied to a record; with reference, either', schema: { type: string } }
         - { name: customer_order, in: query, description: 'Received mail whose analysis found this customer order number (case-insensitive), to see whether an order came in before', schema: { type: string, minLength: 3, maxLength: 40 } }
         - { name: before, in: query, description: 'Only mail stored before this time; pass the last item''s created_at for the next page', schema: { type: string, format: date-time } }
-        - { name: include_deleted, in: query, description: Also mail deleted in erp4us, schema: { type: boolean, default: false } }
+        - { name: include_deleted, in: query, description: Also mail deleted in NABS, schema: { type: boolean, default: false } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
       responses:
         '200':
@@ -751,8 +751,8 @@ components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
-    Tenant: { name: X-Erp4us-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
-    Organization: { name: X-Erp4us-Organization, in: header, required: true, schema: { type: string, format: uuid } }
+    Tenant: { name: X-Nabs-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
+    Organization: { name: X-Nabs-Organization, in: header, required: true, schema: { type: string, format: uuid } }
     Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
     VersionNumber: { name: version, in: path, required: true, schema: { type: integer, minimum: 1 } }
   responses:
@@ -866,7 +866,7 @@ components:
             user: { type: string }
             password: { type: string, writeOnly: true, description: Leave out to keep the stored password }
             folder: { type: string, default: INBOX }
-            trash_folder: { type: string, default: Trash, description: 'Where a mail deleted in erp4us is moved; it stays restorable in the mail program' }
+            trash_folder: { type: string, default: Trash, description: 'Where a mail deleted in NABS is moved; it stays restorable in the mail program' }
         smtp: { $ref: '#/components/schemas/MailboxSettingsInput/properties/smtp' }
     MailReference:
       type: object

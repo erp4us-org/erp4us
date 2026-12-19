@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-pub(crate) use erp4us_identity::Scope;
+pub(crate) use nabs_identity::Scope;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,8 +19,8 @@ pub(crate) struct RenameArticle {
 }
 
 pub(crate) fn validate_sku(sku: &str) -> Result<(), &'static str> {
-    if !erp4us_article_code::is_valid(sku) {
-        return Err(erp4us_article_code::RULE);
+    if !nabs_article_code::is_valid(sku) {
+        return Err(nabs_article_code::RULE);
     }
     Ok(())
 }

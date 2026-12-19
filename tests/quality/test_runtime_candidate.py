@@ -29,7 +29,7 @@ class RuntimeCandidateTest(unittest.TestCase):
         self.inputs.mkdir()
         self.bundle = self.root / "bundle"
         self.context = {
-            "GITHUB_REPOSITORY": "erp4us-org/erp4us",
+            "GITHUB_REPOSITORY": "notbs-org/core",
             "GITHUB_REF": "refs/heads/main",
             "GITHUB_EVENT_NAME": "push",
             "GITHUB_SHA": SOURCE,
@@ -74,7 +74,7 @@ class RuntimeCandidateTest(unittest.TestCase):
             (directory / name).write_text(json.dumps(statement))
         (directory / "trivy.json").write_text(json.dumps({
             "SchemaVersion": 2, "ArtifactType": "container_image",
-            "ArtifactName": f"erp4us-ci-{role}:latest",
+            "ArtifactName": f"nabs-ci-{role}:latest",
             "Metadata": {"ImageID": scan_id or sorted(index_ids)[0], "DiffIDs": diff_ids},
             "Results": [{"Class": "os-pkgs", "Vulnerabilities": findings or []}],
         }))
@@ -103,7 +103,7 @@ class RuntimeCandidateTest(unittest.TestCase):
             {"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "merge_group"},
             {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/feature"},
             {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/feature"},
-            {"GITHUB_REPOSITORY": "fork/erp4us"},
+            {"GITHUB_REPOSITORY": "fork/nabs"},
         ):
             with self.subTest(override=override):
                 self.invoke("package", self.inputs, self.bundle, error="Expected canonical main CI",

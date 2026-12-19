@@ -1,14 +1,14 @@
 #[cfg(test)]
 use crate::consumer::ConfirmedOrder;
 use crate::{stock_admission, stock_identity::CatalogStock};
-#[cfg(test)]
-use erp4us_messaging::Envelope;
-use erp4us_service_runtime::{config, mongo};
 use futures_util::FutureExt;
 use mongodb::{
     Collection, Database,
     bson::{DateTime, Document, doc},
 };
+#[cfg(test)]
+use nabs_messaging::Envelope;
+use nabs_service_runtime::{config, mongo};
 use std::{env, io, time::Duration};
 use uuid::Uuid;
 
@@ -65,13 +65,13 @@ fn execution_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
         Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
         Ok("1") if cfg!(feature = "preview-execution-proof") => Ok(true),
         _ => Err(io::Error::other(
-            "Inventory execution requires the dedicated proof build and ERP4US_PREVIEW_EXECUTION=1",
+            "Inventory execution requires the dedicated proof build and NABS_PREVIEW_EXECUTION=1",
         )),
     }
 }
 
 pub(super) fn execution_warehouse() -> io::Result<Option<Warehouse>> {
-    let enabled = execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())?;
+    let enabled = execution_setting(env::var("NABS_PREVIEW_EXECUTION").as_deref())?;
     #[cfg(feature = "preview-execution-proof")]
     if enabled {
         return checked_execution_warehouse(Warehouse::load()?).map(Some);
@@ -92,11 +92,11 @@ fn checked_execution_warehouse(warehouse: Warehouse) -> io::Result<Warehouse> {
 }
 
 pub(super) fn automation_warehouse() -> io::Result<Option<Warehouse>> {
-    match env::var("ERP4US_INVENTORY_AUTOMATION_PROOF").as_deref() {
+    match env::var("NABS_INVENTORY_AUTOMATION_PROOF").as_deref() {
         Err(env::VarError::NotPresent) | Ok("0") => Ok(None),
         Ok("1") => checked_automation_warehouse(Warehouse::load()?).map(Some),
         _ => Err(io::Error::other(
-            "Invalid ERP4US_INVENTORY_AUTOMATION_PROOF setting",
+            "Invalid NABS_INVENTORY_AUTOMATION_PROOF setting",
         )),
     }
 }
@@ -114,7 +114,7 @@ pub(super) fn automation_production_enabled(
     automation: Option<Warehouse>,
     legacy: Option<Warehouse>,
 ) -> io::Result<bool> {
-    match env::var("ERP4US_AUTOMATION_PRODUCTION_PROOF").as_deref() {
+    match env::var("NABS_AUTOMATION_PRODUCTION_PROOF").as_deref() {
         Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
         Ok("1")
             if cfg!(feature = "preview-execution-proof")

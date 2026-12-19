@@ -93,9 +93,9 @@ WEBP = base64.b64decode(
 def server_environment(mongo_uri, port):
     return {
         "PATH": os.environ["PATH"], "MASTER_DATA_MONGODB_URI": mongo_uri,
-        "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
-        "ERP4US_BIND": f"127.0.0.1:{port}",
+        "NABS_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "NABS_BIND": f"127.0.0.1:{port}",
     }
 
 
@@ -104,7 +104,7 @@ def invalid_startup_checks(mongo_uri):
     cases = (
         ("MASTER_DATA_MONGODB_URI", "", "MASTER_DATA_MONGODB_URI"),
         ("MASTER_DATA_MONGODB_URI", f"wrong-scheme://{marker}@127.0.0.1", "InvalidConfiguration"),
-        ("ERP4US_BIND", marker, "ERP4US_BIND must be a socket address"),
+        ("NABS_BIND", marker, "NABS_BIND must be a socket address"),
         ("MASTER_DATA_IMAGE_STORAGE_ENDPOINT", "http://127.0.0.1:3900",
          "MASTER_DATA_IMAGE_STORAGE_BUCKET is required"),
     )
@@ -124,7 +124,7 @@ def master_data(mongo_uri, directory, s3=None, *, log="server.log", secret=None,
         port = sock.getsockname()[1]
     env = server_environment(mongo_uri, port) | (environment or {})
     if identity_policy is not None:
-        env["ERP4US_IDENTITY_POLICY"] = str(identity_policy)
+        env["NABS_IDENTITY_POLICY"] = str(identity_policy)
     if s3 is not None:
         secret_file = Path(directory) / "s3-secret"
         secret_file.write_text(secret or s3.secret_key)
@@ -181,7 +181,7 @@ class Client:
         if bearer:
             headers["Authorization"] = "Bearer " + identity.token(subject=subject)
         if scope:
-            headers["X-Erp4us-Tenant"], headers["X-Erp4us-Organization"] = scope
+            headers["X-Nabs-Tenant"], headers["X-Nabs-Organization"] = scope
         if isinstance(body, (dict, list)):
             body, content_type = json.dumps(body).encode(), content_type or "application/json"
         if content_type:

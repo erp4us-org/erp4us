@@ -1,5 +1,5 @@
 //! `registry access ...`: the same operations as the HTTP API for the operator's command
-//! line (`erpctl user` and `erpctl role` run it inside the Registry container).
+//! line (`nabsctl user` and `nabsctl role` run it inside the Registry container).
 //!
 //! ```text
 //! registry access users list   --tenant T --organization O
@@ -20,7 +20,7 @@
 //! standard error and exit status 1.
 use super::{Access, NewUser, Refusal, RoleChange, problem};
 use axum::http::StatusCode;
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde_json::{Value, json};
 use std::{collections::HashMap, io, sync::Arc};
 use uuid::Uuid;

@@ -9,7 +9,7 @@ use axum::{
     extract::{Path, State},
     http::HeaderMap,
 };
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]

@@ -25,8 +25,8 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
 };
-use erp4us_identity::Scope;
 use mongodb::bson::DateTime;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::Semaphore;

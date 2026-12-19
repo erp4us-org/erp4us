@@ -12,8 +12,8 @@ use super::{
 };
 use crate::workspace::{attention, intent::Clarification, owner::Owners};
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_assistant_tools::{Column, ColumnType, Table};
-use erp4us_identity::Scope;
+use nabs_assistant_tools::{Column, ColumnType, Table};
+use nabs_identity::Scope;
 use serde_json::{Map, Value, json};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1957,7 +1957,7 @@ mod tests {
             columns,
             rows: vec![row("A"), row("B")],
             total: 2,
-            query: erp4us_assistant_tools::Query {
+            query: nabs_assistant_tools::Query {
                 service: None,
                 tool: "bom_where_used".into(),
                 arguments: Map::new(),
@@ -1968,7 +1968,7 @@ mod tests {
         let stock = Table {
             rows: vec![stocked],
             total: 1,
-            query: erp4us_assistant_tools::Query {
+            query: nabs_assistant_tools::Query {
                 service: Some("inventory".into()),
                 tool: "article_stock".into(),
                 arguments: Map::new(),

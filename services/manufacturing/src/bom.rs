@@ -12,8 +12,8 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
-use erp4us_identity::Scope;
 use mongodb::bson::{self, DateTime, Document, Uuid as BsonUuid, doc};
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, time::Duration};
 use uuid::Uuid;
@@ -97,7 +97,7 @@ impl Revision {
 }
 
 pub(crate) fn valid_sku(sku: &str) -> bool {
-    erp4us_article_code::is_valid(sku)
+    nabs_article_code::is_valid(sku)
 }
 
 pub(crate) fn valid_revision(revision: &str) -> bool {

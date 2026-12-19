@@ -8,7 +8,6 @@ use crate::{
     domain::Unit,
     store::{SavedOrder, Store, scoped},
 };
-use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{Binary, Document, doc, spec::BinarySubtype},
@@ -17,6 +16,7 @@ use mongodb::{
         SelectionCriteria, WriteConcern,
     },
 };
+use nabs_identity::Scope;
 use posting::Shipment;
 use std::time::Duration;
 use time::OffsetDateTime;

@@ -207,7 +207,7 @@ def wire_matches(envelope, headers, action):
     }
     return (
         envelope["messageType"] == expected
-        and all(headers.get(f"Erp4us-{header}") == envelope.get(field) for header, field in fields.items())
+        and all(headers.get(f"Nabs-{header}") == envelope.get(field) for header, field in fields.items())
         and headers["Content-Type"] == "application/json"
         and headers["Nats-Msg-Id"] == envelope["messageId"]
         and len(json.dumps(envelope, separators=(",", ":")).encode()) <= 7 * 1024
@@ -235,8 +235,8 @@ def check(root, registry, legacy_wire, legacy_receipt_wire, legacy_source, legac
     netted_shape = shape(inventory, "netted")
     netted_shape.validate(netted)
     assert wire_matches(netted, headers, "material-plan.netted")
-    assert not wire_matches(netted, {**headers, "Erp4us-Organization-Id": fixture_id(1)}, "material-plan.netted")
-    assert not wire_matches(netted, {**headers, "Erp4us-Schema-Version": "1.0.0"}, "material-plan.netted")
+    assert not wire_matches(netted, {**headers, "Nabs-Organization-Id": fixture_id(1)}, "material-plan.netted")
+    assert not wire_matches(netted, {**headers, "Nabs-Schema-Version": "1.0.0"}, "material-plan.netted")
     assert not legacy_wire.is_valid(netted)
     legacy_plan = json.loads((root / "examples/nats/inventory-material-plan-netted-v1.json").read_text())
     legacy_wire.validate(legacy_plan)
@@ -468,10 +468,10 @@ def check(root, registry, legacy_wire, legacy_receipt_wire, legacy_source, legac
             receipt_shape.validate(posted)
             facts.append(posted)
             receipt_headers = {
-                **headers, "Erp4us-Message-Id": posted["messageId"],
-                "Erp4us-Correlation-Id": posted["correlationId"], "Nats-Msg-Id": posted["messageId"],
+                **headers, "Nabs-Message-Id": posted["messageId"],
+                "Nabs-Correlation-Id": posted["correlationId"], "Nats-Msg-Id": posted["messageId"],
             }
-            del receipt_headers["Erp4us-Causation-Id"]
+            del receipt_headers["Nabs-Causation-Id"]
             assert wire_matches(posted, receipt_headers, "purchase-receipt.posted")
             assert not receipt_shape.is_valid({**posted, "causationId": posted["messageId"]})
             assert not legacy_receipt_wire.is_valid(posted)

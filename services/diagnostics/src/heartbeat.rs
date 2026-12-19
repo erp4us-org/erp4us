@@ -1,16 +1,16 @@
 //! Ephemeral presence of the preview's single Article Relay, not runtime health.
 use crate::PROBE_TIMEOUT;
-use erp4us_messaging::{
+use futures_util::StreamExt;
+use nabs_messaging::{
     ConnectOptions, Connection, ConnectionEvent, Contract, Delivery, Envelope, Error, Kind, Layer,
     Message, Route, Scope, State as BrokerState, Version,
 };
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::{sync::watch, time::timeout};
 use uuid::Uuid;
 
-const SOURCE: &str = "erp4us.article-delivery";
+const SOURCE: &str = "nabs.article-delivery";
 const POLL: Duration = Duration::from_secs(5);
 const MAX_PAYLOAD_BYTES: usize = 8192;
 
@@ -100,7 +100,7 @@ async fn query_settings(broker: &Connection) -> Option<Settings> {
     let query = Envelope::system(
         GetSettings {},
         Version::new(1, 0, 0),
-        "erp4us.platform-diagnostics",
+        "nabs.platform-diagnostics",
         Version::parse(env!("CARGO_PKG_VERSION")).ok()?,
     )
     .ok()?;
@@ -406,7 +406,7 @@ fn update(tx: &watch::Sender<Transport>, generation: u64, apply: impl FnOnce(&mu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erp4us_messaging::HeaderMap;
+    use nabs_messaging::HeaderMap;
     use serde_json::{Value, json};
 
     const HEARTBEAT: &str = "v1.diagnostics.system.article-delivery.event.service.heartbeat.v1";
@@ -437,12 +437,12 @@ mod tests {
         let mut headers = HeaderMap::new();
         for (key, value) in [
             ("Content-Type", "application/json"),
-            ("Erp4us-Protocol-Version", "1.0.0"),
-            ("Erp4us-Schema-Version", "1.0.0"),
-            ("Erp4us-Service-Version", "0.1.0"),
-            ("Erp4us-Message-Id", root_id),
-            ("Erp4us-Correlation-Id", root_id),
-            ("Erp4us-Source", source),
+            ("Nabs-Protocol-Version", "1.0.0"),
+            ("Nabs-Schema-Version", "1.0.0"),
+            ("Nabs-Service-Version", "0.1.0"),
+            ("Nabs-Message-Id", root_id),
+            ("Nabs-Correlation-Id", root_id),
+            ("Nabs-Source", source),
         ] {
             headers.insert(key, value.to_owned());
         }
@@ -558,9 +558,7 @@ mod tests {
     fn requires_exact_wire_subject_versions_source_and_payload() {
         let now = Instant::now();
         assert!(Receipt::decode(&wire(SOURCE, INSTANCE, "connected"), now).is_some());
-        assert!(
-            Receipt::decode(&wire("erp4us.not-the-relay", INSTANCE, "connected"), now).is_none()
-        );
+        assert!(Receipt::decode(&wire("nabs.not-the-relay", INSTANCE, "connected"), now).is_none());
         assert!(
             Receipt::decode(
                 &wire(SOURCE, Uuid::nil().to_string().as_str(), "connected"),
@@ -578,14 +576,14 @@ mod tests {
             .headers
             .as_mut()
             .unwrap()
-            .insert("Erp4us-Protocol-Version", "1.0.1");
+            .insert("Nabs-Protocol-Version", "1.0.1");
         assert!(Receipt::decode(&mismatch, now).is_none());
         let mut duplicate = wire(SOURCE, INSTANCE, "connected");
         duplicate
             .headers
             .as_mut()
             .unwrap()
-            .append("Erp4us-Source", SOURCE);
+            .append("Nabs-Source", SOURCE);
         assert!(Receipt::decode(&duplicate, now).is_none());
         let mut unsupported = wire(SOURCE, INSTANCE, "connected");
         let mut body: Value = serde_json::from_slice(&unsupported.payload).unwrap();
@@ -595,7 +593,7 @@ mod tests {
             .headers
             .as_mut()
             .unwrap()
-            .insert("Erp4us-Schema-Version", "1.0.1");
+            .insert("Nabs-Schema-Version", "1.0.1");
         assert!(Receipt::decode(&unsupported, now).is_none());
     }
 

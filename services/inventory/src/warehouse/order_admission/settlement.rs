@@ -5,13 +5,13 @@ use crate::{
     preview, stock_admission,
     warehouse::{MAX_LOCATIONS, journal, reservation::Action, valid_name},
 };
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Database,
     bson::{self, DateTime, Document, doc},
     error::{Error, Result},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

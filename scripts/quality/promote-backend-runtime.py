@@ -25,7 +25,7 @@ MEMBERS = {
 }
 REUSE = "reuse_backend"
 DESTINATIONS = {
-    role: f"ghcr.io/erp4us-org/erp4us-runtime-{role}"
+    role: f"ghcr.io/notbs-org/runtime-{role}"
     for role in (*promotion.BACKEND_ROLES, REGISTRY)
 }
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"

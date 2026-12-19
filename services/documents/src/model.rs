@@ -2,8 +2,8 @@
 //!
 //! Mongo records are separate from the wire DTOs: storage locators, command
 //! hashes and tombstone state never appear in a response.
-use erp4us_identity::Scope;
 use mongodb::bson::{DateTime, Document, doc};
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

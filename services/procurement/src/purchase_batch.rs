@@ -12,8 +12,8 @@ use crate::{
     },
     terms::{Currency, Eur, MAX_LINES, RequestedDelivery, Saved, StoredLine, Supplier},
 };
-use erp4us_letter::amount;
 use mongodb::bson::DateTime;
+use nabs_letter::amount;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;

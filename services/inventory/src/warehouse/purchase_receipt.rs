@@ -3,12 +3,12 @@
 pub(crate) use super::stock::CountState;
 use super::{Reject, stock, store};
 use crate::netting::Item;
-use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Database,
     bson::Document,
     error::{Error, Result},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

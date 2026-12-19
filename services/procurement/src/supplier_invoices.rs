@@ -19,7 +19,7 @@ use crate::{
     terms::Supplier,
 };
 use einvoice::{DocumentKind, Invoice};
-use erp4us_values::Decimal;
+use nabs_values::Decimal;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use serde::{Deserialize, Serialize};
@@ -638,7 +638,7 @@ fn finish(
 mod tests {
     use super::*;
     use crate::order_purchasing::{Part, Pieces, ProposedLine, store::Line as OrderLine};
-    use erp4us_values::{Currency, Money, Quantity, UnitPrice};
+    use nabs_values::{Currency, Money, Quantity, UnitPrice};
 
     fn order(lines: &[(&str, i64, i64, &str)]) -> PurchaseOrder {
         let eur: Currency = "EUR".parse().unwrap();

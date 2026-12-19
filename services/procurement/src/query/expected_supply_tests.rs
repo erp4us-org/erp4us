@@ -190,7 +190,7 @@ async fn mongo_serves_scoped_issuance_and_latest_delivery_without_an_open_balanc
         .unwrap()
         .unwrap();
     let supplier = line.supplier;
-    let identity = erp4us_identity::Scope {
+    let identity = nabs_identity::Scope {
         tenant: scope.tenant_id,
         organization: scope.organization_id,
         actor: ACTOR,

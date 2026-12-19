@@ -7,9 +7,9 @@
 use super::{PurchaseLine, Reject, Selected, select};
 use crate::owner_http;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use erp4us_identity::{Auth, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
-use erp4us_owner_http::{AsyncScopedTransport, Scope as OwnerScope};
-use erp4us_procurement::{AsyncClient, Error, OwnerError, ReadError};
+use nabs_identity::{Auth, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
+use nabs_owner_http::{AsyncScopedTransport, Scope as OwnerScope};
+use nabs_procurement::{AsyncClient, Error, OwnerError, ReadError};
 use uuid::Uuid;
 
 const POST_PERMISSION: &str = "inventory.purchase-receipt.post";
@@ -117,7 +117,7 @@ impl Receiver {
         port: u16,
         order: Uuid,
     ) -> Result<axum::body::Bytes, StatusCode> {
-        use erp4us_owner_http::{Method, Request};
+        use nabs_owner_http::{Method, Request};
         if order.is_nil() {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -286,7 +286,7 @@ pub(in crate::receipt) mod tests {
 
     #[tokio::test]
     async fn fails_closed_on_invalid_v1_metadata_body_or_owner_status() {
-        use erp4us_procurement::RECEIPT_SOURCE_MAX_BYTES;
+        use nabs_procurement::RECEIPT_SOURCE_MAX_BYTES;
 
         let auth = owner_auth(AUDIENCE, &[POST_PERMISSION]);
         let receiver = Receiver::verify(&auth, &headers()).unwrap();

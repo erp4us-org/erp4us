@@ -17,7 +17,7 @@ REQUESTED_DATE = "2027-03-12"
 
 
 def exercise(proposal, planned_quotes):
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Purchase terms tests require an isolated, named Compose project")
     path = f"/v1/procurement/proposals/by-plan/{proposal['plan_id']}/terms"
     v2_path = path.replace("/v1/", "/v2/", 1)
@@ -103,7 +103,7 @@ def exercise(proposal, planned_quotes):
     check_review(created)
 
     approval_command = None
-    if os.getenv("ERP4US_BUDGET_APPROVAL_E2E") == "1":
+    if os.getenv("NABS_BUDGET_APPROVAL_E2E") == "1":
         from procurement_approval import exercise as exercise_approval
 
         approval_command = exercise_approval(proposal, created)
@@ -206,7 +206,7 @@ def exercise(proposal, planned_quotes):
         assert status == 200 and after_race["revision"] == latest["revision"] + 1
         check_review(after_race, evidence)  # The source now precedes even the previous revision.
     print("Draft terms verified dates, exact cents, scope, revision conflicts and outage-safe replay passed")
-    if os.getenv("ERP4US_PURCHASE_ISSUANCE_E2E") == "1":
+    if os.getenv("NABS_PURCHASE_ISSUANCE_E2E") == "1":
         from procurement_issuance import exercise as exercise_issuance
 
         assert approval_command is not None, "Issuance integration proof requires the budget-stage fixture"

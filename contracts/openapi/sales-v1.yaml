@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Sales
+  title: NABS Sales
   version: 4.16.0
   description: Scoped quotations and orders with up to 50 lines in exact ADR 0009 values (whole EA quantities for goods and hours (H, two decimals) for Master Data services, EUR unit prices per a whole number of EA (the price basis, e.g. per 100 EA) or per hour, line and document discounts, EUR line nets, subtotal and total). An accepted quotation converts into an order with all its lines. Malformed values are rejected with 400; a well-formed quantity outside 1–1000 EA is rejected with 422. Orders can be changed or cancelled until something ships; Inventory's shipments show on the order as shipped and open quantities with a printable delivery note; each confirmation, change and cancellation of a confirmed order publishes an order event with every goods line; service lines are never reserved or shipped and are marked done in Sales instead. The opt-in partial-order reference is separate. Confirmation commits the commercial snapshot and a pending order event, not an inventory reservation.
 security:
@@ -509,7 +509,7 @@ paths:
       - $ref: '#/components/parameters/Organization'
     post:
       operationId: createPartialSalesOrder
-      description: Requires sales.order.draft.create plus the scoped catalog grants. Saves an unnumbered draft with explicit partial-delivery terms. Uses ERP4US_PARTIAL_FULFILLMENT_REFERENCE on the isolated Sales owner.
+      description: Requires sales.order.draft.create plus the scoped catalog grants. Saves an unnumbered draft with explicit partial-delivery terms. Uses NABS_PARTIAL_FULFILLMENT_REFERENCE on the isolated Sales owner.
       externalDocs: { url: ../partial-fulfillment-reference.md }
       requestBody:
         required: true
@@ -1049,7 +1049,7 @@ paths:
       operationId: searchCombinedSalesOrderDirectory
       description: >
         Requires sales.order.read in the verified tenant and organization. Lists single-line
-        orders and, when ERP4US_PARTIAL_FULFILLMENT_REFERENCE is enabled on Sales, partial-delivery
+        orders and, when NABS_PARTIAL_FULFILLMENT_REFERENCE is enabled on Sales, partial-delivery
         orders. With no filter, lists all visible orders including drafts. Use at most one exact,
         case-sensitive filter; sku matches any saved line. An exact order_number lookup needs no
         technical ID and cannot be paginated. An unknown or out-of-scope value returns an empty page.
@@ -1188,8 +1188,8 @@ paths:
         whose delivery date has passed with goods not fully shipped, most overdue first, with the
         full count.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       responses:
         '200':
           description: The tools.
@@ -1206,8 +1206,8 @@ paths:
         Runs one read tool with the caller's own credentials and the permission its catalog entry
         names. Arguments are checked against the tool's parameters; nothing is written.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: name, required: true, schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Name' } }
       requestBody:
         required: true
@@ -1230,8 +1230,8 @@ components:
   securitySchemes:
     AccessToken: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
-    Tenant: { name: X-Erp4us-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
-    Organization: { name: X-Erp4us-Organization, in: header, required: true, schema: { type: string, format: uuid } }
+    Tenant: { name: X-Nabs-Tenant, in: header, required: true, schema: { type: string, format: uuid } }
+    Organization: { name: X-Nabs-Organization, in: header, required: true, schema: { type: string, format: uuid } }
     QuotationId: { name: id, in: path, required: true, schema: { $ref: '#/components/schemas/DirectoryUuid' } }
   requestBodies:
     QuotationDecision:

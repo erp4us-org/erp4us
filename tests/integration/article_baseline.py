@@ -45,8 +45,8 @@ def exchange(port, path, *, bearer=None, data=None, expected):
     headers = {"Accept": "application/json"}
     if bearer is not None:
         headers.update({
-            "Authorization": f"Bearer {bearer}", "X-Erp4us-Tenant": TENANT,
-            "X-Erp4us-Organization": ORGANIZATION,
+            "Authorization": f"Bearer {bearer}", "X-Nabs-Tenant": TENANT,
+            "X-Nabs-Organization": ORGANIZATION,
         })
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -152,7 +152,7 @@ def measure(project, trial, concurrency, writer, reader):
             "Count Articles and outbox entries", "exec", "-T", "mongo", "sh", "-ec",
             'exec mongosh --quiet --norc --username "$MONGO_INITDB_ROOT_USERNAME" '
             '--password "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin '
-            '"mongodb://mongo:27017/master_data?replicaSet=erp4us" --eval "$1"',
+            '"mongodb://mongo:27017/master_data?replicaSet=nabs" --eval "$1"',
             "article-baseline-counts", COUNTS,
         ))
 
@@ -235,15 +235,15 @@ def baseline(prebuilt_image, manifest_digest):
         },
         "samples": [],
     }
-    with TemporaryDirectory(prefix="erp4us-article-baseline-") as directory:
+    with TemporaryDirectory(prefix="nabs-article-baseline-") as directory:
         archive = Path(directory) / "source.tar"
         command("Archive committed benchmark sources", "git", "archive", "-o", str(archive), revision)
         command("Extract committed benchmark sources", "tar", "-xf", str(archive), "-C", directory)
         archive.unlink()
         env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("COMPOSE_", "ERP4US_", "DEV_"))}
+               if not key.startswith(("COMPOSE_", "NABS_", "DEV_"))}
         image = prebuilt_image or f"{project_name}-master-data"
-        env.update(ERP4US_PORT="0", ERP4US_MASTER_DATA_IMAGE=image)
+        env.update(NABS_PORT="0", NABS_MASTER_DATA_IMAGE=image)
         run = partial(command, cwd=directory, env=env)
         run("Create disposable Compose fixture", "sh", "scripts/init-dev.sh")
         run("Create disposable identity fixture", "python3", "tests/integration/identity_fixture.py")
