@@ -35,6 +35,11 @@ TEXTS = {
                                                         "Check the drive belts every 500 operating hours"],
         "catalog": "Catalogue of drives and gearboxes",
         "catalog_lines": ["Servo drives, geared motors and planetary gearboxes", "Selection by power and ratio"],
+        "instalment": "Instalment",
+        "customer_order": "Customer purchase order", "customer_order_lines": [
+            "Our order number {number}", "Please confirm the delivery date", "Synthetic demo document"],
+        "order_drawing": "Customer drawing", "order_drawing_lines": [
+            "Mounting position and connection points for {article}", "Synthetic demo drawing, not to scale"],
     },
     "de": {
         "bins": ("Regal A, Ebene 1", "Regal A, Ebene 2", "Regal A, Ebene 3", "Regal B, Ebene 1", "Regal B, Ebene 2",
@@ -55,6 +60,11 @@ TEXTS = {
         "catalog": "Katalog Antriebe und Getriebe",
         "catalog_lines": ["Servoantriebe, Getriebemotoren und Planetengetriebe",
                           "Auswahl nach Leistung und Übersetzung"],
+        "instalment": "Teilzahlung",
+        "customer_order": "Bestellung des Kunden", "customer_order_lines": [
+            "Unsere Bestellnummer {number}", "Bitte bestätigen Sie den Liefertermin", "Synthetisches Demo-Dokument"],
+        "order_drawing": "Kundenzeichnung", "order_drawing_lines": [
+            "Einbaulage und Anschlusspunkte für {article}", "Synthetische Demo-Zeichnung, nicht maßstäblich"],
     },
 }
 # Rising and falling purchase prices, relative to the article's price, for successive orders.
@@ -208,11 +218,11 @@ def plan(data, stock):
                 and a.get("preferred_supplier", {}).get("supplier") in suppliers]
 
     spares, parts = usable("spare_part"), usable("bought_in_part")
-    machines = [a["sku"] for a in data["articles"] if a["kind"] == "machine"][:8]
+    machines = [a["sku"] for a in data["articles"] if a["kind"] == "machine"][:10]
     services = [a["sku"] for a in data["articles"] if a["kind"] == "service"]
     # A customer in another EU country: delivered there, invoiced without German VAT.
     abroad = [code for code in customers[17:] if partners[code]["profile"]["address"]["country"] != "DE"]
-    if (len(spares) < 10 or len(parts) < 22 or len(machines) < 8 or len(customers) < 17 or not suppliers
+    if (len(spares) < 10 or len(parts) < 22 or len(machines) < 10 or len(customers) < 22 or not suppliers
             or not abroad):
         raise HistoryError("the profile has too few articles or partners for the demo history")
     machine_supplier = next((code for code in suppliers if partners[code]["category"] == "structural"),
@@ -269,6 +279,7 @@ class History:
         self.counts = {}
         self.profile, self.text = profile, TEXTS[language]
         self.received = []
+        self.customer_of = {}
 
     # -- helpers ---------------------------------------------------------------------------------
     def uuid(self, kind, key):
@@ -398,6 +409,8 @@ class History:
         self.count("goods_receipts")
         if quantities is None:
             self.received.append(order)
+        else:
+            self.count("goods_receipts_partial")
 
     def price_history(self, roles):
         """Four purchases of each article in turn, some prices rising and some falling. The last
@@ -439,7 +452,8 @@ class History:
                 continue
             order = self.issue(order, key)
             if state in ("confirmed", "partly_received"):
-                self.confirm(order, key, 12 if state == "confirmed" else 3)
+                # Due within two days: the warehouse sees the goods coming in its tasks.
+                self.confirm(order, key, 12 if state == "confirmed" else 2)
             elif state == "overdue":
                 self.confirm(order, key, -4)
             if state == "partly_received":
@@ -462,13 +476,17 @@ class History:
             _, current = self.sales.call("POST", f"{path}/{decision}", {"expected_revision": current["revision"]})
         return current
 
-    def order(self, key, customer, lines, delivery_days):
+    def order(self, key, customer, lines, delivery_days, confirm=True):
         quotation = self.quotation(key, customer, lines, decision="accept")
         order_id = self.uuid("order", key)
         path = f"/v1/sales/quotations/{quotation['id']}/conversion"
         self.sales.call("POST", path, {"command_id": self.uuid("conversion", key),
                                        "expected_revision": quotation["revision"], "order_id": order_id,
                                        "delivery_date": self.day(delivery_days)}, expect=(201,))
+        self.customer_of[key] = customer
+        if not confirm:
+            self.count("orders_unconfirmed")
+            return self.sales_order(order_id)
         _, order = self.sales.call("POST", f"/v1/sales/orders/{order_id}/confirmation",
                                    {"command_id": self.uuid("confirmation", key), "expected_revision": 1})
         self.count("sales_orders")
@@ -486,12 +504,14 @@ class History:
             return status == 200 and goods <= {part["sku"] for part in body["parts"]}
         eventually(known, f"stock reserved for order {order['id']}")
 
-    def buy_for(self, order, key):
+    def buy_for(self, order, key, issue=True):
         _, created = self.procurement.call("POST", f"/v1/procurement/sales-orders/{order['id']}/purchase-orders",
                                            {"command_id": self.uuid("order-purchase", key)}, expect=(201,))
         if created["unresolved"]:
             raise HistoryError(f"order {key}: no supplier for {created['unresolved']}")
         self.count("purchase_orders", len(created["purchase_orders"]))
+        if not issue:
+            return created["purchase_orders"]
         return [self.issue(draft, f"{key}-{index}") for index, draft in enumerate(created["purchase_orders"])]
 
     def shippable(self, order_id):
@@ -620,17 +640,42 @@ class History:
         invoice = self.invoice(created["partly-paid"], "partly-paid", [partly])
         self.pay(invoice, "partly-paid", cents(Decimal(invoice["total"]["amount"]) * Decimal("0.3")), 1,
                  f"{self.text['down_payment']} {invoice['invoice_number']}")
-        self.invoice(created["billed-in-part"], "billed-in-part", [first])
+        self.pay(invoice, "partly-paid-2", cents(Decimal(invoice["total"]["amount"]) * Decimal("0.2")), 0,
+                 f"{self.text['instalment']} {invoice['invoice_number']}")
+        # Different payment terms, so the open items fall due on different days: 7 days, and due at once.
+        self.invoice(created["billed-in-part"], "billed-in-part", [first], payment_days=7)
         # Delivered to another EU country: no German VAT on the invoice.
-        self.invoice(created["invoiced"], "invoiced", [abroad], percent="0")
+        self.invoice(created["invoiced"], "invoiced", [abroad], payment_days=0, percent="0")
         self.count("invoices_paid")
         self.count("invoices_partly_paid")
         self.count("invoices_open", 2)
+
+        created.update(self.open_work(roles))
 
         service = next(line for line in created["paid"]["lines"] if line["sku"] == srv[1])
         self.sales.call("POST", f"/v1/sales/orders/{created['paid']['id']}/service-lines/{service['id']}/done", {})
         self.retrofit(serial(1), sp[0])
         self.service(serial(2), sp[3], sp[4])
+        return created
+
+    def open_work(self, roles):
+        """Work still to do for the order board and the task lists: a quotation accepted but not yet
+        an order, an order not yet confirmed, an order whose purchase order is still a draft, and an
+        order whose two machines arrive in two deliveries, the first one received."""
+        m, sp, customers = roles["machines"], roles["order_spares"], roles["customers"]
+        self.quotation("to-convert", customers[18], [{"sku": m[1], "quantity": each(1)},
+                                                     {"sku": sp[2], "quantity": each(2)}], decision="accept")
+        self.count("quotations_to_convert")
+        created = {"unconfirmed": self.order("unconfirmed", customers[19],
+                                             [{"sku": m[6], "quantity": each(1)}], 45, confirm=False)}
+        for key, customer, sku, quantity, days in (("purchase-drafted", customers[20], m[9], 1, 50),
+                                                    ("partly-received", customers[21], m[8], 2, 20)):
+            created[key] = self.order(key, customer, [{"sku": sku, "quantity": each(quantity)}], days)
+            self.availability(created[key])
+        self.buy_for(created["purchase-drafted"], "purchase-drafted", issue=False)
+        bought = self.buy_for(created["partly-received"], "partly-received")[0]
+        self.confirm(bought, "partly-received", 1)
+        self.receive(bought, "partly-received", {m[8]: 1})
         return created
 
     def blocked(self, order, key):
@@ -749,7 +794,7 @@ class History:
         self.documents.call("POST", f"/v1/documents/uploads/{staged['upload_id']}/finalize", expect=(201,))
         self.count("documents")
 
-    def files(self, roles):
+    def files(self, roles, orders=None):
         """Drawings, a manual, data sheets, a catalogue and a supplier quotation in the company's language."""
         text = self.text
         for sku in roles["machines"][:3]:
@@ -772,6 +817,32 @@ class History:
         self.upload(f"quotation-{supplier}", f"{text['quotation']} {supplier}", f"{supplier}-quotation.pdf",
                     pdf(f"{text['quotation_title']} ({supplier})", text["quotation_lines"]),
                     [{"kind": "partner", "id": self.ids[supplier]}])
+        if orders:
+            self.order_files(orders)
+
+    def order_files(self, orders):
+        """The customers' own purchase orders, and their drawings for two machines, filed with the
+        sales orders, so the order files show the linked documents."""
+        text, partners = self.text, {p["code"]: p["name"] for p in self.data["partners"]}
+        for index, key in enumerate(("confirmed", "waiting", "at-risk", "partly-shipped", "unconfirmed",
+                                     "partly-received")):
+            order = orders[key]
+            name = partners[self.customer_of[key]]
+            number = f"{'B' if self.language == 'de' else 'PO'}-{48100 + index * 7}"
+            lines = [line.format(number=number) for line in text["customer_order_lines"]]
+            self.upload(f"customer-order-{key}", f"{text['customer_order']} {name}", f"{number}.pdf",
+                        pdf(f"{text['customer_order']} {name}", lines),
+                        [{"kind": "sales-order", "id": order["id"]}])
+            self.count("documents_linked_to_orders")
+        for key in ("confirmed", "at-risk"):
+            order = orders[key]
+            article = self.article(order["lines"][0]["sku"])
+            lines = [line.format(article=article["name"]) for line in text["order_drawing_lines"]]
+            name = partners[self.customer_of[key]]
+            self.upload(f"order-drawing-{key}", f"{text['order_drawing']} {name}", f"{article['sku']}-{key}.pdf",
+                        pdf(f"{text['order_drawing']} {article['sku']}", lines),
+                        [{"kind": "article", "id": article["id"]}, {"kind": "sales-order", "id": order["id"]}])
+            self.count("documents_linked_to_orders")
 
     # -- all -------------------------------------------------------------------------------------
     def marker(self):
@@ -821,7 +892,7 @@ class History:
         if self.documents is not None:
             # The files are an extra: a Documents problem leaves the rest of the demo standing.
             try:
-                self.files(roles)
+                self.files(roles, orders)
             except Exception as error:  # noqa: BLE001 - reported in the summary
                 self.counts["documents_error"] = str(error)[:300]
         self.counts["seconds"] = round(time.monotonic() - started, 1)

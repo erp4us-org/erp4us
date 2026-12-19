@@ -33,22 +33,36 @@ With Procurement as well (`demo_history.py`):
   reorder proposal is not empty; one stock count with a difference; one spare part in stock as v1.0 and
   v1.1; one machine released as v1.1.
 - **Quotations:** open (one with several lines and a price agreed by hand), two expiring within a week,
-  two lost, one draft, twelve accepted.
+  two lost, one draft, sixteen accepted, one of them not yet turned into an order.
 - **Sales orders**, twelve across the stages: just confirmed; waiting for an unconfirmed purchase; at risk
   (the supplier confirmed after the order's delivery date); waiting for an overdue purchase; blocked (a
   part without supplier); all goods received; partly shipped; shipped; invoiced in part; invoiced to
-  another EU country without VAT; invoiced and partly paid; invoiced and paid.
-- **Purchase orders:** draft, issued and unconfirmed, confirmed, overdue, partly received and received.
+  another EU country without VAT; invoiced and partly paid; invoiced and paid. Three more for open work:
+  one not yet confirmed, one whose purchase order is still a draft, and one whose two machines arrive in
+  two deliveries (the first received). The order board suggests each next step this allows: confirm,
+  order a part, send the drafted purchase order, ask the supplier to deliver earlier, chase an overdue
+  purchase order, wait for goods, ship, invoice, wait for payment.
+- **Purchase orders:** draft, issued and unconfirmed, confirmed, overdue, partly received (due within
+  two days, so the warehouse expects it) and received; goods receipts for orders' purchase orders,
+  complete and partial, show in the order files.
 - **Shipments:** delivery notes; machines with serial numbers PS-<year>-0001 to 0003 as delivered units.
   The first has a retrofit entry; the other two contain a numbered drive cabinet with a numbered drive
   inside, and the second has an inspection and a drive replacement.
-- **Invoices:** final and partial, 19 % and 0 % VAT; paid, partly paid and open, with payments; one export
-  run of the month's invoices.
+- **Invoices:** final and partial, 19 % and 0 % VAT; paid, partly paid (a down payment and an
+  instalment) and open, due on different days (payment terms of 30 and 7 days, and due at once); one
+  export run of the month's invoices.
 - **Supplier invoices:** six synthetic e-invoices (CII and UBL) for received purchase orders: matched, with
   a higher price (a deviation), approved, disputed, paid, and approved but overdue; one export run.
 - **Documents** (with `--documents-url`): drawings, an operating manual, data sheets, a catalogue of
-  drives and a supplier quotation as PDFs, in the company's language.
+  drives and a supplier quotation as PDFs, in the company's language; six customers' purchase orders and
+  two customer drawings linked to their sales orders, so the order files show them.
+- **Open work** for the task lists: sales (quotation to convert, order to confirm, orders at risk),
+  purchasing (blocked order, unconfirmed and overdue purchase orders, supplier invoices to check or pay)
+  and warehouse (goods expected within two days).
 
 The services stamp their own times, so records carry the day of the run; only dates the commands take
 (delivery dates, confirmations, payment dates, validity, the dates inside supplier e-invoices) lie in the
-past or future. Customer invoices cannot be back-dated, so none is overdue.
+past or future. Customer invoices and delivery dates cannot be back-dated, so no customer invoice is
+overdue and no order's delivery date has passed: the board's "remind of the invoice", "agree a new date"
+and "ship late" steps and overdue customer items need real time to pass. Received mail comes only through
+a mailbox (IMAP), so the seed has none.

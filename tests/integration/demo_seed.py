@@ -53,7 +53,8 @@ def check(profile, summary):
                        ("price_history_articles", 6), ("supplier_invoices", 6), ("export_runs", 2),
                        ("stock_corrections", 1), ("classes", 3), ("classified_articles", 12),
                        ("articles_by_unit", 5), ("lifecycle_changes", 2), ("bom_revisions", 10),
-                       ("versions_spare_parts_only", 1)):
+                       ("versions_spare_parts_only", 1), ("orders_unconfirmed", 1), ("quotations_to_convert", 1),
+                       ("goods_receipts_partial", 2)):
         assert history.get(key, 0) >= least, (profile, key, history)
     attention = read(PROCUREMENT, "/v1/procurement/order-purchase-orders/attention-today")
     assert attention["overdue"] >= 2 and attention["unconfirmed"] >= 2, attention
@@ -69,6 +70,13 @@ def check(profile, summary):
     assert sorted(item["status"] for item in invoices) == ["open", "open", "paid", "partly_paid"], invoices
     receivable = read(SALES, "/v1/sales/invoices/open-items")
     assert sorted(item["status"] for item in receivable["items"]) == ["open", "open", "partly_paid"], receivable
+    assert len({item["due_date"] for item in receivable["items"]}) == 3, "open items due on different days"
+    # The order board suggests a next step of each kind the data allows without back-dating.
+    board = read(SALES, "/v1/sales/board/sales-order")
+    steps = {(card.get("next_step") or {}).get("key", "").rsplit(".", 1)[-1] for card in board["items"]}
+    expected = {"confirm", "order-part", "issue-purchase-order", "expedite-purchase-order", "chase-purchase-order",
+                "await-goods", "ship", "invoice", "await-payment"}
+    assert expected <= steps, (profile, sorted(expected - steps), board.get("incomplete"))
     orders = history["orders"]
     states = {key: (read(SALES, f"/v1/sales/orders/{order}").get("fulfillment") or {}).get("status")
               for key, order in orders.items()}
