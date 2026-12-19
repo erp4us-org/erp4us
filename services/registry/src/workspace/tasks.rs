@@ -2,6 +2,7 @@
 //! item over; it stays visible to the area. Absent people's items are open in the area again.
 //! With one active person in an area, everything open there is simply theirs (#826).
 mod arrange;
+pub(super) mod notices;
 mod sources;
 mod store;
 #[cfg(test)]
@@ -28,6 +29,7 @@ use std::{
 use time::{Date, Month, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use store::Absent;
 pub(super) use store::Store;
 
 /// Take-overs and absences (Registry's database) and the company's users and roles.
@@ -70,7 +72,11 @@ struct Collected {
     /// Kinds whose list covered the whole company, with the ids open now.
     complete: Vec<&'static str>,
     open_ids: Vec<String>,
-    absent: BTreeMap<Uuid, Option<String>>,
+    absent: BTreeMap<Uuid, Absent>,
+    /// Every take-over of the company, also of absent people.
+    taken: BTreeMap<String, TakenOver>,
+    /// Blocked orders also told to sales (notifications only).
+    blocked_for_sales: Vec<erp4us_record_file::task::WorkItem>,
 }
 
 async fn company(tasks: &Tasks, scope: Scope) -> Result<Option<Company>, StatusCode> {
@@ -87,7 +93,11 @@ async fn company(tasks: &Tasks, scope: Scope) -> Result<Option<Company>, StatusC
     Ok(Some(Company { roles, members }))
 }
 
-async fn collect(workspace: &Workspace, headers: &HeaderMap) -> Result<Collected, StatusCode> {
+async fn collect(
+    workspace: &Workspace,
+    headers: &HeaderMap,
+    notices: bool,
+) -> Result<Collected, StatusCode> {
     let scope = crate::preferences::membership(&workspace.auth, headers)?;
     let bearer = bearer(headers)?;
     let now = now()?;
@@ -148,6 +158,21 @@ async fn collect(workspace: &Workspace, headers: &HeaderMap) -> Result<Collected
         }
     }
     let open_ids = open.iter().map(|open| open.item.id.clone()).collect();
+    let away: BTreeSet<Uuid> = absent.keys().copied().collect();
+    // A blocked order is purchasing's step; sales hears of it too.
+    let blocked_for_sales = if notices && may(workspace, headers, notices::SALES_ACT) {
+        open.iter()
+            .filter(|open| open.item.kind == sources::ORDER_BLOCKED.id)
+            .filter(|_| {
+                company.as_ref().is_none_or(|company| {
+                    arrange::in_area(company, "sales", notices::SALES_ACT, scope.actor, &away)
+                })
+            })
+            .map(|open| open.item.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Only the steps this person may do are their work.
     let mut acts: BTreeMap<&str, bool> = BTreeMap::new();
     open.retain(|open| {
@@ -158,7 +183,6 @@ async fn collect(workspace: &Workspace, headers: &HeaderMap) -> Result<Collected
     for (id, summary) in workspace.proposals.pending(scope) {
         open.push(sources::proposal(id, &summary, &now));
     }
-    let away: BTreeSet<Uuid> = absent.keys().copied().collect();
     let sections = arrange::arrange(scope.actor, company.as_ref(), open, &taken, &away);
     Ok(Collected {
         scope,
@@ -167,12 +191,14 @@ async fn collect(workspace: &Workspace, headers: &HeaderMap) -> Result<Collected
         complete,
         open_ids,
         absent,
+        taken,
+        blocked_for_sales,
     })
 }
 
-fn absence(absent: &BTreeMap<Uuid, Option<String>>, person: Uuid) -> Value {
+fn absence(absent: &BTreeMap<Uuid, Absent>, person: Uuid) -> Value {
     match absent.get(&person) {
-        Some(until) => json!({"absent": true, "until": until}),
+        Some(absent) => json!({"absent": true, "until": absent.until}),
         None => json!({"absent": false, "until": null}),
     }
 }
@@ -189,7 +215,7 @@ pub(super) async fn list(
     if request.uri().query().is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let collected = collect(&workspace, request.headers()).await?;
+    let collected = collect(&workspace, request.headers(), false).await?;
     let sections = &collected.sections;
     let shared = [&sections.mine, &sections.unowned, &sections.others]
         .iter()
@@ -239,7 +265,7 @@ pub(super) async fn take_over(
         .requests
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let mut collected = collect(&workspace, &headers).await?;
+    let mut collected = collect(&workspace, &headers, false).await?;
     let sections = &mut collected.sections;
     let Some(shown) = [
         &mut sections.mine,
@@ -474,7 +500,7 @@ pub(super) async fn absences(
     };
     let items: Vec<Value> = absent
         .iter()
-        .map(|(person, until)| json!({"user_id": person, "until": until}))
+        .map(|(person, absent)| json!({"user_id": person, "until": absent.until}))
         .collect();
     Ok(Json(json!({ "items": items })))
 }

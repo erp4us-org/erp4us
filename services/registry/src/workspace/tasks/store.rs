@@ -50,6 +50,12 @@ struct AbsenceRecord {
     at: String,
 }
 
+/// An absence: until (inclusive `YYYY-MM-DD`, `None`: until back) and since when it was set.
+pub(super) struct Absent {
+    pub(super) until: Option<String>,
+    pub(super) since: String,
+}
+
 /// A take-over as other owners read it (e.g. Sales for the board's assignee).
 #[derive(Serialize)]
 pub(super) struct Taken {
@@ -181,12 +187,12 @@ impl Store {
         Ok(())
     }
 
-    /// Who is absent today (`today` is `YYYY-MM-DD`), with their end date.
+    /// Who is absent today (`today` is `YYYY-MM-DD`), with their end date and since when.
     pub(super) async fn absent(
         &self,
         scope: Scope,
         today: &str,
-    ) -> Result<BTreeMap<Uuid, Option<String>>, Unavailable> {
+    ) -> Result<BTreeMap<Uuid, Absent>, Unavailable> {
         let cursor = bounded(self.absences.find(company(scope)).limit(10_000))
             .await
             .map_err(unavailable)?;
@@ -197,7 +203,13 @@ impl Store {
             .filter(|record| record.until.as_deref().is_none_or(|until| until >= today))
             .filter_map(|record| {
                 let person = record.key.get_str("actorId").ok()?.parse().ok()?;
-                Some((person, record.until))
+                Some((
+                    person,
+                    Absent {
+                        until: record.until,
+                        since: record.at,
+                    },
+                ))
             })
             .collect())
     }

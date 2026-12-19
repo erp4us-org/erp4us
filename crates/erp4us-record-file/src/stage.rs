@@ -53,6 +53,10 @@ pub struct RecordStage {
     /// The id of one of the board's stages.
     pub stage: String,
     pub severity: Health,
+    /// Since when (RFC 3339) the record has had this severity, where the owner keeps track;
+    /// absent when ok or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity_since: Option<String>,
     /// Why it is at risk or blocked, most severe first; empty when ok.
     #[serde(default)]
     pub reasons: Vec<Reason>,
@@ -181,6 +185,7 @@ mod tests {
             subtitle: None,
             stage: stage.into(),
             severity: Health::Ok,
+            severity_since: None,
             reasons: Vec::new(),
             due: None,
             assignee: None,

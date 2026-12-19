@@ -297,12 +297,12 @@ async fn main() -> io::Result<()> {
     if let Some(access) = &access {
         access.start().await?;
     }
-    let workspace = workspace::load(registry.auth.clone(), &database, access.clone())?;
+    let (workspace, notices) = workspace::load(registry.auth.clone(), &database, access.clone())?;
     let preferences = preferences::routes(registry.auth.clone(), &database);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
     let signal = ShutdownSignal::install()?;
-    let (notifications, worker) = notifications::load(registry.auth.clone(), database)?;
+    let (notifications, worker) = notifications::load(registry.auth.clone(), database, notices)?;
     tracing::info!(port, "Observer registry listening");
     let result = axum::serve(
         listener,

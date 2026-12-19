@@ -80,6 +80,17 @@ fn people(company: &Company, area: &str, act: &str, absent: &BTreeSet<Uuid>) -> 
     (all, present)
 }
 
+/// Whether `me` is one of the people of the area that does `act`.
+pub(super) fn in_area(
+    company: &Company,
+    area: &str,
+    act: &str,
+    me: Uuid,
+    absent: &BTreeSet<Uuid>,
+) -> bool {
+    people(company, area, act, absent).0.contains(&me)
+}
+
 /// Everyone of an area and those present.
 type People = (BTreeSet<Uuid>, BTreeSet<Uuid>);
 
