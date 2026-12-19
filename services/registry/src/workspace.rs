@@ -920,7 +920,7 @@ pub(super) fn load(
     auth: Auth,
     database: &mongodb::Database,
     access: Option<Arc<crate::access::Access>>,
-) -> io::Result<Router> {
+) -> io::Result<(Router, Option<Notices>)> {
     match config_path() {
         Some(path) => {
             let (config, file) = admin::ConfigFile::load(path)?;
@@ -930,7 +930,23 @@ pub(super) fn load(
             });
             router(auth, config, Some((file, database)), fixture, access)
         }
-        None => Ok(admin::router(auth, None, None)),
+        None => Ok((admin::router(auth, None, None), None)),
+    }
+}
+
+pub(crate) use tasks::notices::Notice;
+
+/// What the Workspace tells a person about their areas' work, for the inbox.
+#[derive(Clone)]
+pub(crate) struct Notices(Arc<Workspace>);
+
+impl Notices {
+    pub(crate) async fn derive(
+        &self,
+        headers: &axum::http::HeaderMap,
+        retention: time::Duration,
+    ) -> Result<Vec<Notice>, StatusCode> {
+        tasks::notices::derive(&self.0, headers, retention).await
     }
 }
 
@@ -955,7 +971,7 @@ fn router(
     runtime: Option<(admin::ConfigFile, &mongodb::Database)>,
     article_retrieval_fixture: Option<retrieval::Fixtures>,
     access: Option<Arc<crate::access::Access>>,
-) -> io::Result<Router> {
+) -> io::Result<(Router, Option<Notices>)> {
     let owners = Owners::new(
         config.master_data,
         config.inventory,
@@ -994,10 +1010,14 @@ fn router(
         proposals: proposal::Proposals::default(),
         memory: assistant::Memory::default(),
     };
-    Ok(goal_routes(state).merge(admin))
+    let state = Arc::new(state);
+    Ok((
+        goal_routes(state.clone()).merge(admin),
+        Some(Notices(state)),
+    ))
 }
 
-fn goal_routes(state: Workspace) -> Router {
+fn goal_routes(state: Arc<Workspace>) -> Router {
     Router::new()
         .route("/v1/workspace/goals", post(evaluate))
         .route("/v1/workspace/attention-today", get(attention::today))
@@ -1026,5 +1046,5 @@ fn goal_routes(state: Workspace) -> Router {
         )
         .route("/v1/admin/workspace-model-health", get(health))
         .layer(DefaultBodyLimit::max(2048))
-        .with_state(Arc::new(state))
+        .with_state(state)
 }

@@ -34,6 +34,7 @@
         "subtitle": { "type": "string" },
         "stage": { "description": "The id of one of the stages.", "type": "string" },
         "severity": { "$ref": "#/$defs/Severity" },
+        "severity_since": { "description": "Since when the record has had this severity, where the owner keeps track (Sales for orders); absent when ok or unknown.", "type": "string", "format": "date-time" },
         "reasons": { "description": "Most severe first; empty when ok.", "type": "array", "items": { "$ref": "#/$defs/Reason" } },
         "due": { "type": "string", "format": "date" },
         "assignee": {

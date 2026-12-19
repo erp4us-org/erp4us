@@ -40,7 +40,7 @@ async fn start(permissions: &[&str], writes: Arc<AtomicUsize>) -> super::Gateway
             Json(body)
         }));
     let addr = ([127, 0, 0, 1], 1).into();
-    let router = goal_routes(Workspace {
+    let router = goal_routes(Arc::new(Workspace {
         access: Some(access),
         local: assistant::Local::new(auth.clone(), None, None),
         auth,
@@ -51,7 +51,7 @@ async fn start(permissions: &[&str], writes: Arc<AtomicUsize>) -> super::Gateway
         proposals: Default::default(),
         memory: Default::default(),
         tasks: Default::default(),
-    });
+    }));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

@@ -12,12 +12,12 @@ use mongodb::{
     options::{CollectionOptions, IndexOptions, ReadConcern, WriteConcern},
 };
 use serde::{Deserialize, Serialize};
-use std::{future::IntoFuture, time::Duration};
+use std::{collections::BTreeMap, future::IntoFuture, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
 const STATE: &str = "workspace_shortage_personal_v1";
-const COUNT_LIMIT: usize = 1_000;
+pub(super) const COUNT_LIMIT: usize = 1_000;
 pub(super) const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone)]
@@ -73,6 +73,11 @@ impl Position {
         })
     }
 
+    /// Whether `key` comes after this position (newest first).
+    pub fn before(&self, key: &Key) -> bool {
+        (key.expires_at, key.id.as_str()) < (self.expires_at.timestamp_millis(), &*self.message_id)
+    }
+
     fn after(&self) -> Document {
         doc! { "$or": [
             { "expiresAt": { "$lt": self.expires_at } },
@@ -82,6 +87,34 @@ impl Position {
 
     fn encode(fact: &Fact) -> String {
         format!("{}:{}", fact.expires_at.timestamp_millis(), fact.message_id)
+    }
+}
+
+/// The inbox order of an entry: when it leaves the inbox, then its id (both descending).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Key {
+    expires_at: i64,
+    id: String,
+}
+
+impl Key {
+    pub fn new(expires_at: DateTime, id: Uuid) -> Self {
+        Self {
+            expires_at: expires_at.timestamp_millis(),
+            id: id.to_string(),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        format!("{}:{}", self.expires_at, self.id)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn expires(&self) -> DateTime {
+        DateTime::from_millis(self.expires_at)
     }
 }
 
@@ -200,6 +233,53 @@ impl Store {
         Ok(())
     }
 
+    /// Only the personal state, when the shortage projection is off.
+    pub async fn initialize_personal(&self) -> mongodb::error::Result<()> {
+        let ttl = IndexModel::builder()
+            .keys(doc! { "expiresAt": 1 })
+            .options(IndexOptions::builder().expire_after(Duration::ZERO).build())
+            .build();
+        db(self.personal.create_index(ttl)).await?;
+        Ok(())
+    }
+
+    /// The caller's state of derived entries that is not unread, by id.
+    pub async fn states(
+        &self,
+        scope: Scope,
+        keys: impl Iterator<Item = &Key>,
+    ) -> Result<BTreeMap<String, PersonalState>, StatusCode> {
+        let ids: Vec<Document> = keys
+            .map(|key| personal_key(scope, &key.id, key.expires()))
+            .collect();
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let rows: Vec<Document> = db(async {
+            self.personal
+                .find(doc! { "_id": { "$in": ids } })
+                .max_time(DEADLINE)
+                .await?
+                .try_collect()
+                .await
+        })
+        .await
+        .map_err(unavailable)?;
+        rows.into_iter()
+            .map(|row| {
+                let id = row
+                    .get_document("_id")
+                    .and_then(|key| key.get_str("messageId"))
+                    .map_err(|_| UNAVAILABLE)?
+                    .to_owned();
+                let state =
+                    PersonalState::try_from(row.get_i32("state").map_err(|_| UNAVAILABLE)?)?;
+                Ok((id, state))
+            })
+            .filter(|row| !matches!(row, Ok((_, PersonalState::Unread))))
+            .collect()
+    }
+
     /// True for a new alert or the same immutable bytes; false for conflicting identity.
     pub async fn persist(&self, scope: Scope, fact: &Fact) -> mongodb::error::Result<bool> {
         match db(self.events.insert_one(fact)).await {
@@ -273,20 +353,9 @@ impl Store {
         limit: u32,
         position: Option<Position>,
     ) -> Result<(Vec<Notification>, Option<String>), StatusCode> {
-        let mut filter = active(scope);
-        if let Some(position) = position {
-            filter.extend(position.after());
-        }
-        let mut pipeline = Self::query(scope, filter, limit + 1);
-        pipeline.push(doc! { "$project": { "_id": 0, "fact": "$$ROOT", "state": 1 } });
-        let mut rows = self.rows(pipeline).await?;
-        let more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let alerts: Vec<Alert> = rows
-            .into_iter()
-            .map(bson::from_document)
-            .collect::<Result<_, _>>()
-            .map_err(|_| UNAVAILABLE)?;
+        let mut alerts = self.alerts(scope, limit + 1, position.as_ref()).await?;
+        let more = alerts.len() > limit as usize;
+        alerts.truncate(limit as usize);
         let next = alerts
             .last()
             .filter(|_| more)
@@ -296,6 +365,46 @@ impl Store {
             .map(Alert::into_item)
             .collect::<Result<_, _>>()?;
         Ok((items, next))
+    }
+
+    /// Up to `limit + 1` shortages after `position`, with their order.
+    pub async fn keyed_page(
+        &self,
+        scope: Scope,
+        limit: u32,
+        position: Option<&Position>,
+    ) -> Result<Vec<(Key, Notification)>, StatusCode> {
+        self.alerts(scope, limit + 1, position)
+            .await?
+            .into_iter()
+            .map(|alert| {
+                let key = Key {
+                    expires_at: alert.fact.expires_at.timestamp_millis(),
+                    id: alert.fact.message_id.clone(),
+                };
+                Ok((key, alert.into_item()?))
+            })
+            .collect()
+    }
+
+    async fn alerts(
+        &self,
+        scope: Scope,
+        limit: u32,
+        position: Option<&Position>,
+    ) -> Result<Vec<Alert>, StatusCode> {
+        let mut filter = active(scope);
+        if let Some(position) = position {
+            filter.extend(position.after());
+        }
+        let mut pipeline = Self::query(scope, filter, limit);
+        pipeline.push(doc! { "$project": { "_id": 0, "fact": "$$ROOT", "state": 1 } });
+        self.rows(pipeline)
+            .await?
+            .into_iter()
+            .map(bson::from_document)
+            .collect::<Result<_, _>>()
+            .map_err(|_| UNAVAILABLE)
     }
 
     pub async fn count(&self, scope: Scope) -> Result<Count, StatusCode> {
@@ -324,10 +433,22 @@ impl Store {
             .await
             .map_err(unavailable)?
             .ok_or(StatusCode::NOT_FOUND)?;
-        let key = doc! { "_id": personal_key(scope, &fact.message_id, fact.expires_at) };
+        self.mark(scope, &fact.message_id, fact.expires_at, state)
+            .await
+    }
+
+    /// Advances the caller's state of one entry; it is forgotten when the entry expires.
+    pub async fn mark(
+        &self,
+        scope: Scope,
+        message_id: &str,
+        expires_at: DateTime,
+        state: Advance,
+    ) -> Result<(), StatusCode> {
+        let key = doc! { "_id": personal_key(scope, message_id, expires_at) };
         let change = doc! {
             "$max": { "state": state as i32 },
-            "$setOnInsert": { "expiresAt": fact.expires_at },
+            "$setOnInsert": { "expiresAt": expires_at },
         };
         match db(self
             .personal
@@ -345,5 +466,21 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cursor_continues_after_its_entry_newest_first() {
+        let id = |n| Uuid::from_u128(n);
+        let at = DateTime::from_millis(1_000);
+        let cursor = Position::parse(&Key::new(at, id(5)).encode()).unwrap();
+        assert!(cursor.before(&Key::new(at, id(4))));
+        assert!(cursor.before(&Key::new(DateTime::from_millis(999), id(9))));
+        assert!(!cursor.before(&Key::new(at, id(5))));
+        assert!(!cursor.before(&Key::new(DateTime::from_millis(1_001), id(1))));
     }
 }

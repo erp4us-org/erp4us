@@ -32,7 +32,7 @@ use erp4us_record_file::{
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
-use time::{Date, OffsetDateTime};
+use time::{Date, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::domain::{ShipmentStatus, Status, fulfillment, parse_date};
@@ -298,6 +298,7 @@ fn stage_of(
         subtitle: Some(offer.total_amount().to_string()),
         stage: RECEIVED.to_owned(),
         severity: Health::Ok,
+        severity_since: None,
         reasons: Vec::new(),
         due: due.clone(),
         assignee: None,
@@ -318,6 +319,10 @@ fn stage_of(
         .as_deref()
         .and_then(parse_date)
         .is_some_and(|due| due < today);
+    // When each reason began: the day after a passed date, else (parts nobody ordered, a
+    // supplier date after the delivery date) the order's confirmation.
+    let confirmed = current.confirmed_at().map(str::to_owned);
+    let mut starts: Vec<(Health, Option<String>)> = Vec::new();
     match status {
         ShipmentStatus::Shipped => {
             let billed = order.billed_shipments().len() >= order.shipments.len();
@@ -350,8 +355,10 @@ fn stage_of(
                     );
                     overdue.record = Some(saved.record());
                     card.reason(overdue);
+                    starts.push((Health::AtRisk, day_after(&item.due_date)));
                 }
             }
+            card.severity_since = since(&starts, card.severity);
             return Some(card);
         }
         ShipmentStatus::PartlyShipped => card.stage = SHIPMENT.to_owned(),
@@ -382,6 +389,7 @@ fn stage_of(
             format!("Delivery date {due} has passed"),
             &[("due_date", due)],
         ));
+        starts.push((Health::AtRisk, day_after(due)));
     }
     if status == ShipmentStatus::NotShipped
         && let Some(supply) = supply
@@ -397,10 +405,13 @@ fn stage_of(
                 format!("{missing} parts are neither in stock nor ordered"),
                 &[("parts", &missing)],
             ));
+            starts.push((Health::Blocked, confirmed.clone()));
         }
         for purchase in &supply.purchases {
             let number = purchase.record.number.clone().unwrap_or_default();
+            let mut start = None;
             let mut found = if purchase.overdue {
+                start = day_after(&purchase.due);
                 Some(reason(
                     Health::AtRisk,
                     "sales-order.reason.purchase-overdue",
@@ -411,6 +422,7 @@ fn stage_of(
                 None
             };
             if let Some(due) = due.as_deref().filter(|due| purchase.due.as_str() > *due) {
+                start = confirmed.clone();
                 found = Some(reason(
                     Health::AtRisk,
                     "sales-order.reason.supply-after-due",
@@ -428,10 +440,29 @@ fn stage_of(
             if let Some(mut found) = found {
                 found.record = Some(purchase.record.clone());
                 card.reason(found);
+                starts.push((Health::AtRisk, start));
             }
         }
     }
+    card.severity_since = since(&starts, card.severity);
     Some(card)
+}
+
+/// `YYYY-MM-DD` → the next day's start, when that date counts as passed.
+fn day_after(date: &str) -> Option<String> {
+    Some(format!("{}T00:00:00Z", parse_date(date)?.next_day()?))
+}
+
+/// Since when the card has its severity: the earliest start of a reason of that severity.
+/// Derived from the facts on every read; nothing is noted.
+fn since(starts: &[(Health, Option<String>)], severity: Health) -> Option<String> {
+    starts
+        .iter()
+        .filter(|(health, _)| *health == severity && severity != Health::Ok)
+        .filter_map(|(_, start)| OffsetDateTime::parse(start.as_deref()?, &Rfc3339).ok())
+        .min()?
+        .format(&Rfc3339)
+        .ok()
 }
 
 // --- Procurement --------------------------------------------------------------------------
@@ -961,6 +992,10 @@ mod tests {
         let late = derive(&confirmed("2026-12-10"), &[], Some(&on_time), today()).unwrap();
         assert_eq!(late.severity, Health::AtRisk);
         assert_eq!(late.reasons[0].title.key, "sales-order.reason.late");
+        // Since when: blocked since the confirmation, late since the day after the date.
+        assert_eq!(card.severity_since.as_deref(), Some("2026-12-02T10:00:00Z"));
+        assert_eq!(late.severity_since.as_deref(), Some("2026-12-11T00:00:00Z"));
+        assert_eq!(ready.severity_since, None);
     }
 
     fn next(card: &RecordStage) -> (&str, &BTreeMap<String, String>) {

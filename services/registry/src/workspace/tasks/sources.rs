@@ -409,7 +409,10 @@ pub(super) fn orders(board: &Value, now: &Now) -> Option<(Vec<Open>, bool)> {
                     "at_risk" => Severity::Warning,
                     _ => Severity::Info,
                 },
-                since: None,
+                // Since when it is blocked or at risk (Sales derives it from the facts).
+                since: (stage != "received")
+                    .then(|| text(card, "/severity_since"))
+                    .flatten(),
             }
             .open(now),
         );
@@ -605,7 +608,7 @@ async fn pages(
     Ok((items, false))
 }
 
-async fn read(
+pub(super) async fn read(
     owners: &Owners,
     owner: Owner,
     path: &str,
