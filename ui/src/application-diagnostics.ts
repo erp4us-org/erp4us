@@ -90,7 +90,7 @@ interface Report {
             </tbody>
           </table>
           <h3>{{ t()('jetstreamCounters') }}</h3>
-          <h4>ERP4US_BUSINESS_EVENTS_V1</h4>
+          <h4>NABS_BUSINESS_EVENTS_V1</h4>
           @if (latest.jetstream.stream; as stream) {
             <dl>
               <dt>{{ t()('jetstreamMessages') }}</dt>

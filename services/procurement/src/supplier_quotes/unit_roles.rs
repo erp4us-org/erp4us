@@ -1,6 +1,6 @@
 use super::{Failure, object, valid_unit};
 use crate::{Scope, material_plan::canonical_id};
-use erp4us_values::Decimal;
+use nabs_values::Decimal;
 use procurement::values::{is_multiple_of, times};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

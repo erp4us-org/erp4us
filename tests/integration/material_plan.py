@@ -15,7 +15,7 @@ MAKE = {"NM-1000": 10, "NM-1100": 10, "NM-1200": 10}
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run netting tests in a fresh disposable warehouse")
     wait_until_ready(INVENTORY)
     status, _, partners = request("/v1/partners?role=customer&after=BZ")
@@ -41,7 +41,7 @@ def main():
         assert plan()[0] == 404
     finally:
         manage("start", "manufacturing")
-    manufacturing = f"http://127.0.0.1:{os.getenv('ERP4US_MANUFACTURING_PORT', '8090')}"
+    manufacturing = f"http://127.0.0.1:{os.getenv('NABS_MANUFACTURING_PORT', '8090')}"
     wait_until_ready(manufacturing)
     with ThreadPoolExecutor(max_workers=2) as pool:
         replies = list(pool.map(lambda _: plan(create=True), range(2)))
@@ -99,7 +99,7 @@ def main():
         "_id.tenantId": "{TENANT}", "_id.organizationId": "{ORGANIZATION}", available: {{$lt: 0}}
     }}))""") == 0
     print("NovaMotion exact net material shortages, atomic replay, restart and denied scope passed")
-    if os.getenv("ERP4US_PROCUREMENT_E2E") == "1":
+    if os.getenv("NABS_PROCUREMENT_E2E") == "1":
         from procurement_handoff import exercise
         exercise(stored, BUY)
 

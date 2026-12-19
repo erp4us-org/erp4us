@@ -4,7 +4,7 @@ use crate::{
     domain::{CreateDraft, Draft, ShipmentTerms},
     store::Confirmation,
 };
-use erp4us_messaging::Envelope;
+use nabs_messaging::Envelope;
 use serde_json::json;
 
 const DISPATCHER: Scope = Scope {
@@ -66,7 +66,7 @@ fn atlas_draft(
         customer_id,
         sku: "NM-1000".into(),
         product_revision: "A".into(),
-        quantity: erp4us_values::Quantity::parse("10", "EA").unwrap(),
+        quantity: nabs_values::Quantity::parse("10", "EA").unwrap(),
         shipment_terms,
     };
     let address = json!({
@@ -175,7 +175,7 @@ fn dispatch_uses_only_the_explicit_term_frozen_with_the_exact_novamotion_line() 
         .decide(Some(&saved), terms, None, None),
         Err(Reject::ShipCompleteRequired)
     );
-    saved.input.as_mut().unwrap().quantity = erp4us_values::Quantity::parse("6", "EA").unwrap();
+    saved.input.as_mut().unwrap().quantity = nabs_values::Quantity::parse("6", "EA").unwrap();
     assert!(VerifiedShipComplete::from_confirmed(&saved).is_none());
     let mut other_customer =
         atlas_draft(creator, "CUS-BLUEPEAK", Some(ShipmentTerms::ShipComplete));
@@ -262,7 +262,7 @@ fn requires_the_committed_confirmation_to_match_the_saved_line() {
     let confirmation = order.confirmation.as_mut().unwrap();
     let mut event: Envelope<OrderConfirmed> =
         serde_json::from_str(&confirmation.envelope_json).unwrap();
-    event.payload.0.lines[0].quantity = erp4us_values::Quantity::parse("11", "EA").unwrap();
+    event.payload.0.lines[0].quantity = nabs_values::Quantity::parse("11", "EA").unwrap();
     confirmation.envelope_json = serde_json::to_string(&event).unwrap();
     assert_eq!(
         request.decide(Some(&order), Some(terms), None, None),

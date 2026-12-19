@@ -2,7 +2,7 @@ use crate::{
     AsyncClient, DirectoryFilter, Error, Method, Order, OrderNumber, OrderState, PartialOrder,
     PartialOrderState, Request, Scope, ValidationError, client::check_scope,
 };
-use erp4us_owner_http::{ExchangeError, NoStoreJsonError, ResponseWithMetadata, check_exchange};
+use nabs_owner_http::{ExchangeError, NoStoreJsonError, ResponseWithMetadata, check_exchange};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use uuid::Uuid;

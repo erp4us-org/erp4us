@@ -18,7 +18,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-unset ERP4US_WORKSPACE_INTENT_CONFIG
+unset NABS_WORKSPACE_INTENT_CONFIG
 python3 -B registry_image.py prepare "$work"
 cp registry_image.py identity_fixture.py "$work/driver/"
 "${compose[@]}" config --quiet
@@ -38,12 +38,12 @@ check_mode() {
 }
 check_mode absent
 for mode in deterministic model; do
-    export ERP4US_WORKSPACE_INTENT_CONFIG="/fixture/$mode.json"
+    export NABS_WORKSPACE_INTENT_CONFIG="/fixture/$mode.json"
     "${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout 20 registry
     check_mode "$mode"
 done
 
-if output=$(ERP4US_WORKSPACE_INTENT_CONFIG=/fixture/invalid.json \
+if output=$(NABS_WORKSPACE_INTENT_CONFIG=/fixture/invalid.json \
     "${compose[@]}" run --rm --no-deps registry 2>&1); then
     echo "Registry accepted a non-loopback owner socket" >&2
     exit 1

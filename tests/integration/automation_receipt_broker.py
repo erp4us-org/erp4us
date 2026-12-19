@@ -7,10 +7,10 @@ from identity_fixture import TENANT
 
 SUBJECT = f"v1.business.{TENANT}.inventory.event.purchase-receipt.posted.v1"
 DURABLE = "procurement-automation-receipts-v1"
-STREAM = "ERP4US_BUSINESS_EVENTS_V1"
+STREAM = "NABS_BUSINESS_EVENTS_V1"
 COMPLETION_SUBJECT = f"v1.business.{TENANT}.manufacturing.event.production-run.completion-recorded.v1"
 PRODUCTION_DURABLE = "inventory-production-v1"
-COMMAND_STREAM = "ERP4US_BUSINESS_COMMANDS_V1"
+COMMAND_STREAM = "NABS_BUSINESS_COMMANDS_V1"
 DISPATCH_COMMAND = f"v1.business.{TENANT}.inventory.command.dispatch.ship-complete.v1"
 DISPATCH_RESULT = f"v1.business.{TENANT}.inventory.event.dispatch.stock-posted.v1"
 DISPATCH_DURABLE = "inventory-dispatch-v1"

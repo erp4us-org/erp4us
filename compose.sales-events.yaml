@@ -1,16 +1,16 @@
 x-sales-shipments: &sales-shipments
-  image: ${COMPOSE_PROJECT_NAME:-erp4us}-sales
+  image: ${COMPOSE_PROJECT_NAME:-nabs}-sales
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
 
 services:
   sales-relay:
-    image: ${COMPOSE_PROJECT_NAME:-erp4us}-sales
+    image: ${COMPOSE_PROJECT_NAME:-nabs}-sales
     command: ["relay"]
     restart: on-failure
     environment:
-      SALES_MONGODB_URI: mongodb://sales_app:${DEV_SALES_MONGO_PASSWORD:?Generate a local Sales password}@mongo:27017/sales?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+      SALES_MONGODB_URI: mongodb://sales_app:${DEV_SALES_MONGO_PASSWORD:?Generate a local Sales password}@mongo:27017/sales?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
       NATS_URL: nats://nats:4222
       NATS_PASSWORD: ${DEV_NATS_SALES_RELAY_PASSWORD:?Generate a local Sales relay password}
     depends_on:
@@ -35,7 +35,7 @@ services:
     command: ["consume-shipments"]
     restart: on-failure
     environment:
-      SALES_MONGODB_URI: mongodb://sales_app:${DEV_SALES_MONGO_PASSWORD:?Generate a local Sales password}@mongo:27017/sales?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+      SALES_MONGODB_URI: mongodb://sales_app:${DEV_SALES_MONGO_PASSWORD:?Generate a local Sales password}@mongo:27017/sales?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
       NATS_URL: nats://nats:4222
       NATS_PASSWORD: ${DEV_NATS_SALES_INVENTORY_PASSWORD:?Generate a local Sales shipment consumer password}
     depends_on:

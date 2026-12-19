@@ -16,17 +16,17 @@ use axum::{
     routing::{get, post},
 };
 use domain::{Catalog, Demand, PlanError};
-use erp4us_identity::{Auth, Denial, Scope};
-use erp4us_owner_http::set_no_store_bearer_headers;
-use erp4us_service_runtime::{
+use mongodb::{
+    Collection, Database,
+    bson::{self, Document, doc},
+};
+use nabs_identity::{Auth, Denial, Scope};
+use nabs_owner_http::set_no_store_bearer_headers;
+use nabs_service_runtime::{
     config,
     lifecycle::{Lifecycle, ShutdownSignal},
     mongo::{self, Ping},
     telemetry,
-};
-use mongodb::{
-    Collection, Database,
-    bson::{self, Document, doc},
 };
 use serde::Deserialize;
 use std::{env, io, sync::Arc, time::Duration};
@@ -100,8 +100,8 @@ fn execution_setting(value: Result<&str, &env::VarError>) -> io::Result<bool> {
 }
 
 fn execution_mode() -> io::Result<(bool, bool)> {
-    let legacy = execution_setting(env::var("ERP4US_PREVIEW_EXECUTION").as_deref())?;
-    let automation = execution_setting(env::var("ERP4US_AUTOMATION_PRODUCTION_PROOF").as_deref())?;
+    let legacy = execution_setting(env::var("NABS_PREVIEW_EXECUTION").as_deref())?;
+    let automation = execution_setting(env::var("NABS_AUTOMATION_PRODUCTION_PROOF").as_deref())?;
     if legacy && automation {
         return Err(io::Error::other(
             "Manufacturing execution proof modes are mutually exclusive",
@@ -124,8 +124,8 @@ async fn serve(database: Database) -> io::Result<()> {
     #[cfg(not(feature = "preview-execution-proof"))]
     execution_mode()?;
     let auth = Auth::load(
-        &required("ERP4US_IDENTITY_POLICY")?,
-        &required("ERP4US_ISSUER_JWKS")?,
+        &required("NABS_IDENTITY_POLICY")?,
+        &required("NABS_ISSUER_JWKS")?,
     )?;
     #[cfg(feature = "preview-execution-proof")]
     let execution_routes = if let Some(scope) = execution_scope()? {
@@ -150,7 +150,7 @@ async fn serve(database: Database) -> io::Result<()> {
     let ping = Arc::new(Ping::new(database));
     let router = Router::new()
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-        .merge(erp4us_service_runtime::version::router("manufacturing"))
+        .merge(nabs_service_runtime::version::router("manufacturing"))
         .route(
             "/health/ready",
             get(move || async move { ready(&probe_lifecycle, &ping).await }),
@@ -184,18 +184,18 @@ async fn serve(database: Database) -> io::Result<()> {
     };
 
     // Keep hostname resolution and the existing fallback for non-Unicode values.
-    let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
+    let bind = env::var("NABS_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
     let signal = ShutdownSignal::install()?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     lifecycle.mark_started();
     tracing::info!("Manufacturing planning listening");
     if preview_diagnostic_codes() {
-        println!("erp4us-diagnostic-v1 manufacturing_listening");
+        println!("nabs-diagnostic-v1 manufacturing_listening");
     }
     axum::serve(
         listener,
         router.layer(axum::middleware::map_response(
-            erp4us_owner_http::problem::fill_empty_errors,
+            nabs_owner_http::problem::fill_empty_errors,
         )),
     )
     .with_graceful_shutdown(async move {
@@ -218,8 +218,8 @@ async fn ready(lifecycle: &Lifecycle, ping: &Ping) -> StatusCode {
 }
 
 async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
-    let tenant = seed_scope("ERP4US_SEED_TENANT")?;
-    let organization = seed_scope("ERP4US_SEED_ORGANIZATION")?;
+    let tenant = seed_scope("NABS_SEED_TENANT")?;
+    let organization = seed_scope("NABS_SEED_ORGANIZATION")?;
     let catalog: Catalog =
         serde_json::from_str(include_str!("novamotion.json")).map_err(io::Error::other)?;
     catalog
@@ -252,7 +252,7 @@ fn required(key: &'static str) -> io::Result<String> {
 }
 
 fn preview_diagnostic_codes() -> bool {
-    env::var("ERP4US_PREVIEW_DIAGNOSTIC_CODES").as_deref() == Ok("1")
+    env::var("NABS_PREVIEW_DIAGNOSTIC_CODES").as_deref() == Ok("1")
 }
 
 fn storage_failure(_: mongodb::error::Error) -> io::Error {
@@ -274,7 +274,7 @@ async fn load_record(app: &App, scope: Scope) -> Result<Option<Record>, StatusCo
         .await
         .map_err(|_| {
             if preview_diagnostic_codes() {
-                eprintln!("erp4us-diagnostic-v1 plan_read_unavailable");
+                eprintln!("nabs-diagnostic-v1 plan_read_unavailable");
             }
             StatusCode::SERVICE_UNAVAILABLE
         })

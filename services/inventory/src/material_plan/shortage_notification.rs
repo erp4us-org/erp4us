@@ -5,19 +5,19 @@ use super::{
     key, legacy_record, plans,
 };
 use crate::preview;
-use erp4us_identity::Scope;
-use erp4us_messaging::{ConnectOptions, Connection, Envelope, JetStream, Version};
-use erp4us_notifications::{
-    Binding, Category, Channel, Correlation, Details, EntityRef, Notification, Parameter,
-    ParameterValue, Producer, Severity,
-};
-use erp4us_service_runtime::config::{self, ConfigError};
 use mongodb::{
     ClientSession, Database, IndexModel,
     bson::{self, DateTime, Document, doc},
     error::{Error, Result},
     options::{IndexOptions, ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
+use nabs_messaging::{ConnectOptions, Connection, Envelope, JetStream, Version};
+use nabs_notifications::{
+    Binding, Category, Channel, Correlation, Details, EntityRef, Notification, Parameter,
+    ParameterValue, Producer, Severity,
+};
+use nabs_service_runtime::config::{self, ConfigError};
 use std::{io, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::timeout;
@@ -222,7 +222,7 @@ mod tests {
     use crate::{
         consumer::ConfirmedOrder, material_plan::Demand, netting, receipt_transport_fixture,
     };
-    use erp4us_messaging::stream;
+    use nabs_messaging::stream;
     use serde_json::json;
 
     async fn freeze_shortage(
@@ -337,10 +337,10 @@ mod tests {
         assert!(event.payload.details().parameters[0].value == ParameterValue::Count(1));
         assert!(matches!(
             foreign_binding.publish(&jetstream, &event).await,
-            Err(erp4us_notifications::Error::ScopeDenied)
+            Err(nabs_notifications::Error::ScopeDenied)
         ));
 
-        const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+        const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
         let stream = ops
             .create_stream(stream::Config {
                 name: STREAM.into(),

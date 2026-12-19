@@ -6,7 +6,7 @@ use super::{
 };
 use crate::workspace::{Grants, owner::Owner};
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_values::{Quantity, UnitPrice};
+use nabs_values::{Quantity, UnitPrice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::Date;

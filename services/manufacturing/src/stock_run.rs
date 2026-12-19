@@ -12,13 +12,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, Database,
     bson::{Document, doc},
     error::{ErrorKind, WriteFailure},
     options::{CollectionOptions, ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

@@ -364,8 +364,8 @@ async fn today(gateway: &Gateway, path: &str, tenant: Uuid, organization: Uuid) 
         path,
         &[
             ("authorization", BEARER),
-            ("x-erp4us-tenant", &tenant.to_string()),
-            ("x-erp4us-organization", &organization.to_string()),
+            ("x-nabs-tenant", &tenant.to_string()),
+            ("x-nabs-organization", &organization.to_string()),
         ],
     )
     .await
@@ -406,9 +406,9 @@ async fn attention_today_uses_one_scoped_owner_read_for_each_entry_point() {
         assert_eq!(read.method, "GET");
         assert_eq!(read.path, COUNTS);
         assert_eq!(read.headers["authorization"], BEARER);
-        assert_eq!(read.headers["x-erp4us-tenant"], TENANT.to_string());
+        assert_eq!(read.headers["x-nabs-tenant"], TENANT.to_string());
         assert_eq!(
-            read.headers["x-erp4us-organization"],
+            read.headers["x-nabs-organization"],
             ORGANIZATION.to_string()
         );
     }
@@ -683,7 +683,7 @@ async fn my_tasks_come_from_the_owners_lists_with_the_callers_token() {
     assert_eq!(body["incomplete"], json!([]));
     for read in source.requests() {
         assert_eq!(read.headers["authorization"], BEARER);
-        assert_eq!(read.headers["x-erp4us-tenant"], TENANT.to_string());
+        assert_eq!(read.headers["x-nabs-tenant"], TENANT.to_string());
     }
     // Nothing to take over alone; without a store taking over is unavailable.
     let id = item["id"].as_str().unwrap();
@@ -693,8 +693,8 @@ async fn my_tasks_come_from_the_owners_lists_with_the_callers_token() {
         &format!("/v1/workspace/tasks/{id}/take-over"),
         &[
             ("authorization", BEARER),
-            ("x-erp4us-tenant", &TENANT.to_string()),
-            ("x-erp4us-organization", &ORGANIZATION.to_string()),
+            ("x-nabs-tenant", &TENANT.to_string()),
+            ("x-nabs-organization", &ORGANIZATION.to_string()),
         ],
         None,
     )

@@ -3,8 +3,8 @@ use crate::{
     drafts::{Draft, Status},
     material_plan::{BuyRow, canonical_id, required_revision, revision, sku},
 };
-use erp4us_values::Money;
 use mongodb::bson::DateTime;
+use nabs_values::Money;
 use procurement::values;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
@@ -31,7 +31,7 @@ pub(super) struct Eur(Money);
 
 impl Eur {
     pub(super) fn zero() -> Result<Self, Failure> {
-        Money::zero(erp4us_values::Currency::EUR)
+        Money::zero(nabs_values::Currency::EUR)
             .map(Self)
             .map_err(|_| Failure::Invalid)
     }

@@ -1,11 +1,11 @@
 //! Exact values (ADR 0009) as Procurement uses them.
 //!
-//! Quantities, prices and amounts are `erp4us-values` types. The unit that whole-piece lines
+//! Quantities, prices and amounts are `nabs-values` types. The unit that whole-piece lines
 //! are counted in is configuration ([`COUNT_UNIT_VAR`], default `EA`), not a literal. The v1
 //! wire still carries counts as `unit` plus `pieces` text; [`whole_count`] is the one reader
 //! of that text.
 
-use erp4us_values::{
+use nabs_values::{
     Currency, Decimal, Money, Quantity, Rounding, UnitCode, UnitPrice, ValueContext, ValueError,
     line_net,
 };

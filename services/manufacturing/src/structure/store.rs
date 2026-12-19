@@ -4,13 +4,13 @@ use super::{
     model::{BomDoc, Key, Source, Status},
 };
 use crate::Record;
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, IndexModel,
     bson::{Bson, Document, doc},
     error::{Error, ErrorKind, Result, WriteFailure},
     options::IndexOptions,
 };
+use nabs_identity::Scope;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,

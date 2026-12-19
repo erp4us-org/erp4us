@@ -16,8 +16,8 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
 };
-use erp4us_identity::Scope;
 use mongodb::bson::DateTime;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

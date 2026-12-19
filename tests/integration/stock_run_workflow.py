@@ -76,8 +76,8 @@ def inventory_settings(uri, policy):
     binary = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/inventory"
     return binary.resolve(), {
         "PATH": os.environ["PATH"], "INVENTORY_MONGO_URI": uri,
-        "ERP4US_IDENTITY_POLICY": str(policy),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "NABS_IDENTITY_POLICY": str(policy),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
     }
 
 

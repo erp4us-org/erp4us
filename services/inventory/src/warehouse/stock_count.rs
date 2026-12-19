@@ -3,7 +3,6 @@
 use super::{Layout, Reject, journal, stock, store};
 use crate::values::count_unit;
 use crate::{netting::Item, stock_admission};
-use erp4us_identity::Scope;
 use futures_util::{FutureExt, TryStreamExt};
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
@@ -11,6 +10,7 @@ use mongodb::{
     error::{Error, Result},
     options::{Hint, IndexOptions},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

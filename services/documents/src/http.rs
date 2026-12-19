@@ -8,8 +8,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use erp4us_identity::{Auth, Denial, Scope};
-use erp4us_owner_http::set_no_store_bearer_headers;
+use nabs_identity::{Auth, Denial, Scope};
+use nabs_owner_http::set_no_store_bearer_headers;
 use serde::de::DeserializeOwned;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -37,7 +37,7 @@ pub(crate) struct App {
 }
 
 pub(crate) fn problem(status: StatusCode, detail: &'static str) -> Response {
-    erp4us_owner_http::problem::Problem::new(status)
+    nabs_owner_http::problem::Problem::new(status)
         .with_detail(detail)
         .into_response()
 }
@@ -344,7 +344,7 @@ pub(crate) fn router(app: App) -> Router {
             get(d::audit_history).route_layer(guard("documents.audit.read")),
         )
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-        .merge(erp4us_service_runtime::version::router("documents"))
+        .merge(nabs_service_runtime::version::router("documents"))
         .route("/health/ready", get(ready))
         .layer(DefaultBodyLimit::max(JSON_LIMIT))
         .with_state(app)

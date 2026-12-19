@@ -25,14 +25,14 @@ use crate::{
     mail_match::{MailReference, Priority},
     model::rfc3339,
 };
-use erp4us_model_adapter::v1::{
-    CallBudget, FallbackReason, ModelAdapter, ModelError, ModelOutcome, ModelOutput, ModelRequest,
-    OpenAiProvider, TrustedHttps,
-};
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection,
     bson::{self, DateTime, Document, doc},
+};
+use nabs_model_adapter::v1::{
+    CallBudget, FallbackReason, ModelAdapter, ModelError, ModelOutcome, ModelOutput, ModelRequest,
+    OpenAiProvider, TrustedHttps,
 };
 use serde::{Deserialize, Serialize};
 use std::{

@@ -57,9 +57,9 @@ def manufacturing(mongo_uri, master_port, directory, log="manufacturing.log", *,
     env = {
         "PATH": os.environ["PATH"], "MANUFACTURING_MONGODB_URI": mongo_uri,
         "MANUFACTURING_MASTER_DATA_ADDR": f"127.0.0.1:{master_port}",
-        "ERP4US_IDENTITY_POLICY": str(Path(directory) / "manufacturing-policy.json"),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
-        "ERP4US_BIND": f"127.0.0.1:{port}",
+        "NABS_IDENTITY_POLICY": str(Path(directory) / "manufacturing-policy.json"),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "NABS_BIND": f"127.0.0.1:{port}",
     }
     output = Path(directory) / log
     with output.open("wb") as sink, subprocess.Popen([str(BINARY)], env=env, stdout=sink, stderr=sink) as proc:
@@ -88,7 +88,7 @@ def startup_errors():
         ({}, "MANUFACTURING_MONGODB_URI is required"),
         ({"MANUFACTURING_MONGODB_URI": "bad://synthetic-uri-marker@localhost"},
          "invalid MongoDB client configuration"),
-        ({"MANUFACTURING_MONGODB_URI": "mongodb://127.0.0.1:1"}, "ERP4US_IDENTITY_POLICY is required"),
+        ({"MANUFACTURING_MONGODB_URI": "mongodb://127.0.0.1:1"}, "NABS_IDENTITY_POLICY is required"),
     )
     for settings, expected in cases:
         failed = subprocess.run([str(BINARY)], env={"PATH": os.environ["PATH"], **settings},

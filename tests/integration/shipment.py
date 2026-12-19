@@ -53,8 +53,8 @@ def sales_order(order_id, status_wanted, shipments):
 
 
 def delivery_note(order_id, shipment_id, subject=SHIPPER):
-    headers = {"Authorization": f"Bearer {token(subject=subject)}", "X-Erp4us-Tenant": TENANT,
-               "X-Erp4us-Organization": ORGANIZATION}
+    headers = {"Authorization": f"Bearer {token(subject=subject)}", "X-Nabs-Tenant": TENANT,
+               "X-Nabs-Organization": ORGANIZATION}
     req = Request(f"{SALES}{ORDERS}/{order_id}/shipments/{shipment_id}/delivery-note", headers=headers)
     try:
         response = urlopen(req, timeout=7)
@@ -65,7 +65,7 @@ def delivery_note(order_id, shipment_id, subject=SHIPPER):
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run shipments against a fresh, explicitly named test stack")
     for origin in (PROCUREMENT, INVENTORY, SALES):
         wait_until_ready(origin)

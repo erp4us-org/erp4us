@@ -79,7 +79,7 @@ def select(source, output):
             promotion.unpack(archive, artifact["digest"],
                              {*candidate.EVIDENCE_FILES, candidate.RECEIPT}, role_dir)
             image = candidate.verify_role(role_dir, ROLE, build_source)
-            tag = f"erp4us-ci-{ROLE}:latest"
+            tag = f"nabs-ci-{ROLE}:latest"
             subprocess.run(["docker", "image", "load", "--input", role_dir / candidate.ARCHIVE],
                            check=True)
             loaded = subprocess.check_output(

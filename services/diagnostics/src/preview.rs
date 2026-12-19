@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+use nabs_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use ring::{hmac, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 pub(super) const RUNTIME_READ: &str = "platform.runtime.read";
 pub(super) const LOGS_READ: &str = "platform.logs.read";
-const ARTIFACT_PATH: &str = "/run/erp4us/diagnostics/observation-v1.json";
+const ARTIFACT_PATH: &str = "/run/nabs/diagnostics/observation-v1.json";
 const ARTIFACT_BYTES: u64 = 5 * 1024 * 1024;
 pub(super) const FRESH_MS: u64 = 30_000;
 pub(super) const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
@@ -44,7 +44,7 @@ impl Source {
     pub(super) fn at_path(project: String, path: PathBuf) -> io::Result<Self> {
         if project.is_empty()
             || project.len() > 63
-            || matches!(project.as_str(), "erp4us" | "erp4us-preview")
+            || matches!(project.as_str(), "nabs" | "nabs-preview")
             || !project.bytes().enumerate().all(|(index, byte)| {
                 byte.is_ascii_lowercase()
                     || byte.is_ascii_digit()
@@ -532,7 +532,7 @@ mod tests {
     use serde_json::json;
     use uuid::uuid;
 
-    const PROJECT: &str = "erp4us-diagnostics-test";
+    const PROJECT: &str = "nabs-diagnostics-test";
     const ACTOR: Uuid = uuid!("7ca82604-3f79-4718-bf3d-d6f5f2eb65a4");
     const GENERATION: Uuid = uuid!("9d091fa2-a7f0-4044-b4f3-a56469b6b148");
     const NOW: u64 = 1_800_000_000_000;

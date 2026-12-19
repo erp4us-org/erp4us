@@ -14,8 +14,8 @@ from sales_drafts import ORDERS, ORIGIN as SALES, post
 from smoke import is_problem, mongo_eval, request, wait_until_ready
 
 
-PROCUREMENT = f"http://127.0.0.1:{os.getenv('ERP4US_PROCUREMENT_PORT', '8094')}"
-INVENTORY = f"http://127.0.0.1:{os.getenv('ERP4US_INVENTORY_PORT', '8093')}"
+PROCUREMENT = f"http://127.0.0.1:{os.getenv('NABS_PROCUREMENT_PORT', '8094')}"
+INVENTORY = f"http://127.0.0.1:{os.getenv('NABS_INVENTORY_PORT', '8093')}"
 COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.delivery.yaml",
            "-f", "compose.manufacturing.yaml", "-f", "compose.sales.yaml", "-f", "compose.sales-events.yaml",
            "-f", "compose.inventory.yaml", "-f", "compose.procurement.yaml"]
@@ -33,7 +33,7 @@ def printed(path, subject=BUYER):
     """The printed purchase order: status, content type and bytes."""
     req = Request(PROCUREMENT + path + "/pdf", headers={
         "Authorization": f"Bearer {token(subject=subject)}",
-        "X-Erp4us-Tenant": TENANT, "X-Erp4us-Organization": ORGANIZATION})
+        "X-Nabs-Tenant": TENANT, "X-Nabs-Organization": ORGANIZATION})
     try:
         response = urlopen(req, timeout=7)
     except HTTPError as exc:
@@ -127,7 +127,7 @@ def dated(body, today):
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run order purchasing against a fresh, explicitly named test stack")
     for origin in (PROCUREMENT, INVENTORY):
         wait_until_ready(origin)

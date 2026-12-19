@@ -318,7 +318,7 @@ pub(super) fn sku(value: &str) -> Option<String> {
     if !value.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
         return None;
     }
-    erp4us_article_code::normalize(value)
+    nabs_article_code::normalize(value)
 }
 
 fn name(value: &str) -> Option<String> {

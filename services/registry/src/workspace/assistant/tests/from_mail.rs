@@ -138,8 +138,8 @@ async fn confirming_an_order_from_a_mail_ties_the_mail_to_the_order() {
         proposal["confirm"].as_str().unwrap(),
         &[
             ("authorization", BEARER),
-            ("x-erp4us-tenant", &tenant),
-            ("x-erp4us-organization", &organization),
+            ("x-nabs-tenant", &tenant),
+            ("x-nabs-organization", &organization),
         ],
         None,
     )

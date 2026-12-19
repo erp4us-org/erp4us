@@ -9,7 +9,7 @@ proof_names=$(python3 scripts/quality/service_catalog.py proof-names)
 [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
 check_image() {
     local service=$1 image
-    image="erp4us-ci-$service:latest"
+    image="nabs-ci-$service:latest"
     if [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") != linux/amd64 ]]; then
         echo "Unexpected platform for $image" >&2
         return 1
@@ -29,11 +29,11 @@ case "$#:${1:-}" in
         fi
         check_image "$service"
         mkdir -p -- "$dir"
-        docker image inspect --format '{{json .Config}}' "erp4us-ci-$service:latest" > "$dir/config.json"
-        docker image inspect --format '{{json .RootFS.Layers}}' "erp4us-ci-$service:latest" > "$dir/layers.json"
+        docker image inspect --format '{{json .Config}}' "nabs-ci-$service:latest" > "$dir/config.json"
+        docker image inspect --format '{{json .RootFS.Layers}}' "nabs-ci-$service:latest" > "$dir/layers.json"
         printf '%s\n' "$GITHUB_SHA" > "$dir/source-commit.txt"
         printf '%s\n' "$GITHUB_RUN_ATTEMPT" > "$dir/run-attempt.txt"
-        docker image save --platform linux/amd64 "erp4us-ci-$service:latest" | gzip -1 > "$dir/image.tar.gz"
+        docker image save --platform linux/amd64 "nabs-ci-$service:latest" | gzip -1 > "$dir/image.tar.gz"
         (cd -- "$dir" && sha256sum image.tar.gz > SHA256SUMS)
         ;;
     3:load)
@@ -46,7 +46,7 @@ case "$#:${1:-}" in
         esac
         for service in "${services[@]}"; do
             dir="$root/$prefix-$service-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
-            image="erp4us-ci-$service:latest"
+            image="nabs-ci-$service:latest"
             if [[ "$prefix" == compose-image && "$service" == diagnostics ]]; then
                 python3 scripts/quality/runtime-candidate.py verify-compose "$dir" "$service"
                 docker image load --input "$dir/image.oci.tar"

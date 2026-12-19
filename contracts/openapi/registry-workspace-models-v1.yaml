@@ -147,12 +147,12 @@ components:
   parameters:
     Tenant:
       in: header
-      name: x-erp4us-tenant
+      name: x-nabs-tenant
       required: true
       schema: { type: string, format: uuid }
     Organization:
       in: header
-      name: x-erp4us-organization
+      name: x-nabs-organization
       required: true
       schema: { type: string, format: uuid }
   schemas:

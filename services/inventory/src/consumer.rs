@@ -2,20 +2,20 @@ use crate::order_receipt::ArticleVersion;
 use crate::preview::{self, Rule, Warehouse, Warehouses};
 use crate::sales_order;
 use crate::values::{CountUnit, counted, whole_count};
-use erp4us_messaging::{
+use futures_util::StreamExt;
+use mongodb::bson::{DateTime, doc};
+use nabs_messaging::{
     AckKind, ConnectOptions, Connection, Contract, Delivery, Envelope, Error, HeaderMap, Kind,
     Layer, Route, Subject, consumer, stream,
 };
-use erp4us_values::Quantity;
-use futures_util::StreamExt;
-use mongodb::bson::{DateTime, doc};
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use uuid::Uuid;
 
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
 const DURABLE: &str = "inventory-sales-v1";
-const SALES: &str = "erp4us.sales";
+const SALES: &str = "nabs.sales";
 const ACK_WAIT: Duration = Duration::from_secs(30);
 const RETRY: [u64; 4] = [1, 2, 4, 8];
 
@@ -55,7 +55,7 @@ impl Contract for ConfirmedOrder {
         if self.order_id.is_nil()
             || self.line_id.is_nil()
             || self.revision != 2
-            || !erp4us_article_code::is_valid(&self.sku)
+            || !nabs_article_code::is_valid(&self.sku)
             || !(1..=32).contains(&self.product_revision.len())
             || !self
                 .product_revision
@@ -138,7 +138,7 @@ fn valid_lines(lines: &[OrderLine]) -> bool {
 }
 
 fn valid_item(sku: &str, revision: Option<&str>) -> bool {
-    erp4us_article_code::is_valid(sku)
+    nabs_article_code::is_valid(sku)
         && revision.is_none_or(|revision| {
             (1..=32).contains(&revision.len())
                 && revision

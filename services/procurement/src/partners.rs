@@ -4,8 +4,8 @@ use crate::{
     terms::Supplier,
 };
 use axum::http::HeaderValue;
-use erp4us_partner_catalog::{Role, partner_path};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use nabs_partner_catalog::{Role, partner_path};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use tokio::time::timeout;

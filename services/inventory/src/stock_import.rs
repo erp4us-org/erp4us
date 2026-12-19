@@ -22,12 +22,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use erp4us_owner_http::problem::Problem;
-use erp4us_spreadsheet::{self as table, Unreadable};
 use mongodb::{
     Collection, Database,
     bson::{self, DateTime, doc},
 };
+use nabs_owner_http::problem::Problem;
+use nabs_spreadsheet::{self as table, Unreadable};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
@@ -283,7 +283,7 @@ fn imports(db: &Database) -> Collection<Import> {
     db.collection("stock_imports")
 }
 
-fn key(scope: erp4us_identity::Scope, import_id: Uuid) -> Result<bson::Bson, StatusCode> {
+fn key(scope: nabs_identity::Scope, import_id: Uuid) -> Result<bson::Bson, StatusCode> {
     bson::to_bson(&ImportKey {
         tenant_id: scope.tenant,
         organization_id: scope.organization,
@@ -352,7 +352,7 @@ fn request(row: &Row) -> Result<(Request, bool), Vec<String>> {
     let sku = cell("sku").unwrap_or_default();
     if sku.is_empty() {
         errors.push("The SKU is missing".to_owned());
-    } else if !erp4us_article_code::is_valid(sku) {
+    } else if !nabs_article_code::is_valid(sku) {
         errors.push(format!("{sku} is not a valid SKU"));
     }
     let revision = cell("product_revision");
@@ -545,7 +545,7 @@ async fn bounded<T>(
 async fn warehouse(
     state: &Inventory,
     warehouses: Warehouses,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
 ) -> Result<Warehouse, StatusCode> {
     bounded(warehouses.of(&state.db, scope.tenant, scope.organization))
         .await?

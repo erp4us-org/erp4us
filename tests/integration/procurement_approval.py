@@ -13,7 +13,7 @@ from smoke import request, wait_until_ready
 def exercise(proposal, terms):
     base = f"/v1/procurement/proposals/by-plan/{proposal['plan_id']}"
     path = f"{base}/approval"
-    check_issuance = os.getenv("ERP4US_PURCHASE_ISSUANCE_E2E") == "1"
+    check_issuance = os.getenv("NABS_PURCHASE_ISSUANCE_E2E") == "1"
     department = token(subject="synthetic-department-approver")
     budget = token(subject="synthetic-budget-approver")
 

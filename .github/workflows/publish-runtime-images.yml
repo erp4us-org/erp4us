@@ -1,6 +1,6 @@
 name: Publish runtime images
 # Build every backend runtime image from one commit, push it to GHCR tagged with that
-# commit SHA and record the digests in images.json / images.lock for erp4us-platform.
+# commit SHA and record the digests in images.json / images.lock for platform.
 on:
   push:
     branches: [main]
@@ -17,11 +17,11 @@ concurrency:
 
 env:
   CACHE_NAMESPACE: v1
-  REPOSITORY_PREFIX: ghcr.io/erp4us-org/erp4us-runtime-
+  REPOSITORY_PREFIX: ghcr.io/notbs-org/runtime-
 
 jobs:
   services:
-    if: github.repository == 'erp4us-org/erp4us'
+    if: github.repository == 'notbs-org/core'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -81,7 +81,7 @@ jobs:
         run: |
           # Without a configuration the command must fail on the ledger path, not as unknown.
           if output=$(docker run --rm --pull never --network none --read-only --cap-drop ALL \
-              erp4us-ci-registry:latest provision-model-ledger 2>&1); then
+              nabs-ci-registry:latest provision-model-ledger 2>&1); then
             echo 'provision-model-ledger succeeded without a configuration' >&2
             exit 1
           fi
@@ -149,7 +149,7 @@ jobs:
           done
           jq -Rn --arg commit "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
             --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
-            '{schema_version: 1, repository: "erp4us-org/erp4us", commit: $commit, ref: $ref, run: $run,
+            '{schema_version: 1, repository: "notbs-org/core", commit: $commit, ref: $ref, run: $run,
               platform: "linux/amd64",
               images: ([inputs | capture("^(?<k>[^=]+)=(?<v>.+)$") | {(.k): .v}] | add)}' \
             < "$out/images.lock" > "$out/images.json"

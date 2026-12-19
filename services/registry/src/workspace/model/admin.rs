@@ -5,7 +5,7 @@ use super::{
     Observation, PUBLIC_DEMO_CEILING_MICRO_EUR, Profile, Role, policy::Snapshot,
 };
 use crate::workspace::usage::{BalanceUnknown, MonthlyBalance};
-use erp4us_model_adapter::v1::{
+use nabs_model_adapter::v1::{
     CallBudget, FallbackReason, ModelAdapter, ModelOutcome, ModelRequest, OpenAiProvider,
 };
 use serde::Serialize;

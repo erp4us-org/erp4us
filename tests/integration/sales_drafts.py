@@ -11,8 +11,8 @@ from identity_fixture import (EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_ORGANIZ
 from smoke import request, wait_until_ready
 
 
-ORIGIN = f"http://127.0.0.1:{os.getenv('ERP4US_SALES_PORT', '8092')}"
-MANUFACTURING = f"http://127.0.0.1:{os.getenv('ERP4US_MANUFACTURING_PORT', '8090')}"
+ORIGIN = f"http://127.0.0.1:{os.getenv('NABS_SALES_PORT', '8092')}"
+MANUFACTURING = f"http://127.0.0.1:{os.getenv('NABS_MANUFACTURING_PORT', '8090')}"
 ORDERS = "/v1/sales/orders"
 COMPOSE = [
     "docker", "compose", "-f", "compose.yaml", "-f", "compose.manufacturing.yaml",

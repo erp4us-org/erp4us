@@ -7,8 +7,8 @@ use crate::{
         store::Absent,
     },
 };
-use erp4us_identity::Scope;
-use erp4us_record_file::task::TakenOver;
+use nabs_identity::Scope;
+use nabs_record_file::task::TakenOver;
 use serde_json::json;
 
 const ISSUE: &str = "procurement.purchase-order.issue";

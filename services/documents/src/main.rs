@@ -22,7 +22,7 @@ mod store;
 mod timeline;
 mod uploads;
 
-use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
+use nabs_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
 use std::{env, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
@@ -75,9 +75,9 @@ async fn serve() -> io::Result<()> {
         .try_init()
         .map_err(|_| io::Error::other("Could not initialize Documents tracing"))?;
     let uri = config::required("DOCUMENTS_MONGODB_URI").map_err(io::Error::other)?;
-    let identity_policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
-    let issuer_keys = config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?;
-    let auth = erp4us_identity::Auth::load(&identity_policy, &issuer_keys)?;
+    let identity_policy = config::required("NABS_IDENTITY_POLICY").map_err(io::Error::other)?;
+    let issuer_keys = config::required("NABS_ISSUER_JWKS").map_err(io::Error::other)?;
+    let auth = nabs_identity::Auth::load(&identity_policy, &issuer_keys)?;
     let max_bytes = number(
         "DOCUMENTS_MAX_BYTES",
         10 * 1024 * 1024,
@@ -111,10 +111,10 @@ async fn serve() -> io::Result<()> {
         embedder: search::Embedder::from_env()?.map(Arc::new),
         mail,
     };
-    let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8100".into());
+    let address = env::var("NABS_BIND").unwrap_or_else(|_| "127.0.0.1:8100".into());
     let address: SocketAddr = address
         .parse()
-        .map_err(|_| io::Error::other("ERP4US_BIND must be a socket address"))?;
+        .map_err(|_| io::Error::other("NABS_BIND must be a socket address"))?;
     let listener = TcpListener::bind(address).await?;
     let signal = ShutdownSignal::install()?;
     tracing::info!(address = %listener.local_addr()?, "Documents listening");
@@ -125,7 +125,7 @@ async fn serve() -> io::Result<()> {
     let result = axum::serve(
         listener,
         http::router(app).layer(axum::middleware::map_response(
-            erp4us_owner_http::problem::fill_empty_errors,
+            nabs_owner_http::problem::fill_empty_errors,
         )),
     )
     .with_graceful_shutdown(signal.recv())

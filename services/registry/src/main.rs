@@ -16,9 +16,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use erp4us_identity::{Auth, Denial, Scope};
-use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
 use lifecycle::{Approval, Phase, Transition};
+use nabs_identity::{Auth, Denial, Scope};
+use nabs_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{env, io, net::Ipv4Addr, sync::Arc, time::Duration};
@@ -230,14 +230,14 @@ async fn response_headers(mut response: Response) -> Response {
 async fn access_command(words: &[String]) -> io::Result<()> {
     let invocation =
         access::cli::parse(words).ok_or_else(|| io::Error::other(access::cli::USAGE))?;
-    let uri = config::required("ERP4US_REGISTRY_MONGO_URI").map_err(io::Error::other)?;
+    let uri = config::required("NABS_REGISTRY_MONGO_URI").map_err(io::Error::other)?;
     let client = mongo::open_client(&uri, Duration::from_secs(5))
         .await
         .map_err(io::Error::other)?;
-    let policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
+    let policy = config::required("NABS_IDENTITY_POLICY").map_err(io::Error::other)?;
     let auth = Auth::load(
         &policy,
-        &config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?,
+        &config::required("NABS_ISSUER_JWKS").map_err(io::Error::other)?,
     )?;
     let access = access::Access::load(auth, &policy, &client.database("registry"))?
         .ok_or_else(|| io::Error::other("User management is not configured"))?;
@@ -276,23 +276,23 @@ async fn main() -> io::Result<()> {
         }
         Some(_) => return Err(io::Error::other("Unknown command")),
     }
-    let uri = config::required("ERP4US_REGISTRY_MONGO_URI").map_err(io::Error::other)?;
+    let uri = config::required("NABS_REGISTRY_MONGO_URI").map_err(io::Error::other)?;
     let client = mongo::open_client(&uri, Duration::from_secs(5))
         .await
         .map_err(io::Error::other)?;
     let database = client.database("registry");
-    let policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
+    let policy = config::required("NABS_IDENTITY_POLICY").map_err(io::Error::other)?;
     let registry = Arc::new(Registry {
         auth: Auth::load(
             &policy,
-            &config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?,
+            &config::required("NABS_ISSUER_JWKS").map_err(io::Error::other)?,
         )?,
         approval: Approval::load(
-            &config::required("ERP4US_OBSERVER_APPROVAL").map_err(io::Error::other)?,
+            &config::required("NABS_OBSERVER_APPROVAL").map_err(io::Error::other)?,
         )?,
         store: Store::new(&database),
     });
-    let port = config::parse::<u16>("ERP4US_REGISTRY_PORT").map_err(io::Error::other)?;
+    let port = config::parse::<u16>("NABS_REGISTRY_PORT").map_err(io::Error::other)?;
     let access = access::Access::load(registry.auth.clone(), &policy, &database)?;
     if let Some(access) = &access {
         access.start().await?;
@@ -308,7 +308,7 @@ async fn main() -> io::Result<()> {
         listener,
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-            .merge(erp4us_service_runtime::version::router("registry"))
+            .merge(nabs_service_runtime::version::router("registry"))
             .route("/v1/registry/observer", get(discover))
             .route(
                 "/v1/registry/observer/registration",
@@ -330,7 +330,7 @@ async fn main() -> io::Result<()> {
             .merge(access::routes(access))
             .layer(middleware::map_response(response_headers))
             .layer(axum::middleware::map_response(
-                erp4us_owner_http::problem::fill_empty_errors,
+                nabs_owner_http::problem::fill_empty_errors,
             )),
     )
     .with_graceful_shutdown(signal.recv())

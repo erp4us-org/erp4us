@@ -5,9 +5,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-EXECUTION_PROOF = "ERP4US_EXECUTION_PROOF_BUILD=1"
+EXECUTION_PROOF = "NABS_EXECUTION_PROOF_BUILD=1"
 AUTOMATION_IMAGES = (
-    ("inventory", "inventory-receiving-proof", f"ERP4US_INVENTORY_RECEIVING_PROOF_BUILD=1\n{EXECUTION_PROOF}"),
+    ("inventory", "inventory-receiving-proof", f"NABS_INVENTORY_RECEIVING_PROOF_BUILD=1\n{EXECUTION_PROOF}"),
     ("manufacturing", "manufacturing-automation-proof", EXECUTION_PROOF),
     ("sales", "sales-automation-proof", EXECUTION_PROOF),
 )

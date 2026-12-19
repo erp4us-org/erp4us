@@ -7,7 +7,7 @@ use crate::access::{
     MANAGE,
     model::{Member, RoleView},
 };
-use erp4us_record_file::task::TakenOver;
+use nabs_record_file::task::TakenOver;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -265,7 +265,7 @@ fn mail_goes_to_the_role_of_its_purpose_and_a_cut_list_is_incomplete() {
         (item.kind.as_str(), item.area.as_str()),
         ("mail-new", "sales")
     );
-    assert_eq!(item.severity, erp4us_record_file::Severity::Warning);
+    assert_eq!(item.severity, nabs_record_file::Severity::Warning);
 }
 
 #[test]

@@ -17,8 +17,8 @@ impl LocalHost {
         Self {
             #[cfg(target_os = "linux")]
             socket: linux::Socket::configured(
-                std::env::var_os("ERP4US_RESTART_AGENT_SOCKET").map(std::path::PathBuf::from),
-                std::env::var("ERP4US_RESTART_AGENT_UID").ok().as_deref(),
+                std::env::var_os("NABS_RESTART_AGENT_SOCKET").map(std::path::PathBuf::from),
+                std::env::var("NABS_RESTART_AGENT_UID").ok().as_deref(),
             ),
         }
     }

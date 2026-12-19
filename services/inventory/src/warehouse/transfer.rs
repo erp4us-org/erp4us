@@ -1,6 +1,5 @@
 use super::{Reject, stock, store};
 use crate::{netting::Item, stock_admission};
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
@@ -8,6 +7,7 @@ use mongodb::{
     error::{Error, Result},
     options::{Hint, IndexOptions},
 };
+use nabs_identity::Scope;
 use uuid::Uuid;
 
 const REVERSAL_INDEX: &str = "stock_transfer_reversal_v1";

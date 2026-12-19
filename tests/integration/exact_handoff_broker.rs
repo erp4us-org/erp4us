@@ -1,4 +1,4 @@
-use erp4us_messaging::{ConnectOptions, Connection};
+use nabs_messaging::{ConnectOptions, Connection};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
@@ -10,7 +10,7 @@ struct Access {
 
 pub(crate) async fn connect(role: &str) -> Connection {
     let access: Access =
-        serde_json::from_str(&std::env::var("ERP4US_EXACT_BROKER_TEST_ACCESS").unwrap()).unwrap();
+        serde_json::from_str(&std::env::var("NABS_EXACT_BROKER_TEST_ACCESS").unwrap()).unwrap();
     let port = fs::read_to_string(access.port_file).expect("current disposable broker port");
     Connection::connect(
         &format!("nats://127.0.0.1:{port}"),

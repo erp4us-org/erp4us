@@ -13,8 +13,8 @@ use crate::workspace::{
     owner::Owners,
 };
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_identity::Scope;
-use erp4us_values::Quantity;
+use nabs_identity::Scope;
+use nabs_values::Quantity;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

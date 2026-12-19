@@ -2,8 +2,8 @@
   "method": "GET",
   "path": "/v1/articles",
   "headers": {
-    "X-Erp4us-Tenant": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
-    "X-Erp4us-Organization": "3e793fb5-75a7-45f6-8f66-45a58fcec674"
+    "X-Nabs-Tenant": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+    "X-Nabs-Organization": "3e793fb5-75a7-45f6-8f66-45a58fcec674"
   },
   "pages": {
     "first": {

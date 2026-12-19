@@ -1,11 +1,11 @@
 openapi: 3.1.0
 info:
-  title: erp4us service restart, update and rollback
+  title: NABS service restart, update and rollback
   version: 0.4.0
   description: >
     Internal Diagnostics owner contract for restarting, updating and rolling back one
     service of the configured deployment through the installation's host agent
-    (`erpctl agent`). Restarts require platform.service.restart; updates and rollbacks
+    (`nabsctl agent`). Restarts require platform.service.restart; updates and rollbacks
     require platform.service.update; the release list requires platform.services.read.
     All are grants on the verified platform principal. Tenant or organization grants,
     health and observer grants do not imply them. No query or tenant/organization
@@ -200,7 +200,7 @@ paths:
       operationId: executeReleaseUpdate
       description: >
         Confirm the preview with confirm_update. The host agent backs up, moves its checkout
-        to the release, fetches the matching erpctl, runs erpctl update and checks health
+        to the release, fetches the matching nabsctl, runs nabsctl update and checks health
         (200 updated). On failure it returns checkout and images to where they were
         (503 rolled_back). 507 insufficient_space when the host lacks free disk space.
         It can take up to an hour; Diagnostics may restart with the stack meanwhile.
@@ -323,7 +323,7 @@ components:
         plan:
           type: object
           additionalProperties: false
-          required: [from, to, images, configuration_changed, erpctl_changed]
+          required: [from, to, images, configuration_changed, nabsctl_changed]
           properties:
             from: { $ref: '#/components/schemas/NullableRelease' }
             to: { $ref: '#/components/schemas/ReleaseName' }
@@ -335,7 +335,7 @@ components:
             configuration_changed:
               description: compose.yaml or files under infrastructure/ change.
               type: boolean
-            erpctl_changed: { type: boolean }
+            nabsctl_changed: { type: boolean }
     ReleaseConfirmation:
       type: object
       additionalProperties: false

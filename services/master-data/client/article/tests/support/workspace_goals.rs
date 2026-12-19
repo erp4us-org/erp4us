@@ -2,7 +2,7 @@ use super::{
     ARTICLE_ID, BEARER_HEADER, Exchange, SCOPE, SUCCESS_HEADERS, TEST_DEADLINE, listener, ok,
     owner, peer, reply,
 };
-use erp4us_article_catalog::workspace::{Client, Coverage, Error, Profile, SearchResult};
+use nabs_article_catalog::workspace::{Client, Coverage, Error, Profile, SearchResult};
 use serde_json::{Value, json};
 use uuid::Uuid;
 

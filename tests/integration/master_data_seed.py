@@ -39,11 +39,11 @@ def run_seed(company):
     result = subprocess.run(
         [sys.executable, str(TOOL), "--base-url", base, "--tenant", tenant, "--organization", organization,
          "--profile", company["profile"], "--json"],
-        env={**os.environ, "ERP4US_SEED_TOKEN": token(subject=company["subject"])},
+        env={**os.environ, "NABS_SEED_TOKEN": token(subject=company["subject"])},
         capture_output=True, text=True, timeout=600, check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "ERP4US_SEED_TOKEN" not in result.stdout and "Bearer" not in result.stdout + result.stderr
+    assert "NABS_SEED_TOKEN" not in result.stdout and "Bearer" not in result.stdout + result.stderr
     return json.loads(result.stdout)
 
 

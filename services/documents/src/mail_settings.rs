@@ -1,7 +1,7 @@
 //! Company mailboxes entered in Administration.
 //!
 //! A company has one or more mailboxes, each stored in `mailboxes` with its purposes. Passwords
-//! are sealed with AES-256-GCM under a key read from `ERP4US_DOCUMENTS_MAIL_KEY_FILE`; the key
+//! are sealed with AES-256-GCM under a key read from `NABS_DOCUMENTS_MAIL_KEY_FILE`; the key
 //! never reaches the database. The operator's mail file wins over these settings for the same
 //! company. A save first logs in to both servers and keeps nothing that does not work.
 //!
@@ -25,7 +25,6 @@ use axum::{
     response::IntoResponse,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use erp4us_identity::Scope;
 use futures_util::TryStreamExt;
 use lettre::Address;
 use mongodb::{
@@ -33,6 +32,7 @@ use mongodb::{
     bson::{DateTime, doc},
     options::IndexOptions,
 };
+use nabs_identity::Scope;
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
@@ -114,12 +114,12 @@ fn stored_key(tenant: Uuid, organization: Uuid, id: &str) -> String {
 
 /// Binds a sealed password to its company and side, so a copied value does not open elsewhere.
 fn legacy_aad(tenant: Uuid, organization: Uuid, side: &str) -> String {
-    format!("erp4us-documents-mail-v1:{tenant}:{organization}:{side}")
+    format!("nabs-documents-mail-v1:{tenant}:{organization}:{side}")
 }
 
 /// Binds a sealed password to its company, mailbox and side.
 fn aad(tenant: Uuid, organization: Uuid, mailbox: &str, side: &str) -> String {
-    format!("erp4us-documents-mail-v2:{tenant}:{organization}:{mailbox}:{side}")
+    format!("nabs-documents-mail-v2:{tenant}:{organization}:{mailbox}:{side}")
 }
 
 fn seal(key: &LessSafeKey, aad: &str, plain: &str) -> Option<String> {
@@ -173,9 +173,9 @@ fn scope_ids(stored: &Stored) -> Option<(Uuid, Uuid)> {
 }
 
 impl Panel {
-    /// Without `ERP4US_DOCUMENTS_MAIL_KEY_FILE` the panel is off and only the mail file counts.
+    /// Without `NABS_DOCUMENTS_MAIL_KEY_FILE` the panel is off and only the mail file counts.
     pub(crate) fn from_env(database: &Database) -> io::Result<Option<Self>> {
-        let Some(path) = std::env::var_os("ERP4US_DOCUMENTS_MAIL_KEY_FILE") else {
+        let Some(path) = std::env::var_os("NABS_DOCUMENTS_MAIL_KEY_FILE") else {
             return Ok(None);
         };
         let bytes = std::fs::read(path)

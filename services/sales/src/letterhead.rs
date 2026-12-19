@@ -6,8 +6,8 @@
 use crate::domain::Letterhead;
 use crate::store::Store;
 use axum::http::{HeaderMap, StatusCode, header};
-use erp4us_identity::Scope;
-use erp4us_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
+use nabs_identity::Scope;
+use nabs_owner_http::{Method, Request, Scope as OwnerScope, hyper_transport::Peer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;

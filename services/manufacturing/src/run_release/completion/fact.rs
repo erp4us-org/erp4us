@@ -2,15 +2,15 @@
 //! Inventory posting. Only the owner-side completion transaction can create it.
 
 use super::{AcceptedActuals, Item, MAX_INPUTS, MAX_PIECES};
-use erp4us_messaging::{
+use mongodb::bson::DateTime;
+use nabs_messaging::{
     Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
 };
-use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-const SOURCE: &str = "erp4us.manufacturing";
+const SOURCE: &str = "nabs.manufacturing";
 const BODY_LIMIT: usize = 7 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +91,7 @@ impl Contract for Recorded {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         let assembly = Item {

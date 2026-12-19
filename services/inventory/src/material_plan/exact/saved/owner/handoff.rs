@@ -16,11 +16,11 @@ use crate::{
     query::{Inventory, authorize},
 };
 use axum::http::{HeaderMap, StatusCode};
-use erp4us_identity::Scope;
 use mongodb::{
     bson::{self, doc},
     options::{ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::Serialize;
 use uuid::Uuid;
 

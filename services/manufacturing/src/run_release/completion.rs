@@ -3,7 +3,7 @@
 //! an outbox fact. An accepted decision here is never a physical posting.
 
 use super::{Item, MAX_INPUTS, MAX_PIECES, Release, RunKey};
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 

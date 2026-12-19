@@ -1,10 +1,10 @@
-# erp4us-procurement
+# nabs-procurement
 
 HTTP client for Procurement reads (purchase order directory, issued batches, receipt source,
 expected supply, receipt status) and the supplier date confirmation flow (preview, then apply).
 
 ```rust
-use erp4us_procurement::{Client, Request, Response, Scope};
+use nabs_procurement::{Client, Request, Response, Scope};
 
 // `send` is your adapter: configured Procurement origin, verified bearer, scope headers.
 let mut client = Client::new(scope, |scope: Scope, request: Request| -> Result<Response, MyError> {

@@ -5,10 +5,10 @@ use super::{
     HeldInput, Item, MAX_INPUTS, MAX_PIECES, Observation, ReadinessFailure, http::ReadinessRequest,
 };
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
-use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use nabs_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use serde::{Deserialize, Deserializer};
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -215,7 +215,7 @@ fn parse(
 mod tests {
     use super::*;
     use crate::run_release::{Intent, Reject, instruct};
-    use erp4us_identity::Scope;
+    use nabs_identity::Scope;
     use serde_json::{Value, json};
 
     fn fixture() -> (Value, Intent, ReadinessRequest) {

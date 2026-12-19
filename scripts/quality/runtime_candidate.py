@@ -42,7 +42,7 @@ def source_context():
 
 
 def require_main(source):
-    if (source["repository"] != "erp4us-org/erp4us" or source["ref"] != "refs/heads/main"
+    if (source["repository"] != "notbs-org/core" or source["ref"] != "refs/heads/main"
             or source["event"] not in PRODUCER_EVENTS):
         raise ValueError("Expected canonical main CI (legacy push, schedule or dispatch)")
 
@@ -126,7 +126,7 @@ def receipt(directory, role, source, prior=None):
     for name, statement in statements.items():
         if read_json(directory / name) != statement:
             raise ValueError(f"{name} differs from the OCI attestation")
-    verify_scan(read_json(directory / SCAN), f"erp4us-ci-{role}:latest",
+    verify_scan(read_json(directory / SCAN), f"nabs-ci-{role}:latest",
                 index_ids | {digest, config_digest}, config["rootfs"]["diff_ids"])
 
     return {

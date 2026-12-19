@@ -1,6 +1,6 @@
 {
   "bundleVersion": "1",
-  "backendRepository": "erp4us-org/erp4us",
+  "backendRepository": "notbs-org/core",
   "backendRevision": "54c17254677c7159e20c502fc682baeb0cc23194",
   "files": {
     "examples/article-observer/health.openapi.json": "0c64439ae3dd9677b509d4355a3551c96d9a5696cf1d85c09cbbf9313faf7a74",

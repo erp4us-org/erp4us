@@ -1,4 +1,4 @@
-use erp4us_article_catalog::{
+use nabs_article_catalog::{
     ClassRevision, Client, ClientError, Criterion, FACETS_MAX_BYTES, FacetKind, FacetQuery,
     OwnerError, Predicate, Response, Scope,
 };

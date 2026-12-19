@@ -1,5 +1,5 @@
 use super::*;
-use erp4us_model_adapter::v1::{ModelDescriptor, ProviderError, ProviderOutput, ProviderResponse};
+use nabs_model_adapter::v1::{ModelDescriptor, ProviderError, ProviderOutput, ProviderResponse};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::time::{advance, sleep};

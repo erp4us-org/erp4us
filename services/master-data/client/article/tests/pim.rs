@@ -1,4 +1,4 @@
-use erp4us_article_catalog::{
+use nabs_article_catalog::{
     CatalogClassification, CatalogFilters, CatalogOptions, CatalogRequest, ClassRevision, Client,
     ClientError, Criterion, ImageContentType, ImageDescription, ImageHttp, ImageVariant, Lifecycle,
     LifecycleChange, ManagementHistoryRequest, Method, OwnerError, Predicate, Request, Response,
@@ -55,7 +55,7 @@ fn catalog_retains_exact_filters_and_opt_in_on_scoped_pages() {
         assert_eq!(scope, SCOPE);
         assert_eq!(
             request.opt_in_header(),
-            Some(("X-Erp4us-Classification-Types", "boolean"))
+            Some(("X-Nabs-Classification-Types", "boolean"))
         );
         assert_eq!(request.http().path, "/v1/articles:catalog");
         assert_eq!(request.http().method, Method::Post);

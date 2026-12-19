@@ -197,9 +197,9 @@ async fn what_is_missing_for_an_order_is_answered_from_owner_facts_without_a_mod
     );
     for read in owner.requests() {
         assert_eq!(read.headers["authorization"], BEARER);
-        assert_eq!(read.headers["x-erp4us-tenant"], TENANT.to_string());
+        assert_eq!(read.headers["x-nabs-tenant"], TENANT.to_string());
         assert_eq!(
-            read.headers["x-erp4us-organization"],
+            read.headers["x-nabs-organization"],
             ORGANIZATION.to_string()
         );
     }

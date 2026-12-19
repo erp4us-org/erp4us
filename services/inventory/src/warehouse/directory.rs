@@ -4,12 +4,12 @@
 use super::{Layout, MAX_LOCATIONS, Reject, journal, stock, store};
 use crate::exact_stock;
 use crate::values::count_unit;
-use erp4us_identity::Scope;
 use mongodb::{
     Database,
     bson::{Bson, Document, doc},
     error::{Error, Result},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

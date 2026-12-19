@@ -22,10 +22,10 @@ use axum::{
     routing::{get, post, put},
 };
 use engine::Recipes;
-use erp4us_article_catalog::{Lifecycle, NewDocumentUse};
-use erp4us_identity::Scope;
 use model::{BomDoc, Key, Line};
 use mongodb::bson::DateTime;
+use nabs_article_catalog::{Lifecycle, NewDocumentUse};
+use nabs_identity::Scope;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -191,7 +191,7 @@ impl IntoResponse for Api {
             self.status,
             [(header::CONTENT_TYPE, "application/problem+json")],
             Json(Problem {
-                kind: erp4us_owner_http::problem::ABOUT_BLANK,
+                kind: nabs_owner_http::problem::ABOUT_BLANK,
                 title: self.status.canonical_reason().unwrap_or("Error"),
                 status: self.status.as_u16(),
                 code: self.code,

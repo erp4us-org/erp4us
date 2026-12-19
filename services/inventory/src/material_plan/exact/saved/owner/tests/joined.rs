@@ -3,7 +3,7 @@ use crate::{
     exact_handoff_broker::connect as connect_broker,
     material_plan::exact::{Plan, saved::relay::publish_next},
 };
-use erp4us_messaging::{Contract, Delivery, consumer, stream};
+use nabs_messaging::{Contract, Delivery, consumer, stream};
 use std::{io::Read, path::PathBuf, time::Duration};
 
 #[tokio::test]
@@ -186,7 +186,7 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     };
     use super::super::super::receiving::outbox::Fact;
     let receipt_subject = Fact::ROUTE
-        .subject(1, erp4us_messaging::Scope::Tenant(scope.tenant), 2)
+        .subject(1, nabs_messaging::Scope::Tenant(scope.tenant), 2)
         .unwrap();
     let stream = provisioner
         .operations()
@@ -268,11 +268,11 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     // The trusted relay can produce malformed evidence. The owner must
     // still independently check versions, publisher metadata and scope.
     for (field, header, value) in [
-        ("schemaVersion", "Erp4us-Schema-Version", json!("2.0.1")),
-        ("sourceService", "Erp4us-Source", json!("erp4us.sales")),
+        ("schemaVersion", "Nabs-Schema-Version", json!("2.0.1")),
+        ("sourceService", "Nabs-Source", json!("nabs.sales")),
         (
             "organizationId",
-            "Erp4us-Organization-Id",
+            "Nabs-Organization-Id",
             json!(Uuid::new_v4()),
         ),
     ] {
@@ -282,7 +282,7 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
         invalid["messageId"] = json!(id);
         let mut headers = wire.headers.clone();
         headers.insert(header, value.as_str().unwrap());
-        headers.insert("Erp4us-Message-Id", id.as_str());
+        headers.insert("Nabs-Message-Id", id.as_str());
         headers.insert("Nats-Msg-Id", id.as_str());
         js.operations()
             .publish_with_headers(
@@ -356,7 +356,7 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
     ));
     let corrupt = line();
     let corrupt_scope = Scope {
-        organization: std::env::var("ERP4US_EXACT_TEST_EMPTY_ORG")
+        organization: std::env::var("NABS_EXACT_TEST_EMPTY_ORG")
             .unwrap()
             .parse()
             .unwrap(),
@@ -370,8 +370,8 @@ async fn exports_saved_exact_handoff_and_buy_evidence() {
         .await
         .unwrap();
 
-    let path = PathBuf::from(std::env::var_os("ERP4US_EXACT_HANDOFF_FILE").unwrap());
-    let peer = erp4us_identity::Auth::load(
+    let path = PathBuf::from(std::env::var_os("NABS_EXACT_HANDOFF_FILE").unwrap());
+    let peer = nabs_identity::Auth::load(
         path.with_file_name("identity-policy.json")
             .to_str()
             .unwrap(),

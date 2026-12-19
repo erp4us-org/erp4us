@@ -138,12 +138,12 @@ components:
       scheme: bearer
   parameters:
     Tenant:
-      name: x-erp4us-tenant
+      name: x-nabs-tenant
       in: header
       required: true
       schema: {type: string, format: uuid}
     Organization:
-      name: x-erp4us-organization
+      name: x-nabs-organization
       in: header
       required: true
       schema: {type: string, format: uuid}

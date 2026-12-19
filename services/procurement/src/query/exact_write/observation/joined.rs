@@ -3,12 +3,12 @@ use crate::{
     consumer::exact_receipt_ack, drafts::Store, exact_handoff_broker::connect,
     supplier_quotes::exact_order::receipt::Posted,
 };
-use erp4us_messaging::{AckKind, Contract, Delivery, consumer};
 use futures_util::StreamExt;
 use mongodb::{
     Client, Database,
     bson::{Document, doc},
 };
+use nabs_messaging::{AckKind, Contract, Delivery, consumer};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -18,7 +18,7 @@ const DURABLE: &str = "procurement-purchase-receipts-v2";
 
 async fn durable(scope: Scope) -> consumer::PullConsumer {
     let subject = Posted::ROUTE
-        .subject(1, erp4us_messaging::Scope::Tenant(scope.tenant_id), 2)
+        .subject(1, nabs_messaging::Scope::Tenant(scope.tenant_id), 2)
         .unwrap();
     let Delivery::JetStream(name) = Posted::DELIVERY else {
         panic!("expected JetStream")

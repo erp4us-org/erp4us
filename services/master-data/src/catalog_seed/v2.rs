@@ -170,18 +170,14 @@ pub(super) struct Totals {
 impl Totals {
     pub(super) fn configured() -> io::Result<Self> {
         Ok(Self {
-            articles: configured_count(
-                "ERP4US_NOVAMOTION_ARTICLES",
-                DEFAULT_ARTICLES,
-                MAX_ARTICLES,
-            )?,
+            articles: configured_count("NABS_NOVAMOTION_ARTICLES", DEFAULT_ARTICLES, MAX_ARTICLES)?,
             customers: configured_count(
-                "ERP4US_NOVAMOTION_CUSTOMERS",
+                "NABS_NOVAMOTION_CUSTOMERS",
                 DEFAULT_CUSTOMERS,
                 MAX_CUSTOMERS,
             )?,
             suppliers: configured_count(
-                "ERP4US_NOVAMOTION_SUPPLIERS",
+                "NABS_NOVAMOTION_SUPPLIERS",
                 DEFAULT_SUPPLIERS,
                 MAX_SUPPLIERS,
             )?,

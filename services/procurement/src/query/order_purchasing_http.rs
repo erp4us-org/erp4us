@@ -409,7 +409,7 @@ async fn other_version_lines(
 ) -> Result<Json<OtherVersionLines>, StatusCode> {
     let scope: Scope = purchase_identity(&api.auth, &headers, false)?.into();
     let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !erp4us_article_code::is_valid(&query.sku) {
+    if !nabs_article_code::is_valid(&query.sku) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let version_id = id(&query.version_id)?;
@@ -447,7 +447,7 @@ async fn read_timeline(
     State(api): State<Api>,
     headers: HeaderMap,
     Path((kind, record)): Path<(String, String)>,
-) -> Result<Json<erp4us_record_file::Timeline>, StatusCode> {
+) -> Result<Json<nabs_record_file::Timeline>, StatusCode> {
     let scope: Scope = purchase_identity(&api.auth, &headers, false)?.into();
     let record = id(&record)?;
     bounded(

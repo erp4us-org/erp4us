@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::store::dispatch::wire::StockPosted;
-use erp4us_messaging::{Scope, consumer};
+use nabs_messaging::{Scope, consumer};
 use serde_json::json;
 use std::{fs::OpenOptions, io::Write};
 

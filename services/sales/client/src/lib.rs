@@ -21,10 +21,10 @@ pub use dispatch::{
     Dispatch, DispatchConflict, DispatchRequestOutcome, DispatchSnapshot, DispatchState,
     RequestDispatch,
 };
-pub use erp4us_owner_http::{
+pub use nabs_owner_http::{
     AsyncScopedTransport, Method, Request, Response, Scope, ScopedTransport,
 };
-pub use erp4us_partner_catalog::Profile;
+pub use nabs_partner_catalog::Profile;
 pub use order::{
     ConfirmOrder, Confirmation, CreateDraft, Currency, CustomerSnapshot, LineSnapshot, Order,
     OrderState, ShipmentTerms, Unit,

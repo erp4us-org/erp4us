@@ -1,14 +1,14 @@
 use super::*;
 use crate::{netting::Item, preview::Warehouse, receipt_transport_fixture};
-use erp4us_messaging::{Contract, Delivery, Envelope, stream};
 use mongodb::{Client, bson, bson::Bson, options::DatabaseOptions};
+use nabs_messaging::{Contract, Delivery, Envelope, stream};
 use serde_json::{Value, json};
 
 mod checkpoint;
 mod located;
 mod novamotion;
 
-const SCOPE: erp4us_identity::Scope = erp4us_identity::Scope {
+const SCOPE: nabs_identity::Scope = nabs_identity::Scope {
     tenant: Uuid::from_u128(1),
     organization: Uuid::from_u128(2),
     actor: Uuid::from_u128(3),
@@ -23,7 +23,7 @@ const PURCHASE: PurchaseLine = PurchaseLine {
     line: Uuid::from_u128(10),
 };
 
-fn command(scope: erp4us_identity::Scope, id: u128, pieces: &str) -> Command {
+fn command(scope: nabs_identity::Scope, id: u128, pieces: &str) -> Command {
     Command::new(scope, ORDER, LINE, PURCHASE, Uuid::from_u128(id), pieces).unwrap()
 }
 
@@ -381,11 +381,11 @@ async fn mongo_observes_committed_held_inputs_for_the_frozen_run() {
     assert_eq!(plates().await, (8, 12));
     assert_eq!(physical().await, 8);
     for denied in [
-        erp4us_identity::Scope {
+        nabs_identity::Scope {
             organization: WAREHOUSE,
             ..SCOPE
         },
-        erp4us_identity::Scope {
+        nabs_identity::Scope {
             tenant: WAREHOUSE,
             ..SCOPE
         },
@@ -853,7 +853,7 @@ async fn mongo_consumes_exact_child_holds_and_reserves_final_output_for_sales() 
     let store = Store::open(&db).await.unwrap();
     store.initialize_production_proof().await.unwrap();
     let (frame, mut plan) = fixture();
-    let scope = erp4us_identity::Scope {
+    let scope = nabs_identity::Scope {
         tenant: frame.tenant_id.unwrap(),
         organization: frame.organization_id.unwrap(),
         actor: SCOPE.actor,
@@ -1251,11 +1251,11 @@ fn bsons_round_trip_original_intent_time_and_scoped_binding() {
         Err(Reject::IntentChanged)
     );
     for foreign in [
-        erp4us_identity::Scope {
+        nabs_identity::Scope {
             tenant: Uuid::from_u128(52),
             ..SCOPE
         },
-        erp4us_identity::Scope {
+        nabs_identity::Scope {
             organization: Uuid::from_u128(53),
             ..SCOPE
         },
@@ -1435,7 +1435,7 @@ fn pending_wire_fact_is_a_new_root_and_excludes_internal_fields() {
     event.validate().unwrap();
     assert_eq!(event.message_id, saved.message_id);
     assert_eq!(event.correlation_id, event.message_id);
-    assert_eq!(event.source_service, "erp4us.inventory");
+    assert_eq!(event.source_service, "nabs.inventory");
     assert_eq!(event.tenant_id, Some(SCOPE.tenant));
     assert_eq!(event.organization_id, Some(SCOPE.organization));
     let actor = event.actor.unwrap();
@@ -1498,7 +1498,7 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
     let receipts = db.collection::<Document>(RECEIPTS);
     let first = command(SCOPE, 11, "7");
     let competing = command(
-        erp4us_identity::Scope {
+        nabs_identity::Scope {
             actor: Uuid::from_u128(12),
             ..SCOPE
         },
@@ -1732,7 +1732,7 @@ async fn mongo_competing_lots_and_rollback_keep_all_effects_atomic() {
         store
             .replay(
                 command(
-                    erp4us_identity::Scope {
+                    nabs_identity::Scope {
                         organization: Uuid::from_u128(99),
                         ..SCOPE
                     },
@@ -1877,7 +1877,7 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
             ..first
         },
         command(
-            erp4us_identity::Scope {
+            nabs_identity::Scope {
                 tenant: Uuid::from_u128(92),
                 ..SCOPE
             },
@@ -1885,7 +1885,7 @@ async fn mongo_recovers_the_same_lot_until_deliberately_advancing_the_current_in
             "6",
         ),
         command(
-            erp4us_identity::Scope {
+            nabs_identity::Scope {
                 organization: Uuid::from_u128(93),
                 ..SCOPE
             },
@@ -2363,11 +2363,11 @@ async fn mongo_application_replays_before_contacting_the_owner() {
         })
     );
     for scope in [
-        erp4us_identity::Scope {
+        nabs_identity::Scope {
             tenant: PLAN,
             ..SCOPE
         },
-        erp4us_identity::Scope {
+        nabs_identity::Scope {
             organization: PLAN,
             ..SCOPE
         },

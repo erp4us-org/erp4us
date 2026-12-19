@@ -13,14 +13,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
-use erp4us_assistant_tools::canonical;
-use erp4us_identity::Scope;
 use mongodb::{
     Database, IndexModel,
     bson::{DateTime, Document, doc},
     error::Error,
     options::IndexOptions,
 };
+use nabs_assistant_tools::canonical;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 

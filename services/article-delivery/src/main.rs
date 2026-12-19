@@ -1,11 +1,11 @@
-use erp4us_messaging::{
-    AckKind, ConnectOptions, Connection, ConnectionEvent, Contract, Delivery, Envelope, Error,
-    JetStream, Kind, Layer, Route, Scope, consumer, stream,
-};
 use futures_util::StreamExt;
 use mongodb::{
     Client, Collection,
     bson::{Document, doc},
+};
+use nabs_messaging::{
+    AckKind, ConnectOptions, Connection, ConnectionEvent, Contract, Delivery, Envelope, Error,
+    JetStream, Kind, Layer, Route, Scope, consumer, stream,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,7 +17,7 @@ use uuid::Uuid;
 mod settings;
 
 const LEGACY_SUBJECT: &str = "business.master-data.article.registered.v1";
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
 const CONSUMER: &str = "article-receipts";
 const PAUSE: Duration = Duration::from_secs(1);
 const RECEIPT_RETRY_DELAYS: [Duration; 3] = [
@@ -72,7 +72,7 @@ impl Event {
                 "ArticleRegistered requires tenant and organization",
             ));
         };
-        if envelope.source_service != "erp4us.master-data" {
+        if envelope.source_service != "nabs.master-data" {
             return Err(Error::InvalidEnvelope("ArticleRegistered source"));
         }
         Ok(Self {
@@ -207,11 +207,11 @@ async fn run(role: &str, sequence: Option<u64>) -> Result<()> {
         .custom_inbox_prefix(format!("_INBOX.article-{inbox_role}"))
         .connection_timeout(Duration::from_secs(3));
     let diagnostic_codes =
-        role == "relay" && env::var("ERP4US_PREVIEW_DIAGNOSTIC_CODES").as_deref() == Ok("1");
+        role == "relay" && env::var("NABS_PREVIEW_DIAGNOSTIC_CODES").as_deref() == Ok("1");
     let options = if diagnostic_codes {
         options.event_callback(|event| async move {
             if matches!(event, ConnectionEvent::Connected) {
-                println!("erp4us-diagnostic-v1 relay_connected");
+                println!("nabs-diagnostic-v1 relay_connected");
             }
         })
     } else {
@@ -290,7 +290,7 @@ async fn heartbeat(nats: &Connection, mut periods: tokio::sync::watch::Receiver<
             }
             continue;
         }
-        if nats.state() == erp4us_messaging::State::Connected {
+        if nats.state() == nabs_messaging::State::Connected {
             let payload = Heartbeat {
                 instance_id,
                 uptime_seconds: started.elapsed().as_secs(),
@@ -298,9 +298,9 @@ async fn heartbeat(nats: &Connection, mut periods: tokio::sync::watch::Receiver<
             };
             let result = Envelope::system(
                 payload,
-                erp4us_messaging::Version::new(1, 0, 0),
-                "erp4us.article-delivery",
-                erp4us_messaging::Version::new(0, 1, 0),
+                nabs_messaging::Version::new(1, 0, 0),
+                "nabs.article-delivery",
+                nabs_messaging::Version::new(0, 1, 0),
             );
             match result {
                 Ok(envelope) if nats.publish(&envelope).await.is_ok() => {}
@@ -393,21 +393,21 @@ async fn provision(js: &JetStream) -> Result<()> {
         }
         Ok(_) => {}
         Err(error)
-            if matches!(error.kind(), erp4us_messaging::GetStreamErrorKind::JetStream(err)
-            if err.error_code() == erp4us_messaging::ErrorCode::STREAM_NOT_FOUND) => {}
+            if matches!(error.kind(), nabs_messaging::GetStreamErrorKind::JetStream(err)
+            if err.error_code() == nabs_messaging::ErrorCode::STREAM_NOT_FOUND) => {}
         Err(error) => return Err(error.into()),
     }
     let policies = [
         (STREAM, "v1.business.*.*.event.*.*.*", 32, 30),
         (
-            "ERP4US_BUSINESS_COMMANDS_V1",
+            "NABS_BUSINESS_COMMANDS_V1",
             "v1.business.*.*.command.*.*.*",
             8,
             7,
         ),
         (settings::STREAM, "v1.config.*.*.event.*.*.*", 8, 14),
         (
-            "ERP4US_DIAGNOSTICS_CRITICAL_V1",
+            "NABS_DIAGNOSTICS_CRITICAL_V1",
             "v1.diagnostics.*.*.event.*.critical.*",
             4,
             2,
@@ -472,7 +472,7 @@ async fn relay(js: &JetStream, outbox: Collection<Document>, diagnostic_codes: b
         match publish_next(js, &outbox).await {
             Ok(true) => continue,
             Ok(false) => {}
-            Err(_) if diagnostic_codes => eprintln!("erp4us-diagnostic-v1 relay_delivery_delayed"),
+            Err(_) if diagnostic_codes => eprintln!("nabs-diagnostic-v1 relay_delivery_delayed"),
             Err(_) => eprintln!("Outbox delivery failed; will retry"),
         }
         tokio::time::sleep(PAUSE).await;
@@ -530,7 +530,7 @@ async fn consume(js: &JetStream, db: mongodb::Database) -> Result<()> {
         let event = message
             .headers
             .as_ref()
-            .ok_or(Error::InvalidHeader("Erp4us-Protocol-Version"))
+            .ok_or(Error::InvalidHeader("Nabs-Protocol-Version"))
             .and_then(|headers| {
                 Envelope::decode(message.subject.as_str(), headers, &message.payload)
             })
@@ -614,8 +614,8 @@ async fn persist(collection: &Collection<Document>, key: Document, data: Documen
 #[cfg(test)]
 mod tests {
     use super::{LEGACY_SUBJECT, from_outbox};
-    use erp4us_messaging::valid_traceparent;
     use mongodb::bson::doc;
+    use nabs_messaging::valid_traceparent;
 
     #[test]
     fn projects_legacy_pending_rows_without_changing_their_identity() {
@@ -627,7 +627,7 @@ mod tests {
             "correlationId": id,
             "schemaVersion": 1,
             "timestamp": "2026-11-25T19:00:00Z",
-            "sourceService": "erp4us.master-data",
+            "sourceService": "nabs.master-data",
             "tenantId": tenant,
             "organizationId": "dd3fe796-c817-4208-a894-00e162be15cd",
             "actor": {"id": "demo-user", "kind": "user"},

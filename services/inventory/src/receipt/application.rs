@@ -7,8 +7,8 @@ use super::{
     source::{Receiver, Selected},
 };
 use axum::http::{HeaderMap, StatusCode};
-use erp4us_identity::Auth;
 use mongodb::bson::DateTime;
+use nabs_identity::Auth;
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -130,7 +130,7 @@ impl<'a> Receiving<'a> {
         })
     }
 
-    pub(super) fn scope(&self) -> erp4us_identity::Scope {
+    pub(super) fn scope(&self) -> nabs_identity::Scope {
         self.receiver.scope()
     }
 

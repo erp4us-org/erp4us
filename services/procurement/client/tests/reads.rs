@@ -1,4 +1,4 @@
-use erp4us_procurement::{
+use nabs_procurement::{
     Client, Delivery, DirectoryBrowse, DirectoryOptions, Error, IssuedState, OwnerError,
     PURCHASE_READ_MAX_BYTES, PurchaseLineKey, PurchaseReceiptSource, RECEIPT_SOURCE_MAX_BYTES,
     ReadError, ReceiptEvidence, Request, Response, Scope, Unit,

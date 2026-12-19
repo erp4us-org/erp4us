@@ -130,8 +130,8 @@ def owners():
             self.wfile.write(data)
 
         def do_POST(self):
-            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
-            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            assert self.headers["X-Nabs-Tenant"] == identity.TENANT
+            assert self.headers["X-Nabs-Organization"] == identity.ORGANIZATION
             subject = subject_of(self.headers["Authorization"])
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert self.path in (SHIPMENTS, PURCHASE_DRAFTS), self.path
@@ -143,8 +143,8 @@ def owners():
                                                 "delivery_note_number": "DN-00000001"})
 
         def do_GET(self):
-            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
-            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            assert self.headers["X-Nabs-Tenant"] == identity.TENANT
+            assert self.headers["X-Nabs-Organization"] == identity.ORGANIZATION
             subject = subject_of(self.headers["Authorization"])
             url = urlsplit(self.path)
             seen.append((subject, url.path))
@@ -337,7 +337,7 @@ def verify_model(port, prompts, seen):
 
 def exercise(mongo_uri, directory):
     env = setup(directory, mongo_uri)
-    policy_path = Path(env["ERP4US_IDENTITY_POLICY"])
+    policy_path = Path(env["NABS_IDENTITY_POLICY"])
     policy = json.loads(policy_path.read_text())
 
     def grant(*permissions):
@@ -349,7 +349,7 @@ def exercise(mongo_uri, directory):
     policy["principals"]["synthetic-editor"]["grants"] = grant("sales.order.read")
     policy_path.write_text(json.dumps(policy))
     config_file = directory / "workspace.json"
-    env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(config_file)}
+    env = env | {"NABS_WORKSPACE_INTENT_CONFIG": str(config_file)}
     with owners() as (owner_port, seen, writes), model() as (model_port, prompts):
         address = f"127.0.0.1:{owner_port}"
         config = {"master_data": address, "inventory": address, "procurement": address, "sales": address}

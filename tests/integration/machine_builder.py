@@ -71,8 +71,8 @@ def sales(path, body=None, subject=SELLER):
 def document(path, subject=SELLER):
     """A Sales PDF: the price basis of the screws prints under their unit price."""
     req = Request(SALES + path + "/pdf", headers={
-        "Authorization": f"Bearer {token(subject=subject)}", "X-Erp4us-Tenant": TENANT,
-        "X-Erp4us-Organization": ORGANIZATION})
+        "Authorization": f"Bearer {token(subject=subject)}", "X-Nabs-Tenant": TENANT,
+        "X-Nabs-Organization": ORGANIZATION})
     try:
         response = urlopen(req, timeout=7)
     except HTTPError as error:
@@ -85,8 +85,8 @@ def document(path, subject=SELLER):
 
 def download(path, subject=SELLER):
     req = Request(SALES + path, headers={
-        "Authorization": f"Bearer {token(subject=subject)}", "X-Erp4us-Tenant": TENANT,
-        "X-Erp4us-Organization": ORGANIZATION})
+        "Authorization": f"Bearer {token(subject=subject)}", "X-Nabs-Tenant": TENANT,
+        "X-Nabs-Organization": ORGANIZATION})
     with urlopen(req, timeout=15) as response:
         return response.read()
 
@@ -100,7 +100,7 @@ def load_data_set():
     result = subprocess.run(
         [sys.executable, str(SEED), "--base-url", MASTER_DATA, "--tenant", TENANT,
          "--organization", ORGANIZATION, "--profile", "machine-builder", "--json"],
-        env={**os.environ, "ERP4US_SEED_TOKEN": token(subject="synthetic-seed-machine-builder")},
+        env={**os.environ, "NABS_SEED_TOKEN": token(subject="synthetic-seed-machine-builder")},
         capture_output=True, text=True, timeout=600, check=False)
     assert result.returncode == 0, result.stderr
     data = seed_master_data.generate("machine-builder")
@@ -268,7 +268,7 @@ def service_history(record, component, replacement):
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run the machine builder scenario against a fresh, explicitly named test stack")
     for origin in (MASTER_DATA, SALES, PROCUREMENT, INVENTORY):
         wait_until_ready(origin)

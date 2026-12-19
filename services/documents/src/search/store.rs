@@ -5,12 +5,12 @@ use crate::{
     model::{DocumentRecord, VersionRecord, scoped},
     store::{Store, index},
 };
-use erp4us_identity::Scope;
 use mongodb::{
     IndexModel,
     bson::{Binary, Bson, DateTime, Document, doc, spec::BinarySubtype},
     options::{IndexOptions, ReturnDocument},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 

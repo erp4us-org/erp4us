@@ -3,14 +3,14 @@
 use super::{Command, SERIAL_NUMBERS, instances::Instance, shipment_key, shipments};
 use crate::{order_receipt::releases, values::counted};
 use axum::http::{HeaderMap, StatusCode};
-use erp4us_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table, canonical};
-use erp4us_identity::Scope;
-use erp4us_values::Quantity;
 use mongodb::{
     Database,
     bson::{Document, doc},
     error::Error,
 };
+use nabs_assistant_tools::{Column, ColumnType, Param, ParamType, Spec, Table, canonical};
+use nabs_identity::Scope;
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +126,7 @@ pub(super) async fn verify(
     }
     releases::resolve(
         headers,
-        erp4us_owner_http::Scope {
+        nabs_owner_http::Scope {
             tenant_id: scope.tenant,
             organization_id: scope.organization,
         },

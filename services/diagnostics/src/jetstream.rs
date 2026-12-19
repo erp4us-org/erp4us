@@ -7,12 +7,12 @@ use axum::{
     http::{HeaderMap, Uri},
     response::{IntoResponse, Response},
 };
-use erp4us_messaging::{AccountErrorKind, Connection, JetStream, State as BrokerState, stream};
+use nabs_messaging::{AccountErrorKind, Connection, JetStream, State as BrokerState, stream};
 use serde::Serialize;
 use tokio::time::timeout;
 
 const NATS_READ: &str = "platform.nats.read";
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
 const SUBJECT_FILTER: &str = "v1.business.*.*.event.*.*.*";
 const CONSUMERS: [&str; 3] = [
     "article-receipts",

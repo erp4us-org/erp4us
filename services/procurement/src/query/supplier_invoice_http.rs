@@ -27,9 +27,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use erp4us_owner_http::problem::Problem;
 use jiff::civil::Date;
 use mongodb::bson::DateTime;
+use nabs_owner_http::problem::Problem;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -476,8 +476,8 @@ async fn from_mail(
 /// Documents hands an e-invoice attachment of a received mail over here when the mail arrived in
 /// a mailbox for supplier invoices, without a person and so without a user token.
 pub(crate) const MAIL_INTAKE_PATH: &str = "/internal/v1/procurement/supplier-invoices/from-mail";
-const MAIL_INTAKE_KEY_FILE: &str = "ERP4US_PROCUREMENT_MAIL_INTAKE_KEY_FILE";
-const MAIL_INTAKE_SIGNATURE: &str = "x-erp4us-mail-intake-signature";
+const MAIL_INTAKE_KEY_FILE: &str = "NABS_PROCUREMENT_MAIL_INTAKE_KEY_FILE";
+const MAIL_INTAKE_SIGNATURE: &str = "x-nabs-mail-intake-signature";
 /// The actor of invoices received this way; it is no person and holds no permission.
 pub(crate) const MAIL_INTAKE_ACTOR: Uuid =
     Uuid::from_u128(0x6d61_696c_2d69_4e74_8b61_6b65_0000_0001);
@@ -521,7 +521,7 @@ impl MailIntakeKey {
 /// What is signed; Documents builds the same text.
 fn intake_message(command: &MailIntake, sha256: &str) -> String {
     format!(
-        "erp4us-mail-intake-v1\n{}\n{}\n{}\n{}\n{sha256}",
+        "nabs-mail-intake-v1\n{}\n{}\n{}\n{}\n{sha256}",
         command.tenant_id, command.organization_id, command.mail_id, command.attachment_index
     )
 }
@@ -1005,7 +1005,7 @@ mod tests {
         };
         let sha = "ab".repeat(32);
         // The same vector as Documents' signing test.
-        let signature = "e83066d49db2d4bcb413097df53044fcc3bfc35dcd8a46660393726ad2a94ace";
+        let signature = "30fae338151982328b46ea2601b0580749c1c09598d3f94d509ef43e46b7c352";
         assert!(key.verify(&command, &sha, signature));
         assert!(!key.verify(&command, &"cd".repeat(32), signature));
         let other = MailIntake {
@@ -1024,7 +1024,7 @@ mod tests {
                 &sha
             ),
             format!(
-                "erp4us-mail-intake-v1\n{}\n{}\n{}\n0\n{sha}",
+                "nabs-mail-intake-v1\n{}\n{}\n{}\n0\n{sha}",
                 Uuid::from_u128(1),
                 Uuid::from_u128(2),
                 Uuid::from_u128(3)

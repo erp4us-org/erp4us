@@ -13,22 +13,22 @@ use crate::{
     supplier_quotes::{Quantity, object, stock_shortage_valid},
     terms_store::{DB_TIMEOUT, TransactionError, WriteGuard, duplicate_key, scoped_plan},
 };
-use erp4us_messaging::{
-    Contract, Delivery, Envelope, Error, HeaderMap as WireHeaders, Kind, Layer, Route,
-    Scope as SubjectScope,
-};
 use mongodb::{
     ClientSession, Database,
     bson::{Document, doc},
+};
+use nabs_messaging::{
+    Contract, Delivery, Envelope, Error, HeaderMap as WireHeaders, Kind, Layer, Route,
+    Scope as SubjectScope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const INVENTORY: &str = "erp4us.inventory";
+const INVENTORY: &str = "nabs.inventory";
 const MAX_BODY_BYTES: usize = 7 * 1024;
-pub(crate) const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V2";
+pub(crate) const STREAM: &str = "NABS_BUSINESS_EVENTS_V2";
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const INVALID: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
 const CONFLICT: StatusCode = StatusCode::CONFLICT;

@@ -18,7 +18,7 @@ use axum::{
     middleware,
     routing::get,
 };
-use erp4us_identity::{Auth, Scope};
+use nabs_identity::{Auth, Scope};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;

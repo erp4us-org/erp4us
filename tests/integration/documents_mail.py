@@ -486,8 +486,8 @@ def main():
         with article_pim.master_data(uris["master_data"], directory, log="master-data.log") as md_port:
             key = Path(directory) / "mail.key"
             key.write_bytes(os.urandom(32))
-            extra = {"ERP4US_DOCUMENTS_MAIL_FILE": str(mail_file(directory, ports)),
-                     "ERP4US_DOCUMENTS_MAIL_KEY_FILE": str(key),
+            extra = {"NABS_DOCUMENTS_MAIL_FILE": str(mail_file(directory, ports)),
+                     "NABS_DOCUMENTS_MAIL_KEY_FILE": str(key),
                      "DOCUMENTS_MAIL_POLL_SECONDS": "1"}
             owners = doc.article_owner(md_port) | quotations
             with doc.documents(uris["documents"], directory, s3, owners,

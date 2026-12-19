@@ -5,8 +5,8 @@
 //! across pages. Decode page types only for HTTP 200; an unavailable owner
 //! is not an empty catalog. Pages are live reads.
 //!
-//! [catalog contract]: https://github.com/erp4us-org/erp4us/blob/a1530dae840a4179a56f95d75068d1a50d22074a/contracts/openapi/master-data-v1.yaml
-//! [PIM contract]: https://github.com/erp4us-org/erp4us/blob/429dc7a0f373a97023bf438a94647bad9e1c77c7/contracts/openapi/master-data-v1.yaml
+//! [catalog contract]: https://github.com/notbs-org/core/blob/a1530dae840a4179a56f95d75068d1a50d22074a/contracts/openapi/master-data-v1.yaml
+//! [PIM contract]: https://github.com/notbs-org/core/blob/429dc7a0f373a97023bf438a94647bad9e1c77c7/contracts/openapi/master-data-v1.yaml
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;

@@ -309,7 +309,7 @@ struct Search<'a> {
 
 async fn directory_page(
     app: &App,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     search: &Search<'_>,
 ) -> Reply<Vec<BomDoc>> {
     let Search {

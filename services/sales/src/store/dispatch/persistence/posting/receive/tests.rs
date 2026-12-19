@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::dispatch::persistence::{Accepted, tests::posting::result};
-use erp4us_messaging::Envelope;
+use nabs_messaging::Envelope;
 use uuid::Uuid;
 
 mod joined;

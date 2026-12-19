@@ -20,8 +20,8 @@ use axum::{
     extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
 };
-use erp4us_identity::Scope;
 use mongodb::bson::{Bson, DateTime, Document, doc};
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;

@@ -1,13 +1,13 @@
 use super::{Reject, store};
 use crate::values::count_unit;
 use crate::{legacy_stock, netting::Item, stock_admission, stock_identity::CatalogStock};
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Database,
     bson::{DateTime, Document, doc},
     error::{Error, Result},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;

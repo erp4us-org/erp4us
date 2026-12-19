@@ -5,12 +5,12 @@ use crate::{
     REGISTER_PATH, RegisterArticle, RenameArticle, SEARCH_PAGE_PATH, SEARCH_PATH, Search,
     SearchPage, SearchPageRequest, SearchResults, ValidationError, article_path, valid_sku,
 };
-use erp4us_owner_http::{self as http, ExchangeError, ScopedTransport};
+use nabs_owner_http::{self as http, ExchangeError, ScopedTransport};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, ops::Deref};
 use uuid::Uuid;
 
-pub use erp4us_owner_http::{Method, Response, Scope};
+pub use nabs_owner_http::{Method, Response, Scope};
 
 #[cfg(feature = "hyper-transport")]
 mod async_reads;

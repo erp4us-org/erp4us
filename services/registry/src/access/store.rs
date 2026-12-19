@@ -1,13 +1,13 @@
 //! Changed or created roles and the role assignments, per company, in Registry's database.
 use super::model::{Member, StoredRole};
 use crate::store::bounded;
-use erp4us_identity::Scope;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database,
     bson::{Document, doc},
     options::{Acknowledgment, CollectionOptions, ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;

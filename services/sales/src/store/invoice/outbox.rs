@@ -1,10 +1,10 @@
 use super::{SavedInvoice, Store, filter};
 use crate::delivery::{BillingEvent, InvoiceIssued, PaymentRecorded, dated_envelope};
-use erp4us_identity::Scope;
 use mongodb::{
     bson::{Document, doc},
     error::Error,
 };
+use nabs_identity::Scope;
 
 pub(crate) struct Pending {
     pub event: BillingEvent,

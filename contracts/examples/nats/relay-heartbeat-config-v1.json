@@ -7,7 +7,7 @@
     "schemaVersion": "1.0.0",
     "serviceVersion": "0.1.0",
     "timestamp": "2026-11-23T12:00:00Z",
-    "sourceService": "erp4us.article-config-reader",
+    "sourceService": "nabs.article-config-reader",
     "payload": {}
   },
   "changed": {
@@ -18,7 +18,7 @@
     "schemaVersion": "1.0.0",
     "serviceVersion": "0.1.0",
     "timestamp": "2026-11-23T12:00:00Z",
-    "sourceService": "erp4us.article-delivery",
+    "sourceService": "nabs.article-delivery",
     "payload": {"revision": 1}
   },
   "reply": {

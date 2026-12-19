@@ -10,7 +10,7 @@ use super::{
     Customer, EACH, LegacyEur, LegacyLine, Line, Product, each, sales_values, stored,
     valid_line_quantity, valid_product_revision, valid_sku,
 };
-use erp4us_values::{
+use nabs_values::{
     Currency, Decimal, Money, Quantity, Rounding, UnitPrice, ValueError, line_net, percent_of,
 };
 use serde::Deserializer;

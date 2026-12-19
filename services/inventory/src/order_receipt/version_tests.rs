@@ -36,7 +36,7 @@ async fn ship_the_received_release_against_an_older_offer() {
         organization: Uuid::new_v4(),
         id: Uuid::new_v4(),
     };
-    let scope = erp4us_identity::Scope {
+    let scope = nabs_identity::Scope {
         tenant: wh.tenant,
         organization: wh.organization,
         actor: Uuid::new_v4(),
@@ -138,7 +138,7 @@ async fn ship_the_received_release_against_an_older_offer() {
         records.rows[0]["customer_id"],
         order.customer_id.unwrap().to_string()
     );
-    let foreign = erp4us_identity::Scope {
+    let foreign = nabs_identity::Scope {
         organization: Uuid::new_v4(),
         ..scope
     };
@@ -285,7 +285,7 @@ async fn stock_from_before_versions_is_received_allocated_and_shipped_as_the_fir
         organization: Uuid::new_v4(),
         id: Uuid::new_v4(),
     };
-    let scope_of = |wh: preview::Warehouse| erp4us_identity::Scope {
+    let scope_of = |wh: preview::Warehouse| nabs_identity::Scope {
         tenant: wh.tenant,
         organization: wh.organization,
         actor: Uuid::new_v4(),

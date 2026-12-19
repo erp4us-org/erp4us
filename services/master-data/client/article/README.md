@@ -1,4 +1,4 @@
-# erp4us-article-catalog
+# nabs-article-catalog
 
 Client and wire types for Master Data Article HTTP v1: browse, search, classified search and facets,
 detail, register and rename, plus article management (lifecycle, policy, history), substitutions and
@@ -6,7 +6,7 @@ images. With `hyper-transport` it adds an async read client and the Registry Wor
 goal client.
 
 ```rust
-use erp4us_article_catalog::{Browse, BrowseOptions, Client, Request, Response, Scope};
+use nabs_article_catalog::{Browse, BrowseOptions, Client, Request, Response, Scope};
 
 let mut client = Client::new(scope, |scope: Scope, request: Request| -> Result<Response, MyError> {
     adapter.send(scope, request) // trusted origin, verified bearer, scope.headers(), request.opt_in_headers()
@@ -25,7 +25,7 @@ Examples: `catalog_workflow.rs`, `classified_search.rs`, `pim_workflow.rs`,
 ## Features
 
 - `hyper-transport`: `AsyncClient` (`find_by_sku`, `detail`, unclassified `catalog`) over an
-  `erp4us-owner-http` `Peer`, and `workspace::Client` (`search`, `article_evidence_preview`).
+  `nabs-owner-http` `Peer`, and `workspace::Client` (`search`, `article_evidence_preview`).
 
 ## Behavior
 

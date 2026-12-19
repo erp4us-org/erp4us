@@ -529,7 +529,7 @@ async fn completion_requires_a_reviewed_binding_and_explicit_measurements() {
     let uri = uri("completion");
     let command = completion_body(RUN, "0");
     let mut spoofed = headers(COMPLETER);
-    spoofed.insert("x-erp4us-actor-kind", HeaderValue::from_static("user"));
+    spoofed.insert("x-nabs-actor-kind", HeaderValue::from_static("user"));
     for bindings in [
         vec![],
         vec![binding(SCOPE, ActorKind::User)],

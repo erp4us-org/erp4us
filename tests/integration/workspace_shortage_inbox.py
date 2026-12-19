@@ -24,7 +24,7 @@ from observer_registry import TARGET, call, registry, setup
 
 
 INBOX = "/v1/workspace/notifications"
-STREAM = "ERP4US_BUSINESS_EVENTS_V1"
+STREAM = "NABS_BUSINESS_EVENTS_V1"
 DURABLE = "workspace-shortage-v1"
 SUBJECT = f"v1.business.{identity.TENANT}.inventory.event.notification.raised.v1"
 FOREIGN_SUBJECT = SUBJECT.replace(identity.TENANT, identity.OTHER_TENANT)
@@ -37,7 +37,7 @@ SEED = "material_plan::shortage_notification::tests::freeze_shortage_for_workspa
 
 
 def grants(env):
-    policy_path = Path(env["ERP4US_IDENTITY_POLICY"])
+    policy_path = Path(env["NABS_IDENTITY_POLICY"])
     policy = json.loads(policy_path.read_bytes())
     required = ["inventory.material-plan.read", "manufacturing.plan.read"]
 
@@ -76,7 +76,7 @@ def configure_broker(path, passwords, *, acknowledge):
     if path.exists():
         path.chmod(0o644)
     path.write_text(
-        'jetstream { store_dir: "/tmp/erp4us-workspace-shortages" }\n'
+        'jetstream { store_dir: "/tmp/nabs-workspace-shortages" }\n'
         "authorization {users: " + json.dumps(users) + "}\n"
     )
     path.chmod(0o444)  # The disposable NATS container reads this file; parent is private.
@@ -179,8 +179,8 @@ async def commit_without_ack(url, passwords, env, inventory_env, count_rows):
 
 async def send(js, body, original_headers, *, key, raw=None):
     overrides = {
-        "Erp4us-Message-Id": body["messageId"],
-        "Erp4us-Organization-Id": body["organizationId"],
+        "Nabs-Message-Id": body["messageId"],
+        "Nabs-Organization-Id": body["organizationId"],
         "Nats-Msg-Id": key,
     }
     replaced = {name.lower() for name in overrides}
@@ -294,8 +294,8 @@ def main():
         with restartable_jetstream(config) as (port, restart):
             url = f"nats://127.0.0.1:{port}"
             inventory_env = os.environ | {
-                "ERP4US_IDENTITY_POLICY": env["ERP4US_IDENTITY_POLICY"],
-                "ERP4US_ISSUER_JWKS": env["ERP4US_ISSUER_JWKS"],
+                "NABS_IDENTITY_POLICY": env["NABS_IDENTITY_POLICY"],
+                "NABS_ISSUER_JWKS": env["NABS_ISSUER_JWKS"],
                 "INVENTORY_MONGO_URI": uris["inventory_fixture"],
                 "INVENTORY_TENANT_ID": identity.TENANT,
                 "INVENTORY_ORGANIZATION_ID": identity.ORGANIZATION,

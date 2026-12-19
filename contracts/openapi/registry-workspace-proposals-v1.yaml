@@ -126,8 +126,8 @@ components:
   securitySchemes:
     bearer: { type: http, scheme: bearer }
   parameters:
-    Tenant: { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-    Organization: { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+    Tenant: { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+    Organization: { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
     ProposalId: { in: path, name: proposalId, required: true, schema: { type: string, format: uuid } }
   responses:
     Problem:

@@ -9,14 +9,14 @@ from identity_fixture import EXTERNAL_ORGANIZATION, ORGANIZATION, OTHER_TENANT, 
 from smoke import request as master_data_request, wait_until_ready
 
 
-URL = f"http://127.0.0.1:{os.getenv('ERP4US_MANUFACTURING_PORT', '8090')}"
+URL = f"http://127.0.0.1:{os.getenv('NABS_MANUFACTURING_PORT', '8090')}"
 PRODUCTS = "/v1/manufacturing/products"
 PLAN = "/v1/manufacturing/requirements:preview"
 BOMS = "/v1/manufacturing/bom-revisions"
 
 
 def request(path, *, credential=None, tenant=TENANT, organization=ORGANIZATION, data=None):
-    headers = {"X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization}
+    headers = {"X-Nabs-Tenant": tenant, "X-Nabs-Organization": organization}
     if credential is not None:
         headers["Authorization"] = f"Bearer {credential}"
     if data is not None:

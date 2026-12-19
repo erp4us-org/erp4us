@@ -135,7 +135,7 @@ export class Partners {
     effect((onCleanup) => {
       const scoped = this.api.canReadPartners();
       const headers = this.api.requestHeaders();
-      const scope = `${headers['X-Erp4us-Tenant']}/${headers['X-Erp4us-Organization']}`;
+      const scope = `${headers['X-Nabs-Tenant']}/${headers['X-Nabs-Organization']}`;
       const role = this.role();
       const cursor = this.cursor();
       this.page.set({ items: [], next_after: null });

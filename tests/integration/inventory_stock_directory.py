@@ -77,7 +77,7 @@ def prove_stock_directory(inventory, env, mongo, db):
     with TemporaryDirectory() as directory_path:
         identity.DIRECTORY = Path(directory_path) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
-        identity.AUDIENCE = "erp4us-inventory-directory-test"
+        identity.AUDIENCE = "nabs-inventory-directory-test"
         identity.initialize()
         policy_path = identity.DIRECTORY / "identity-policy.json"
         policy = json.loads(policy_path.read_text())
@@ -98,8 +98,8 @@ def prove_stock_directory(inventory, env, mongo, db):
             ]
         policy_path.write_text(json.dumps(policy))
         env = env | {
-            "ERP4US_IDENTITY_POLICY": str(policy_path),
-            "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+            "NABS_IDENTITY_POLICY": str(policy_path),
+            "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
             "INVENTORY_TENANT_ID": SCOPE["tenant"],
             "INVENTORY_ORGANIZATION_ID": SCOPE["organization"],
             "INVENTORY_WAREHOUSE_ID": str(uuid4()),
@@ -489,7 +489,7 @@ def exercise_directory(port, state, other):
 
 
 def tool(port, method, path, status, body=None, subject="synthetic-writer"):
-    headers = {"X-Erp4us-Tenant": SCOPE["tenant"], "X-Erp4us-Organization": SCOPE["organization"],
+    headers = {"X-Nabs-Tenant": SCOPE["tenant"], "X-Nabs-Organization": SCOPE["organization"],
                "Authorization": "Bearer " + identity.token(subject=subject)}
     if body is not None:
         headers["Content-Type"] = "application/json"

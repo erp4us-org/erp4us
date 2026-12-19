@@ -49,7 +49,7 @@ def check(metadata, tracked_manifests):
                     and not published_client(target_path)):
                 errors.append(f"{relative}: must not depend on service-owned package {dependency['name']}")
             if dependency["name"] == "async-nats":
-                errors.append(f"{relative}: use erp4us-messaging instead of direct async-nats")
+                errors.append(f"{relative}: use nabs-messaging instead of direct async-nats")
     for path in sorted(set(tracked_manifests) - workspace_manifests):
         errors.append(f"{path}: include this first-party crate in the workspace")
     return errors

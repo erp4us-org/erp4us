@@ -3,7 +3,7 @@ use super::{
     matching_detail, sku_request,
 };
 use crate::{ArticleDetail, CatalogPage, CatalogRequest, OwnerError, Scope, valid_article};
-use erp4us_owner_http::hyper_transport::{
+use nabs_owner_http::hyper_transport::{
     Error, HeaderValue, JsonResponseError, Peer, check_no_store_json_response,
 };
 use serde::de::DeserializeOwned;

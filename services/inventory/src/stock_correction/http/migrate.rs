@@ -78,7 +78,7 @@ impl Page {
         rows.into_iter()
             .map(|row| {
                 let sku = row.get_str("_id").map_err(Error::custom)?;
-                if !erp4us_article_code::is_valid(sku) {
+                if !nabs_article_code::is_valid(sku) {
                     return Err(Error::custom("Invalid stock SKU"));
                 }
                 Ok(sku.to_owned())
@@ -211,7 +211,7 @@ pub(super) async fn run(
     if command
         .after_sku
         .as_deref()
-        .is_some_and(|sku| !erp4us_article_code::is_valid(sku))
+        .is_some_and(|sku| !nabs_article_code::is_valid(sku))
     {
         return Err(StatusCode::BAD_REQUEST);
     }

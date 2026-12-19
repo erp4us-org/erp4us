@@ -66,7 +66,7 @@ def published_fact(envelope, kind):
     tenant = envelope["tenantId"]
     if (
         envelope["messageType"] != f"v1.business.{tenant}.{owner}.event.{route}.v1"
-        or envelope["sourceService"] != f"erp4us.{owner}"
+        or envelope["sourceService"] != f"nabs.{owner}"
         or (envelope["protocolVersion"], envelope["schemaVersion"]) != ("1.0.0", "1.0.0")
     ):
         raise ValueError("unexpected route, source field or version in example")

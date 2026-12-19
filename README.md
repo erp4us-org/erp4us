@@ -1,17 +1,17 @@
-# erp4us
+# NABS
 
-![erp4us](docs/community/erp4us-mark.svg)
+![NABS](docs/community/nabs-mark.svg)
 
-erp4us is a self-hosted, open-source ERP for small businesses. Our first use case
+NABS is a self-hosted, open-source ERP for small businesses. Our first use case
 is a machine builder tracking orders from quotation to shipment. This repository
 contains the Rust services behind the workspace. Ask the assistant what is missing
 for an order, inspect the facts and confirm the next action. Each service checks
 permissions and owns its data.
 
 Early development: synthetic data only. To run the whole Workspace, use the
-[installation guide](https://erp4us.org/docs/install/).
+[installation guide](https://notbs.org/docs/install/).
 
-[Website](https://erp4us.org/) · [Deutsch](https://erp4us.org/de/) · [Workspace demos](https://erp4us.org/demos/)
+[Website](https://notbs.org/) · [Deutsch](https://notbs.org/de/) · [Workspace demos](https://notbs.org/demos/)
 
 ## Run locally
 

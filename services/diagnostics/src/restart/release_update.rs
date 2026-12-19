@@ -27,7 +27,7 @@ pub(super) struct Plan {
     pub(super) to: String,
     pub(super) images: Vec<String>,
     pub(super) configuration_changed: bool,
-    pub(super) erpctl_changed: bool,
+    pub(super) nabsctl_changed: bool,
 }
 
 impl Plan {

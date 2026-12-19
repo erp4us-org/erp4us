@@ -10,7 +10,7 @@
     },
     "protocolVersion": { "const": "1.0.0" },
     "schemaVersion": { "enum": ["1.0.0", "1.1.0"] },
-    "sourceService": { "const": "erp4us.procurement" },
+    "sourceService": { "const": "nabs.procurement" },
     "actor": { "$ref": "nats-procurement-purchase-order-issued-v1.json#/properties/actor" },
     "payload": {
       "$ref": "nats-procurement-purchase-order-issued-v1.json#/properties/payload",

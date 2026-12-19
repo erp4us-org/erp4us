@@ -36,7 +36,7 @@ DISCOVER = "registry.observer.discover"
 def setup(directory, mongo_uri):
     identity.DIRECTORY = directory / "identity"
     identity.KEY = identity.DIRECTORY / "issuer-test.key"
-    identity.AUDIENCE = "erp4us-observer-registry-test"
+    identity.AUDIENCE = "nabs-observer-registry-test"
     identity.initialize()
     policy_path = identity.DIRECTORY / "identity-policy.json"
     policy = json.loads(policy_path.read_bytes())
@@ -71,11 +71,11 @@ def setup(directory, mongo_uri):
     }))
     return {
         **os.environ,
-        "ERP4US_IDENTITY_POLICY": str(policy_path),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
-        "ERP4US_OBSERVER_APPROVAL": str(approval),
-        "ERP4US_REGISTRY_PORT": "0",
-        "ERP4US_REGISTRY_MONGO_URI": mongo_uri,
+        "NABS_IDENTITY_POLICY": str(policy_path),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "NABS_OBSERVER_APPROVAL": str(approval),
+        "NABS_REGISTRY_PORT": "0",
+        "NABS_REGISTRY_MONGO_URI": mongo_uri,
     }
 
 
@@ -83,7 +83,7 @@ def setup(directory, mongo_uri):
 def master_data(env, mongo_uri):
     with subprocess.Popen(
         [TARGET / "debug" / "master-data"], stdout=subprocess.PIPE, text=True,
-        env={**env, "MASTER_DATA_MONGODB_URI": mongo_uri, "ERP4US_BIND": "127.0.0.1:0"},
+        env={**env, "MASTER_DATA_MONGODB_URI": mongo_uri, "NABS_BIND": "127.0.0.1:0"},
     ) as process:
         try:
             with selectors.DefaultSelector() as selector:
@@ -153,7 +153,7 @@ def registry(env, *, forbidden_log_text=(), stop_signal=signal.SIGINT):
 def call(port, status, path=URL, *, body=None, subject="synthetic-writer",
          tenant=identity.TENANT, organization=identity.ORGANIZATION, claims=None, method=None,
          problem=False):
-    headers = {"x-erp4us-tenant": tenant, "x-erp4us-organization": organization}
+    headers = {"x-nabs-tenant": tenant, "x-nabs-organization": organization}
     if subject:
         headers["Authorization"] = "Bearer " + identity.token(subject=subject, **(claims or {}))
     if body is not None:
@@ -197,8 +197,8 @@ def submission():
 
 def reject_invalid_startup(env):
     command = [TARGET / "debug" / "registry"]
-    for key in ("ERP4US_REGISTRY_MONGO_URI", "ERP4US_IDENTITY_POLICY", "ERP4US_ISSUER_JWKS",
-                "ERP4US_OBSERVER_APPROVAL", "ERP4US_REGISTRY_PORT"):
+    for key in ("NABS_REGISTRY_MONGO_URI", "NABS_IDENTITY_POLICY", "NABS_ISSUER_JWKS",
+                "NABS_OBSERVER_APPROVAL", "NABS_REGISTRY_PORT"):
         variables = dict(env)
         variables.pop(key)
         missing = subprocess.run(command, env=variables, capture_output=True, timeout=10)
@@ -206,18 +206,18 @@ def reject_invalid_startup(env):
 
     marker = "fixture-mongo-password"
     invalid_uri = subprocess.run(
-        command, env={**env, "ERP4US_REGISTRY_MONGO_URI": f"invalid://fixture:{marker}@127.0.0.1"},
+        command, env={**env, "NABS_REGISTRY_MONGO_URI": f"invalid://fixture:{marker}@127.0.0.1"},
         capture_output=True, timeout=10,
     )
     assert invalid_uri.returncode != 0 and not invalid_uri.stdout
     assert marker.encode() not in invalid_uri.stderr, "Registry reported private MongoDB input"
 
-    approval_file = Path(env["ERP4US_OBSERVER_APPROVAL"])
+    approval_file = Path(env["NABS_OBSERVER_APPROVAL"])
     unsupported = approval_file.with_name("unsupported.json")
     approval = json.loads(approval_file.read_bytes())
     unsupported.write_text(json.dumps({**approval, "bundleSha256": "0" * 64}))
     invalid = subprocess.run(
-        command, env={**env, "ERP4US_OBSERVER_APPROVAL": str(unsupported)},
+        command, env={**env, "NABS_OBSERVER_APPROVAL": str(unsupported)},
         capture_output=True, timeout=10,
     )
     assert invalid.returncode != 0 and not invalid.stdout
@@ -269,10 +269,10 @@ def assert_intent(record, phase, body):
 
 
 def replacement_approval(env, **changes):
-    approval_file = Path(env["ERP4US_OBSERVER_APPROVAL"])
+    approval_file = Path(env["NABS_OBSERVER_APPROVAL"])
     replacement = approval_file.with_name("replacement.json")
     replacement.write_text(json.dumps({**json.loads(approval_file.read_bytes()), **changes}))
-    return {**env, "ERP4US_OBSERVER_APPROVAL": str(replacement)}
+    return {**env, "NABS_OBSERVER_APPROVAL": str(replacement)}
 
 
 def exercise_broker(env, mongo_uri):

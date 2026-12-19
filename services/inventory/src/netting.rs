@@ -1,5 +1,5 @@
 //! Normalize a pinned Manufacturing tree, then net it against one warehouse.
-use erp4us_manufacturing::{GrossNode, GrossRequirements};
+use nabs_manufacturing::{GrossNode, GrossRequirements};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +20,7 @@ pub(super) struct Item {
 
 impl Item {
     pub(super) fn valid(&self) -> bool {
-        erp4us_article_code::is_valid(&self.sku)
+        nabs_article_code::is_valid(&self.sku)
             && self.revision.as_ref().is_none_or(|value| {
                 (1..=32).contains(&value.len())
                     && value

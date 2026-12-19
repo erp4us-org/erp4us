@@ -24,13 +24,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::Auth;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{Document, doc},
     error::{Error, ErrorKind, WriteFailure},
     options::IndexOptions,
 };
+use nabs_identity::Auth;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},

@@ -3,10 +3,10 @@ use super::{
     quote::Handoff,
 };
 use axum::http::{HeaderValue, StatusCode, header};
-use erp4us_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
+use nabs_identity::{ORGANIZATION_HEADER, Scope, TENANT_HEADER};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
@@ -60,7 +60,7 @@ impl PlannedPurchaseLine {
             || self
                 .sku
                 .as_ref()
-                .is_some_and(|sku| !erp4us_article_code::is_valid(sku))
+                .is_some_and(|sku| !nabs_article_code::is_valid(sku))
             || self
                 .revision
                 .as_ref()

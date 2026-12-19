@@ -1,5 +1,5 @@
 # Temporary loopback-only source build. Return to a qualified upstream digest
-# when Keycloak ships the fix tracked in erp4us #121.
+# when Keycloak ships the fix tracked in core#121.
 # The registry lane passes the reviewed digest explicitly. The default retains
 # the independent source toolchain for local development and other architectures.
 ARG IDENTITY_BUILDER=source-toolchain
@@ -78,10 +78,10 @@ COPY --from=assemble /tmp/null/rootfs/ /
 COPY --from=assemble --chown=1000:0 /opt/keycloak /opt/keycloak
 RUN echo "keycloak:x:0:root" >> /etc/group \
     && echo "keycloak:x:1000:0:keycloak user:/opt/keycloak:/sbin/nologin" >> /etc/passwd
-LABEL org.opencontainers.image.title="erp4us loopback preview identity" \
+LABEL org.opencontainers.image.title="NABS loopback preview identity" \
       org.opencontainers.image.source="https://github.com/keycloak/keycloak" \
       org.opencontainers.image.revision="e514445f9dcdabc5bdcf67cab56c1e49655de067" \
-      org.opencontainers.image.version="26.8.2-erp4us-guava33.8.0"
+      org.opencontainers.image.version="26.8.2-nabs-guava33.8.0"
 USER 1000
 EXPOSE 8080 8443 9000
 ENTRYPOINT ["/opt/keycloak/bin/kc.sh"]

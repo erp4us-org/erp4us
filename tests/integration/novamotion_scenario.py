@@ -9,7 +9,7 @@ from uuid import UUID, uuid5
 
 
 if __name__ == "__main__":
-    if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise SystemExit("Use the disposable Compose test stack with assertions enabled")
 
 from delivery import eventually
@@ -234,7 +234,7 @@ def main():
     plan, plan_path, shortages = seed_material_plan(order)
     path, batch, purchase = seed_purchase(plan, supplier)
     plate_line_id = seed_delivery_evidence(path, batch, purchase)
-    if os.getenv("ERP4US_TEST_COST_FORECAST") == "1":
+    if os.getenv("NABS_TEST_COST_FORECAST") == "1":
         from cost_forecast_owner import verify_issued_line
 
         plate = next(row for row in purchase["lines"] if row["purchase_line_id"] == plate_line_id)

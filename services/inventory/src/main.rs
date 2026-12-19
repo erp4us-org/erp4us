@@ -1,11 +1,11 @@
 //! Inventory runtime plus the preserved trusted, one-shot stock fixture adapter.
-use erp4us_service_runtime::telemetry;
 use futures_util::FutureExt;
 use mongodb::{
     Client, ClientSession, Database,
     bson::{DateTime, Document, doc},
     error::Error,
 };
+use nabs_service_runtime::telemetry;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -291,7 +291,7 @@ async fn run_role(mode: Option<&str>) -> io::Result<()> {
             #[cfg(feature = "preview-execution-proof")]
             if let Some(role) = receipt::execution::Role::from_arg(_role) {
                 let warehouse = execution.ok_or_else(|| {
-                    io::Error::other("Inventory execution requires ERP4US_PREVIEW_EXECUTION=1")
+                    io::Error::other("Inventory execution requires NABS_PREVIEW_EXECUTION=1")
                 })?;
                 return role.run(warehouse).await;
             }

@@ -28,7 +28,7 @@
     "correlationId": {"$ref": "#/$defs/id"},
     "protocolVersion": {"const": "1.0.0"},
     "schemaVersion": {"const": "1.0.0"},
-    "sourceService": {"const": "erp4us.sales"},
+    "sourceService": {"const": "nabs.sales"},
     "tenantId": {"$ref": "#/$defs/id"},
     "organizationId": {"$ref": "#/$defs/id"},
     "actor": {

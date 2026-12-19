@@ -1,4 +1,4 @@
-use erp4us_sales::{
+use nabs_sales::{
     Client, ConfirmOrder, ConvertQuotation, CreateDraft, DIRECTORY_PATH, DirectoryFilter,
     DirectoryQuery, Error, Method, ORDERS_PATH, Order, OrderNumber, OrderState, QUOTATIONS_PATH,
     QuotationNumber, QuotationQuery, Request, Response, SalesResponse, Scope, ScopedTransport,
@@ -116,7 +116,7 @@ fn uncertain_conversion_sends_once_and_can_read_back_or_replay_the_same_command(
     ));
     let quote = client.quotation(QUOTE).unwrap();
     assert_eq!(serde_json::to_value(&quote).unwrap(), quotation(QUOTE));
-    let erp4us_sales::QuotationState::Accepted {
+    let nabs_sales::QuotationState::Accepted {
         conversion: Some(conversion),
         ..
     } = quote.state

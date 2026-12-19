@@ -38,7 +38,7 @@ Schemas: [Inventory v2](inventory-exact-planned-draft-v2.json),
 Status codes: `201` create, `200` edit/read/identical replay (original result), `409` stale
 revision or changed intent.
 
-Events on `ERP4US_BUSINESS_EVENTS_V2` (Inventory publishes, Procurement consumes; protocol `1.0.0`,
+Events on `NABS_BUSINESS_EVENTS_V2` (Inventory publishes, Procurement consumes; protocol `1.0.0`,
 schema `2.0.0`, ≤ 7 KiB):
 
 - `v1.business.<tenant>.inventory.event.material-plan.netted.v2` – registers demand evidence only.

@@ -6,7 +6,7 @@
     "messageType": {"pattern": "^v1\\.business\\.[0-9a-f-]{36}\\.sales\\.event\\.payment\\.recorded\\.v1$"},
     "protocolVersion": {"const": "1.0.0"},
     "schemaVersion": {"const": "1.0.0"},
-    "sourceService": {"const": "erp4us.sales"},
+    "sourceService": {"const": "nabs.sales"},
     "payload": {
       "type": "object", "additionalProperties": false,
       "required": ["invoiceId", "paymentId"],

@@ -10,8 +10,8 @@ const SKU: &str = "NM2-AUT-00002";
 const REVISION: &str = "A";
 
 pub(super) async fn seed(catalogs: Collection<Record>) -> io::Result<()> {
-    let tenant = seed_scope("ERP4US_SEED_TENANT")?;
-    let organization = seed_scope("ERP4US_SEED_ORGANIZATION")?;
+    let tenant = seed_scope("NABS_SEED_TENANT")?;
+    let organization = seed_scope("NABS_SEED_ORGANIZATION")?;
     if tenant != uuid!("ddcae139-c1e8-47d2-8b48-349cb6f30ce5")
         || organization != uuid!("feb9ba8d-4caa-458d-9f07-fa3aa38e2ea1")
     {

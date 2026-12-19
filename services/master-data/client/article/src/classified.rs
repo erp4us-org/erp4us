@@ -6,8 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) const BOOLEAN: (&str, &str) = ("X-Erp4us-Classification-Types", "boolean");
-pub(crate) const MULTI_SELECT: (&str, &str) = ("X-Erp4us-Classification-Multi-Select", "true");
+pub(crate) const BOOLEAN: (&str, &str) = ("X-Nabs-Classification-Types", "boolean");
+pub(crate) const MULTI_SELECT: (&str, &str) = ("X-Nabs-Classification-Multi-Select", "true");
 
 /// One published class revision in the caller's selected tenant/organization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -7,8 +7,8 @@ use super::super::{
     owner::{Owner, Owners},
 };
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_assistant_tools::{CATALOG_PATH, Catalog, Spec, Table, tool_path};
-use erp4us_identity::Scope;
+use nabs_assistant_tools::{CATALOG_PATH, Catalog, Spec, Table, tool_path};
+use nabs_identity::Scope;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -287,7 +287,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erp4us_assistant_tools::{Column, ColumnType, Query};
+    use nabs_assistant_tools::{Column, ColumnType, Query};
     use serde_json::Map;
 
     fn table(tool: &str) -> Table {

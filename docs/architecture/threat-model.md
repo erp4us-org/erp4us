@@ -16,7 +16,7 @@ The local bootstrap Compose publishes only the API on loopback; the database has
 can refresh signing keys on an unknown key ID and reload managed grants from the configured
 principals file. Neither guarantees instant token revocation. Keep the administration console
 private and protect the host agent socket and backup bundles as operator access.
-See [installation and recovery](https://github.com/erp4us-org/erp4us-platform/blob/main/docs/operations.md).
+See [installation and recovery](https://github.com/notbs-org/platform/blob/main/docs/operations.md).
 
 ## Retrieval boundaries
 

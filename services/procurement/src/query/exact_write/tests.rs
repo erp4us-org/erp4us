@@ -29,7 +29,7 @@ impl Store {
         &self,
         binding: InventoryBinding<'_>,
         subject: &str,
-        wire: &erp4us_messaging::HeaderMap,
+        wire: &nabs_messaging::HeaderMap,
         body: &[u8],
     ) -> Result<(), StatusCode> {
         Admission {
@@ -49,8 +49,8 @@ fn joined_bytes(path: &str) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn wire_headers(exchange: &Value) -> erp4us_messaging::HeaderMap {
-    let mut headers = erp4us_messaging::HeaderMap::new();
+fn wire_headers(exchange: &Value) -> nabs_messaging::HeaderMap {
+    let mut headers = nabs_messaging::HeaderMap::new();
     for (name, value) in exchange["headers"].as_object().unwrap() {
         headers.insert(name.as_str(), value.as_str().unwrap());
     }
@@ -134,7 +134,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         tenant_id: TENANT.parse().unwrap(),
         organization_id: ORG.parse().unwrap(),
     };
-    let exchange = joined_bytes(&std::env::var("ERP4US_EXACT_HANDOFF_FILE").unwrap());
+    let exchange = joined_bytes(&std::env::var("NABS_EXACT_HANDOFF_FILE").unwrap());
     let subject = exchange["subject"].as_str().unwrap();
     let wire = wire_headers(&exchange);
     let original = exchange["body"].as_str().unwrap().as_bytes();
@@ -142,18 +142,18 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     let uuid = |value: &Value| serde_json::from_value::<Uuid>(value.clone()).unwrap();
     let peer = InventoryPeer::new(
         u16::try_from(exchange["port"].as_u64().unwrap()).unwrap(),
-        std::env::var("ERP4US_EXACT_TEST_PEER")
+        std::env::var("NABS_EXACT_TEST_PEER")
             .unwrap()
             .parse()
             .unwrap(),
     );
-    let caller = std::env::var("ERP4US_EXACT_TEST_CALLER")
+    let caller = std::env::var("NABS_EXACT_TEST_CALLER")
         .unwrap()
         .parse()
         .unwrap();
     let binding = InventoryBinding {
         scope,
-        publisher: "erp4us.inventory",
+        publisher: "nabs.inventory",
     };
     let local = headers(TENANT, ORG);
     let buyer_grants = [
@@ -275,7 +275,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         (subject.replace(".netted.v2", ".netted.v1"), wire.clone()),
         (subject.to_owned(), {
             let mut headers = wire.clone();
-            headers.insert("Erp4us-Schema-Version", "2.0.1");
+            headers.insert("Nabs-Schema-Version", "2.0.1");
             headers
         }),
     ] {
@@ -286,7 +286,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
     }
     for denied in [
         InventoryBinding {
-            publisher: "erp4us.sales",
+            publisher: "nabs.sales",
             ..binding
         },
         InventoryBinding {
@@ -316,7 +316,7 @@ async fn mongo_claims_and_issues_exact_allocations_once() {
         Err(StatusCode::FORBIDDEN)
     );
     let mut wrong_source = event.clone();
-    wrong_source["sourceService"] = json!("erp4us.sales");
+    wrong_source["sourceService"] = json!("nabs.sales");
     assert_eq!(
         store
             .register(
@@ -1116,7 +1116,7 @@ async fn check_receipt_audit(
     scope: Scope,
 ) {
     let records = store.collection(ORDERS);
-    let key = doc! {"_id": order_key(erp4us_identity::Scope {
+    let key = doc! {"_id": order_key(nabs_identity::Scope {
         tenant: scope.tenant_id, organization: scope.organization_id, actor: ACTOR,
     }, id)};
     let original = records.find_one(key.clone()).await.unwrap().unwrap();
@@ -1149,7 +1149,7 @@ async fn serve_receipt_source(db: Database, issued: &[Value]) {
         response::IntoResponse,
         routing::get,
     };
-    let handoff = std::env::var("ERP4US_EXACT_HANDOFF_FILE").unwrap();
+    let handoff = std::env::var("NABS_EXACT_HANDOFF_FILE").unwrap();
     let folder = Path::new(&handoff).parent().unwrap();
     let auth = Auth::load(
         folder

@@ -1,6 +1,6 @@
 use super::*;
 use crate::material_plan::{canonical_id, canonical_uuid, required_revision};
-use erp4us_messaging::Version;
+use nabs_messaging::Version;
 use serde::{Deserialize, Serialize};
 
 pub(super) const SCHEMA: i32 = 1;

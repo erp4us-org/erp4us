@@ -24,7 +24,7 @@ mod supplier_catalog;
 mod supplier_price_preview;
 mod units;
 
-use erp4us_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
+use nabs_service_runtime::{config, lifecycle::ShutdownSignal, mongo};
 use std::{env, io, net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 
@@ -38,7 +38,7 @@ async fn main() -> io::Result<()> {
     let uri = config::required("MASTER_DATA_MONGODB_URI").map_err(io::Error::other)?;
     if let Some(command) = env::args().nth(1) {
         if command == "seed-preview-catalog-v1" {
-            if env::var("ERP4US_DISPOSABLE_CATALOG_SEED").as_deref() != Ok("1") {
+            if env::var("NABS_DISPOSABLE_CATALOG_SEED").as_deref() != Ok("1") {
                 return Err(io::Error::other(
                     "Catalog seed requires the disposable Compose profile",
                 ));
@@ -49,16 +49,16 @@ async fn main() -> io::Result<()> {
         if command != "seed-preview-partners" {
             return Err(io::Error::other("Unknown Master Data command"));
         }
-        let scope = erp4us_identity::Scope {
-            tenant: seed_scope("ERP4US_SEED_TENANT")?,
-            organization: seed_scope("ERP4US_SEED_ORGANIZATION")?,
-            actor: seed_scope("ERP4US_SEED_ACTOR")?,
+        let scope = nabs_identity::Scope {
+            tenant: seed_scope("NABS_SEED_TENANT")?,
+            organization: seed_scope("NABS_SEED_ORGANIZATION")?,
+            actor: seed_scope("NABS_SEED_ACTOR")?,
         };
         let store = open_store(&uri).await?;
         return partners::seed_preview(scope, &store).await;
     }
-    let identity_policy = config::required("ERP4US_IDENTITY_POLICY").map_err(io::Error::other)?;
-    let issuer_keys = config::required("ERP4US_ISSUER_JWKS").map_err(io::Error::other)?;
+    let identity_policy = config::required("NABS_IDENTITY_POLICY").map_err(io::Error::other)?;
+    let issuer_keys = config::required("NABS_ISSUER_JWKS").map_err(io::Error::other)?;
     let (auth, users) = identity_directory::load_identity(&identity_policy, &issuer_keys)?;
     let session = session::Session::load(
         auth.clone(),
@@ -70,10 +70,10 @@ async fn main() -> io::Result<()> {
         .with_image_storage(object_storage::ObjectStorage::from_env()?)
         .with_documents(company_profile::Documents::from_env()?);
     // The existing bind setting also defaults on non-Unicode input.
-    let address = env::var("ERP4US_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let address = env::var("NABS_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let address: SocketAddr = address
         .parse()
-        .map_err(|_| io::Error::other("ERP4US_BIND must be a socket address"))?;
+        .map_err(|_| io::Error::other("NABS_BIND must be a socket address"))?;
     let listener = TcpListener::bind(address).await?;
     let signal = ShutdownSignal::install()?;
     tracing::info!(address = %listener.local_addr()?, "Master Data listening");
@@ -82,7 +82,7 @@ async fn main() -> io::Result<()> {
     let result = axum::serve(
         listener,
         http::router(store, auth, session, users).layer(axum::middleware::map_response(
-            erp4us_owner_http::problem::fill_empty_errors,
+            nabs_owner_http::problem::fill_empty_errors,
         )),
     )
     .with_graceful_shutdown(signal.recv())

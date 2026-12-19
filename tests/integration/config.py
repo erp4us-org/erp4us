@@ -10,12 +10,12 @@ from smoke import env, mongo_eval
 
 
 WIRE_HEADERS = {
-    "protocolVersion": "Erp4us-Protocol-Version",
-    "schemaVersion": "Erp4us-Schema-Version",
-    "serviceVersion": "Erp4us-Service-Version",
-    "messageId": "Erp4us-Message-Id",
-    "correlationId": "Erp4us-Correlation-Id",
-    "sourceService": "Erp4us-Source",
+    "protocolVersion": "Nabs-Protocol-Version",
+    "schemaVersion": "Nabs-Schema-Version",
+    "serviceVersion": "Nabs-Service-Version",
+    "messageId": "Nabs-Message-Id",
+    "correlationId": "Nabs-Correlation-Id",
+    "sourceService": "Nabs-Source",
 }
 
 
@@ -33,7 +33,7 @@ def query_snapshot(compose, example, *, check_invalid=False):
         body = {**example, "messageId": message_id, "correlationId": message_id, **overrides}
         headers = wire_headers(body)
         if "tenantId" in body:
-            headers["Erp4us-Tenant-Id"] = body["tenantId"]
+            headers["Nabs-Tenant-Id"] = body["tenantId"]
         block = "\r\n".join(["NATS/1.0", *(f"{k}: {v}" for k, v in headers.items()), "", ""])
         payload = json.dumps(body, ensure_ascii=True, separators=(",", ":"))
         commands.extend([
@@ -71,7 +71,7 @@ def main():
     get = examples["query"]["messageType"]
     changed = examples["changed"]["messageType"]
     heartbeat = "v1.diagnostics.system.article-delivery.event.service.heartbeat.v1"
-    stream = "ERP4US_CONFIG_EVENTS_V1"
+    stream = "NABS_CONFIG_EVENTS_V1"
 
     def operator(*args, check=True):
         return subprocess.run([*compose, "run", "--rm", "--no-deps", *args],
@@ -152,7 +152,7 @@ def main():
     for name, value in wire_headers(event).items():
         assert headers[name.lower()] == value
     assert headers["nats-msg-id"] == event["messageId"]
-    assert not {"erp4us-tenant-id", "erp4us-organization-id"}.intersection(headers)
+    assert not {"nabs-tenant-id", "nabs-organization-id"}.intersection(headers)
     assert heartbeats(5) == 0
 
     # A reader that missed the live event and a restarted owner still recover from storage.

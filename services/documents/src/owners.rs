@@ -6,10 +6,10 @@
 //! the owner can only authorize reads.
 use crate::model::Entity;
 use axum::http::{HeaderMap, StatusCode, header};
-use erp4us_identity::Scope;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
+use nabs_identity::Scope;
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, time::Duration};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
@@ -254,8 +254,8 @@ impl Owners {
             .header(header::HOST, &owner.host)
             .header(header::CONNECTION, "close")
             .header(header::AUTHORIZATION, bearer)
-            .header("X-Erp4us-Tenant", scope.tenant.to_string())
-            .header("X-Erp4us-Organization", scope.organization.to_string())
+            .header("X-Nabs-Tenant", scope.tenant.to_string())
+            .header("X-Nabs-Organization", scope.organization.to_string())
             .body(Empty::<Bytes>::new())
         else {
             return Printable::Refused(Verdict::Unavailable);
@@ -333,8 +333,8 @@ async fn read_status(
         .header(header::HOST, host)
         .header(header::CONNECTION, "close")
         .header(header::AUTHORIZATION, bearer)
-        .header("X-Erp4us-Tenant", scope.tenant.to_string())
-        .header("X-Erp4us-Organization", scope.organization.to_string())
+        .header("X-Nabs-Tenant", scope.tenant.to_string())
+        .header("X-Nabs-Organization", scope.organization.to_string())
         .body(Empty::<Bytes>::new())
         .ok()?;
     timeout(OWNER_TIMEOUT, async move {

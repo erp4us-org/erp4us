@@ -1,11 +1,11 @@
 use crate::lifecycle::{Approval, Phase, Transition, audit};
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, Database,
     bson::{Document, doc},
     error::{Error, ErrorKind, WriteFailure},
     options::{Acknowledgment, CollectionOptions, ReadConcern, ReturnDocument, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;

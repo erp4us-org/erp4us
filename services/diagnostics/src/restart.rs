@@ -13,11 +13,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use erp4us_identity::{Auth, ORGANIZATION_HEADER, TENANT_HEADER};
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
+use nabs_identity::{Auth, ORGANIZATION_HEADER, TENANT_HEADER};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -41,7 +41,7 @@ const MAX_CHANGES: usize = 100;
 const MAX_TEXT: usize = 300;
 
 /// The services the host agent may restart or update one at a time. Diagnostics itself,
-/// Keycloak and the one-shot jobs are updated with the whole installation (`erpctl update`).
+/// Keycloak and the one-shot jobs are updated with the whole installation (`nabsctl update`).
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum ServiceId {
@@ -561,7 +561,7 @@ impl Boundary {
 }
 
 pub(super) fn routes(auth: Auth) -> Router {
-    let deployment = std::env::var("ERP4US_RESTART_DEPLOYMENT_ID")
+    let deployment = std::env::var("NABS_RESTART_DEPLOYMENT_ID")
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .filter(|id| !id.is_nil());
@@ -740,7 +740,7 @@ struct Releases {
     whats_new: Vec<ReleaseNotes>,
     components: Vec<Component>,
     /// What every reachable service reports on `GET /v1/version`, Diagnostics first.
-    builds: Vec<erp4us_service_runtime::version::Version>,
+    builds: Vec<nabs_service_runtime::version::Version>,
 }
 
 async fn releases(State(boundary): State<Arc<Boundary>>) -> Response {

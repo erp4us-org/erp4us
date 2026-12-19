@@ -1,6 +1,6 @@
-# Working in erp4us
+# Working in NABS
 
-erp4us is a free, self-hostable ERP for small businesses. Instead of menus and tables, an assistant
+NABS is a free, self-hostable ERP for small businesses. Instead of menus and tables, an assistant
 answers questions and prepares actions; people confirm. Read [ROADMAP.md](ROADMAP.md) for the
 current goal and [docs/architecture.md](docs/architecture.md) for the boundaries.
 
@@ -23,7 +23,7 @@ preview slices or demo-only code paths.
 - **Exact numbers.** Quantities carry a unit, money carries a currency, both use exact decimals.
 - **Durable events** use the transactional outbox; consumers are idempotent. No exactly-once assumptions.
 - **No panics in request paths.** Typed errors, `problem+json` responses.
-- Shared *technical* code lives in [erp4us-sdk](https://github.com/erp4us-org/erp4us-sdk), pinned by
+- Shared *technical* code lives in [sdk](https://github.com/notbs-org/sdk), pinned by
   Git revision in `Cargo.toml`. Business rules stay in the owning service.
 - Never commit secrets or real business data. Test data is synthetic.
 
@@ -46,6 +46,6 @@ Keep READMEs short; code and tests are the documentation of behavior.
 
 ## Product principles
 
-[Manifest](https://github.com/erp4us-org/.github/blob/main/MANIFESTO.md) · [Vision](https://github.com/erp4us-org/.github/blob/main/VISION.md) · [English manifesto](https://github.com/erp4us-org/.github/blob/main/MANIFESTO.en.md) · [English vision](https://github.com/erp4us-org/.github/blob/main/VISION.en.md)
+[Manifest](https://github.com/notbs-org/.github/blob/main/MANIFESTO.md) · [Vision](https://github.com/notbs-org/.github/blob/main/VISION.md) · [English manifesto](https://github.com/notbs-org/.github/blob/main/MANIFESTO.en.md) · [English vision](https://github.com/notbs-org/.github/blob/main/VISION.en.md)
 
 Before adding a field or approval, trace the order from quotation to shipment. Can the owning service supply the fact once so purchasing and sales do not re-enter it? Preserve authorization, audit evidence and explicit confirmation.

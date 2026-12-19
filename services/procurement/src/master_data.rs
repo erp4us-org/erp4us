@@ -1,7 +1,7 @@
 //! Bounded reads from the fixed Master Data owner, forwarding the caller's verified scope.
 use crate::{Scope, owner_http};
 use axum::http::HeaderValue;
-use erp4us_owner_http::hyper_transport::Peer;
+use nabs_owner_http::hyper_transport::Peer;
 use serde_json::Value;
 use std::{env, io, sync::OnceLock};
 
@@ -9,7 +9,7 @@ pub(super) mod articles;
 
 // Compose owner unless operators move it. No client-selected endpoint or redirect.
 const OWNER: &str = "master-data:8080";
-const SETTING: &str = "ERP4US_PROCUREMENT_MASTER_DATA_AUTHORITY";
+const SETTING: &str = "NABS_PROCUREMENT_MASTER_DATA_AUTHORITY";
 static AUTHORITY: OnceLock<String> = OnceLock::new();
 const MAX_RESPONSE_BYTES: usize = 65_536;
 

@@ -1,5 +1,5 @@
 //! Master Data's configuration and integrity checks for private Article images.
-use erp4us_s3::{PutMode, Settings, Storage};
+use nabs_s3::{PutMode, Settings, Storage};
 use sha2::{Digest, Sha256};
 use std::{io, path::Path, time::Duration};
 
@@ -88,7 +88,7 @@ impl ObjectStorage {
                 tracing::warn!(%error, "Article image PUT failed");
                 if matches!(
                     error,
-                    erp4us_s3::StorageError::Timeout | erp4us_s3::StorageError::Unavailable
+                    nabs_s3::StorageError::Timeout | nabs_s3::StorageError::Unavailable
                 ) && self
                     .get(key)
                     .await
@@ -104,7 +104,7 @@ impl ObjectStorage {
 
     pub(crate) async fn get(&self, key: &str) -> Result<Vec<u8>, StorageError> {
         self.transport.get(key).await.map_err(|error| {
-            if error == erp4us_s3::StorageError::NotFound {
+            if error == nabs_s3::StorageError::NotFound {
                 StorageError::NotFound
             } else {
                 unavailable(error)
@@ -117,7 +117,7 @@ impl ObjectStorage {
     }
 }
 
-fn unavailable(error: erp4us_s3::StorageError) -> StorageError {
+fn unavailable(error: nabs_s3::StorageError) -> StorageError {
     tracing::warn!(%error, "Article image storage request failed");
     StorageError::Unavailable
 }

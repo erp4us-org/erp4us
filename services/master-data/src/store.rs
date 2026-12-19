@@ -309,7 +309,7 @@ impl Store {
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|error| InsertError::Database(Error::custom(error)))?;
         let message_id = Uuid::new_v4().to_string();
-        use erp4us_messaging::{Kind, Layer, Route, Scope};
+        use nabs_messaging::{Kind, Layer, Route, Scope};
         let subject = Route {
             layer: Layer::Business,
             domain: "master-data",
@@ -331,7 +331,7 @@ impl Store {
             "actor": { "kind": "user", "id": article.created_by.to_string() },
             "correlationId": message_id,
             "traceparent": traceparent,
-            "sourceService": "erp4us.master-data",
+            "sourceService": "nabs.master-data",
             "payload": { "articleId": article.id.to_string(), "revision": article.revision },
         })
     }

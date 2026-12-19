@@ -16,8 +16,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::Auth;
 use mongodb::bson::DateTime;
+use nabs_identity::Auth;
 use serde::{Deserialize, Deserializer, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -41,7 +41,7 @@ struct Api {
 impl Api {
     async fn sales_line(
         &self,
-        scope: erp4us_identity::Scope,
+        scope: nabs_identity::Scope,
         line: Line,
     ) -> Result<SalesLine, Rejection> {
         let sales = SalesLine {

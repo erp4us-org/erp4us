@@ -2,7 +2,7 @@
 //! confirmation, changes and cancellations, shipments, service lines done, invoices and
 //! payments. Nothing is written twice; a fact the record never kept is not in its timeline.
 use super::{CommandKind, SavedOrder, invoice::SavedInvoice};
-use erp4us_record_file::{Attachment, Entry, Link, RecordRef, Severity, Source, Timeline};
+use nabs_record_file::{Attachment, Entry, Link, RecordRef, Severity, Source, Timeline};
 use uuid::Uuid;
 
 pub(crate) const ORDER: &str = "sales-order";
@@ -286,7 +286,7 @@ pub(crate) mod tests {
     use super::super::Confirmation;
     use super::*;
     use crate::domain::{CreateDraft, Draft, Product, shipment_fixture};
-    use erp4us_identity::Scope;
+    use nabs_identity::Scope;
     use serde_json::json;
 
     pub(crate) fn order() -> SavedOrder {
@@ -300,7 +300,7 @@ pub(crate) mod tests {
             customer_id: Uuid::from_u128(6),
             sku: "NM-1000".into(),
             product_revision: "A".into(),
-            quantity: erp4us_values::Quantity::parse("2", "EA").unwrap(),
+            quantity: nabs_values::Quantity::parse("2", "EA").unwrap(),
             shipment_terms: None,
         };
         let address = json!({

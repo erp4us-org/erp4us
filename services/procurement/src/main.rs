@@ -29,8 +29,8 @@ mod supplier_quotes;
 mod terms;
 mod terms_store;
 
-use erp4us_service_runtime::{config, mongo, telemetry};
 use mongodb::Client;
+use nabs_service_runtime::{config, mongo, telemetry};
 use serde::{Deserialize, Serialize};
 use std::{
     env,

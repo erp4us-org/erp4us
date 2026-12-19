@@ -1,8 +1,8 @@
 //! Deliver a committed receipt without changing its identity or owner bytes.
 
 use super::{COMMIT_LIMIT, DB_LIMIT, Organization, RECEIPTS, Store, fact, majority_write, records};
-use erp4us_messaging::{Envelope, JetStream};
 use mongodb::bson::{DateTime, Document, doc};
+use nabs_messaging::{Envelope, JetStream};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -18,8 +18,8 @@ pub(crate) async fn relay_automation_receipts(
     warehouse: crate::preview::Warehouse,
 ) -> std::io::Result<()> {
     use crate::preview;
-    use erp4us_messaging::{ConnectOptions, Connection};
     use mongodb::{IndexModel, options::IndexOptions};
+    use nabs_messaging::{ConnectOptions, Connection};
     use std::{io, time::Duration};
     use tokio::time::sleep;
 

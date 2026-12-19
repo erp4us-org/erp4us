@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 pub const FACETS_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const ADDITIONAL_FACET_HEADERS: &[(&str, &str)] = &[
-    ("X-Erp4us-Classification-Constraints", "numeric-range"),
+    ("X-Nabs-Classification-Constraints", "numeric-range"),
     crate::classified::MULTI_SELECT,
 ];
 

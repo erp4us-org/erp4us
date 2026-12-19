@@ -2,12 +2,12 @@
 
 use super::{Accepted, DB_LIMIT, DispatchStore};
 use crate::store::dispatch::wire::ShipComplete;
-use erp4us_messaging::{Envelope, JetStream};
 use mongodb::{
     IndexModel,
     bson::{Document, doc},
     options::{Hint, IndexOptions, ReadConcern},
 };
+use nabs_messaging::{Envelope, JetStream};
 use tokio::time::timeout;
 use uuid::Uuid;
 

@@ -20,8 +20,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
-use erp4us_owner_http::set_no_store_bearer_headers;
+use nabs_identity::{Auth, Denial, ORGANIZATION_HEADER, TENANT_HEADER};
+use nabs_owner_http::set_no_store_bearer_headers;
 use serde::{Deserialize, Serialize};
 use std::{env, future::Future, io, sync::Arc, time::Duration};
 use tokio::{
@@ -116,7 +116,7 @@ fn authorize(
     auth: &Auth,
     headers: &HeaderMap,
     permission: &str,
-) -> Result<erp4us_identity::Scope, StatusCode> {
+) -> Result<nabs_identity::Scope, StatusCode> {
     let scope = auth
         .authorize(headers, permission)
         .map_err(Denial::scoped_http_status)?;
@@ -137,8 +137,8 @@ fn actor_name(
         .map_err(Denial::scoped_http_status)
 }
 
-impl From<erp4us_identity::Scope> for Scope {
-    fn from(scope: erp4us_identity::Scope) -> Self {
+impl From<nabs_identity::Scope> for Scope {
+    fn from(scope: nabs_identity::Scope) -> Self {
         Self {
             tenant_id: scope.tenant,
             organization_id: scope.organization,
@@ -441,7 +441,7 @@ fn purchase_identity(
     auth: &Auth,
     headers: &HeaderMap,
     issue: bool,
-) -> Result<erp4us_identity::Scope, StatusCode> {
+) -> Result<nabs_identity::Scope, StatusCode> {
     let identity = authorize(auth, headers, READ_PURCHASE_PERMISSION)?;
     if issue {
         authorize(auth, headers, ISSUE_PURCHASE_PERMISSION)?;
@@ -450,9 +450,9 @@ fn purchase_identity(
 }
 
 fn canonical_identity(
-    identity: erp4us_identity::Scope,
+    identity: nabs_identity::Scope,
     headers: &HeaderMap,
-) -> Result<erp4us_identity::Scope, StatusCode> {
+) -> Result<nabs_identity::Scope, StatusCode> {
     if identity.actor.is_nil() {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -496,7 +496,7 @@ fn receipt_source_request(
     auth: &Auth,
     headers: &HeaderMap,
     plan: &str,
-) -> Result<(erp4us_identity::Scope, Uuid), StatusCode> {
+) -> Result<(nabs_identity::Scope, Uuid), StatusCode> {
     let identity = authorize(auth, headers, READ_RECEIPT_SOURCE_PERMISSION);
     // A verified token with a malformed selector has no canonical scope.
     if matches!(identity, Err(StatusCode::FORBIDDEN)) {
@@ -648,21 +648,20 @@ async fn get_receipt_status(
 
 pub(super) async fn serve() -> io::Result<()> {
     let automation_receipts = crate::receipt_projection::enabled()?;
-    let lifecycle_enabled = line_lifecycle_http::enabled(
-        env::var("ERP4US_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref(),
-    )?;
-    let receipt_timing_enabled =
-        match env::var("ERP4US_PROCUREMENT_RECEIPT_TIMING_PROOF").as_deref() {
-            Err(env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") => true,
-            _ => {
-                return Err(io::Error::other(
-                    "Invalid Procurement receipt timing proof setting",
-                ));
-            }
-        };
+    let lifecycle_enabled =
+        line_lifecycle_http::enabled(env::var("NABS_PROCUREMENT_LINE_LIFECYCLE_PROOF").as_deref())?;
+    let receipt_timing_enabled = match env::var("NABS_PROCUREMENT_RECEIPT_TIMING_PROOF").as_deref()
+    {
+        Err(env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => {
+            return Err(io::Error::other(
+                "Invalid Procurement receipt timing proof setting",
+            ));
+        }
+    };
     let delivery_explanation_enabled =
-        match env::var("ERP4US_PROCUREMENT_DELIVERY_EXPLANATION_PROOF").as_deref() {
+        match env::var("NABS_PROCUREMENT_DELIVERY_EXPLANATION_PROOF").as_deref() {
             Err(env::VarError::NotPresent) | Ok("0") => false,
             Ok("1") => true,
             _ => {
@@ -672,8 +671,8 @@ pub(super) async fn serve() -> io::Result<()> {
             }
         };
     let auth = Auth::load(
-        &required("ERP4US_IDENTITY_POLICY")?,
-        &required("ERP4US_ISSUER_JWKS")?,
+        &required("NABS_IDENTITY_POLICY")?,
+        &required("NABS_ISSUER_JWKS")?,
     )?;
     let budget_policy = budget_approvals::load_policy()?.map(Arc::new);
     let store = Store::open().await?;
@@ -711,8 +710,8 @@ pub(super) async fn serve() -> io::Result<()> {
     let ready = store.clone();
     let operations = Arc::new(Semaphore::new(MAX_OPERATIONS));
     let ready_operations = operations.clone();
-    let bind = env::var("ERP4US_BIND").unwrap_or_else(|_| {
-        let port = env::var("ERP4US_PROCUREMENT_PORT").unwrap_or_else(|_| "8094".into());
+    let bind = env::var("NABS_BIND").unwrap_or_else(|_| {
+        let port = env::var("NABS_PROCUREMENT_PORT").unwrap_or_else(|_| "8094".into());
         format!("127.0.0.1:{port}")
     });
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -720,7 +719,7 @@ pub(super) async fn serve() -> io::Result<()> {
         listener,
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
-            .merge(erp4us_service_runtime::version::router("procurement"))
+            .merge(nabs_service_runtime::version::router("procurement"))
             .route(
                 "/health/ready",
                 get(move || async move {
@@ -815,7 +814,7 @@ pub(super) async fn serve() -> io::Result<()> {
                 operations,
             })
             .layer(axum::middleware::map_response(
-                erp4us_owner_http::problem::fill_empty_errors,
+                nabs_owner_http::problem::fill_empty_errors,
             )),
     )
     .await

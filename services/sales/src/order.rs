@@ -17,7 +17,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, post},
 };
-use erp4us_identity::NamedScope;
+use nabs_identity::NamedScope;
 use uuid::Uuid;
 
 const CHANGE: &str = "sales.order.change";

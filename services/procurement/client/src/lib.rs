@@ -15,10 +15,10 @@ pub use confirmation::{
     RequestedDelivery,
 };
 pub use directory::{DirectoryBrowse, DirectoryEntry, DirectoryOptions, DirectoryPage};
-pub use erp4us_owner_http::{
+pub use issued::{IssuedPurchaseBatch, IssuedPurchaseLine, IssuedPurchaseOrder, SupplierSnapshot};
+pub use nabs_owner_http::{
     AsyncScopedTransport, Method, Request, Response, Scope, ScopedTransport,
 };
-pub use issued::{IssuedPurchaseBatch, IssuedPurchaseLine, IssuedPurchaseOrder, SupplierSnapshot};
 pub use receipt::{
     Delivery, ExpectedPurchaseSupply, ExpectedSupplyLine, PurchaseReceiptSource,
     PurchaseReceiptSourceLine, PurchaseReceiptStatus, RECEIPT_SOURCE_MAX_BYTES, ReceiptEvidence,

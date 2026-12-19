@@ -6,7 +6,7 @@
   "properties": {
     "messageType": { "const": "business.master-data.article.registered.v1" },
     "schemaVersion": { "const": 1 },
-    "sourceService": { "const": "erp4us.master-data" },
+    "sourceService": { "const": "nabs.master-data" },
     "payload": {
       "type": "object",
       "required": ["articleId", "revision"],

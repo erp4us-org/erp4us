@@ -1,4 +1,4 @@
-use erp4us_values::{Currency, Decimal, Money, Quantity, UnitPrice, ValueContext, ValueError};
+use nabs_values::{Currency, Decimal, Money, Quantity, UnitPrice, ValueContext, ValueError};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use time::{Date, Month};
 use uuid::Uuid;
@@ -212,7 +212,7 @@ impl CreateDraft {
 }
 
 pub(crate) fn valid_sku(value: &str) -> bool {
-    erp4us_article_code::is_valid(value)
+    nabs_article_code::is_valid(value)
 }
 
 pub(crate) fn valid_product_revision(value: &str) -> bool {
@@ -240,8 +240,8 @@ pub(crate) struct Profile {
     language: String,
 }
 
-impl From<erp4us_partner_catalog::Address> for Address {
-    fn from(address: erp4us_partner_catalog::Address) -> Self {
+impl From<nabs_partner_catalog::Address> for Address {
+    fn from(address: nabs_partner_catalog::Address) -> Self {
         Self {
             street: address.street,
             postal_code: address.postal_code,
@@ -275,7 +275,7 @@ impl Customer {
     }
 
     pub(crate) fn from_partner(
-        partner: erp4us_partner_catalog::Partner,
+        partner: nabs_partner_catalog::Partner,
         expected: Uuid,
     ) -> Option<Self> {
         let profile = partner
@@ -285,7 +285,7 @@ impl Customer {
             && partner.revision > 0
             && partner
                 .roles
-                .contains(&erp4us_partner_catalog::Role::Customer))
+                .contains(&nabs_partner_catalog::Role::Customer))
         .then_some(Self {
             id: partner.id,
             revision: partner.revision,

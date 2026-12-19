@@ -252,7 +252,7 @@ impl Store {
 
     async fn issue_in(
         &self,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         command: Command,
         policy: &Policy,
         now: Timestamp,
@@ -452,7 +452,7 @@ impl Store {
 
     async fn approve_in(
         &self,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         target: Command,
         command: &budget_approvals::Command,
         (policy, now): (&Policy, Timestamp),

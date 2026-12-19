@@ -3,7 +3,6 @@ use super::{
     canonical_id,
 };
 use axum::http::StatusCode;
-use erp4us_identity::Scope;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database, IndexModel,
@@ -11,6 +10,7 @@ use mongodb::{
     error::{Error, ErrorKind, WriteFailure},
     options::{CollectionOptions, IndexOptions, ReadConcern, WriteConcern},
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, future::IntoFuture, time::Duration};
 use tokio::time::timeout;

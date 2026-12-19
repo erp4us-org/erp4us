@@ -1,5 +1,5 @@
 x-delivery: &delivery
-  image: ${COMPOSE_PROJECT_NAME:-erp4us}-article-delivery
+  image: ${COMPOSE_PROJECT_NAME:-nabs}-article-delivery
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -45,13 +45,13 @@ services:
         condition: service_healthy
   receipts-db-init:
     image: mongo:8.0.38@sha256:479e85ced54ffb8a40dade1dcde2da2a9ae858515b9415e9cc54bfb8f0575d01
-    entrypoint: ["/bin/sh", "/opt/erp4us/init-receipts-db.sh"]
+    entrypoint: ["/bin/sh", "/opt/nabs/init-receipts-db.sh"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: dev_mongo_admin
       MONGO_INITDB_ROOT_PASSWORD: ${DEV_MONGO_ROOT_PASSWORD:?Run sh scripts/init-dev.sh first}
       DEV_RECEIPTS_MONGO_PASSWORD: ${DEV_RECEIPTS_MONGO_PASSWORD:?Run sh scripts/init-dev.sh first}
     volumes:
-      - ./infrastructure/compose/init-receipts-db.sh:/opt/erp4us/init-receipts-db.sh:ro
+      - ./infrastructure/compose/init-receipts-db.sh:/opt/nabs/init-receipts-db.sh:ro
     depends_on:
       mongo:
         condition: service_healthy
@@ -62,8 +62,8 @@ services:
     environment:
       NATS_USER: article_relay
       NATS_PASSWORD: ${DEV_NATS_RELAY_PASSWORD:?Run sh scripts/init-dev.sh first}
-      HEARTBEAT_SECONDS: ${ERP4US_HEARTBEAT_SECONDS:-15}
-      MONGODB_URI: mongodb://master_data_app:${DEV_MASTER_DATA_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/master_data?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+      HEARTBEAT_SECONDS: ${NABS_HEARTBEAT_SECONDS:-15}
+      MONGODB_URI: mongodb://master_data_app:${DEV_MASTER_DATA_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/master_data?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
     depends_on:
       master-data:
         condition: service_started
@@ -76,7 +76,7 @@ services:
     environment:
       NATS_USER: article_receipts
       NATS_PASSWORD: ${DEV_NATS_RECEIPTS_PASSWORD:?Run sh scripts/init-dev.sh first}
-      MONGODB_URI: mongodb://article_receipts_app:${DEV_RECEIPTS_MONGO_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/article_receipts?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+      MONGODB_URI: mongodb://article_receipts_app:${DEV_RECEIPTS_MONGO_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/article_receipts?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
     depends_on:
       receipts-db-init:
         condition: service_completed_successfully
@@ -88,7 +88,7 @@ services:
     environment:
       NATS_USER: article_replay
       NATS_PASSWORD: ${DEV_NATS_REPLAY_PASSWORD:?Generate a local replay password}
-      MONGODB_URI: mongodb://article_receipts_app:${DEV_RECEIPTS_MONGO_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/article_receipts?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+      MONGODB_URI: mongodb://article_receipts_app:${DEV_RECEIPTS_MONGO_PASSWORD:?Run sh scripts/init-dev.sh first}@mongo:27017/article_receipts?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
   article-config-reader:
     <<: *delivery
     profiles: ["operator"]

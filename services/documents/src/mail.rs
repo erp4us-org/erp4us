@@ -3,7 +3,7 @@
 //! A company has one or more mailboxes; each carries purposes (`sales`, `purchasing`,
 //! `invoices_in`, `invoices_out`, `service`, `general`). One mailbox may carry all of them, or
 //! the company splits them (`einkauf@` for purchasing, `rechnung@` for invoices). Settings come
-//! from an operator file named by `ERP4US_DOCUMENTS_MAIL_FILE` or, where the file has none for a
+//! from an operator file named by `NABS_DOCUMENTS_MAIL_FILE` or, where the file has none for a
 //! company, from Administration. Passwords are never logged or returned. Server replies can
 //! echo account details, so every failure is reduced to a fixed sentence in plain words.
 use async_imap::error::Error as ImapError;
@@ -72,7 +72,7 @@ pub(crate) struct Imap {
     pub(crate) password: Secret,
     #[serde(default = "inbox")]
     pub(crate) folder: String,
-    /// Where a mail deleted in erp4us is moved; it stays restorable in the mail program.
+    /// Where a mail deleted in NABS is moved; it stays restorable in the mail program.
     #[serde(default = "trash")]
     pub(crate) trash_folder: String,
 }
@@ -355,7 +355,7 @@ impl Mailboxes {
     }
 
     pub(crate) fn from_env() -> io::Result<Self> {
-        let Some(path) = std::env::var_os("ERP4US_DOCUMENTS_MAIL_FILE") else {
+        let Some(path) = std::env::var_os("NABS_DOCUMENTS_MAIL_FILE") else {
             return Ok(Self::default());
         };
         let text = std::fs::read_to_string(path)
@@ -803,7 +803,7 @@ fn file_name_param(name: &str) -> String {
 /// A plain-text message with attachments as `multipart/mixed`; inputs are already validated
 /// to hold no line breaks in header fields.
 pub(crate) fn compose(mail: &Outgoing<'_>) -> Vec<u8> {
-    let boundary = format!("erp4us-{}", Uuid::new_v4().simple());
+    let boundary = format!("nabs-{}", Uuid::new_v4().simple());
     let mut out = format!(
         "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: {}\r\n",
         mail.from,

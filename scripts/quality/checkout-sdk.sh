@@ -6,7 +6,7 @@ if [ "$#" -ne 1 ]; then
     exit 2
 fi
 
-url=https://github.com/erp4us-org/erp4us-sdk
+url=https://github.com/notbs-org/sdk
 revision=$(python3 - "$url" <<'PY'
 import re
 import sys
@@ -14,7 +14,7 @@ import tomllib
 
 with open("Cargo.toml", "rb") as manifest:
     dependencies = tomllib.load(manifest)["workspace"]["dependencies"]
-names = ("erp4us-identity", "erp4us-messaging")
+names = ("nabs-identity", "nabs-messaging")
 revision = dependencies[names[0]].get("rev", "")
 if not re.fullmatch(r"[a-f0-9]{40}", revision) or any(
     dependencies[name].get("git") != sys.argv[1] or dependencies[name].get("rev") != revision

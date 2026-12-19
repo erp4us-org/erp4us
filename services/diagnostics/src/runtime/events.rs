@@ -35,7 +35,7 @@ struct EventPolicy {
 
 impl EventCatalog {
     pub(super) fn load(path: &Path) -> io::Result<Self> {
-        let invalid = || io::Error::other("ERP4US_DIAGNOSTICS_EVENT_CATALOG_FILE is invalid");
+        let invalid = || io::Error::other("NABS_DIAGNOSTICS_EVENT_CATALOG_FILE is invalid");
         let raw = read_config(path, 64 * 1024).map_err(|_| invalid())?;
         Self::parse(&raw).ok_or_else(invalid)
     }

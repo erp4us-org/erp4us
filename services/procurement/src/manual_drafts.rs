@@ -7,7 +7,7 @@ use crate::{
     material_plan::{canonical_id, canonical_uuid},
     terms::{Currency, Supplier, UnitPrice},
 };
-use erp4us_values::{Decimal, UnitCode};
+use nabs_values::{Decimal, UnitCode};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use url::Url;
 use uuid::Uuid;

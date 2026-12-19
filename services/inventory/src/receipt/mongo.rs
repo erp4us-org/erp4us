@@ -888,7 +888,7 @@ impl Store {
         if bin.warehouse_id != destination.warehouse {
             return Err(Reject::NotFound.into());
         }
-        let scope = erp4us_identity::Scope {
+        let scope = nabs_identity::Scope {
             tenant: command.sales.scope.tenant,
             organization: command.sales.scope.organization,
             actor: command.actor,

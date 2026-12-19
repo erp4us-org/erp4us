@@ -221,7 +221,7 @@ impl Store {
     pub(super) async fn save(
         &self,
         guard: &WriteGuard,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         target: Target,
         command: Command,
         deadline: Instant,
@@ -241,7 +241,7 @@ impl Store {
 
     async fn apply(
         &self,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         target: Target,
         command: &Command,
         session: &mut ClientSession,

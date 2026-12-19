@@ -1,22 +1,22 @@
 //! The shipment event Inventory publishes and one step of its relay.
 use super::{MAX_LINES, MAX_PIECES, MAX_SERIAL_NUMBERS, Serial, serial_number};
 use crate::values::counted;
-use erp4us_messaging::{
+use mongodb::Database;
+use nabs_messaging::{
     Actor, Contract, Delivery, Envelope, Error, JetStream, Kind, Layer, Route, Scope, Version,
 };
-use erp4us_values::Quantity;
-use mongodb::Database;
+use nabs_values::Quantity;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-const STREAM: &str = "ERP4US_BUSINESS_EVENTS_V1";
-const SOURCE: &str = "erp4us.inventory";
+const STREAM: &str = "NABS_BUSINESS_EVENTS_V1";
+const SOURCE: &str = "nabs.inventory";
 
 fn valid_item(sku: &str, revision: Option<&str>) -> bool {
-    erp4us_article_code::is_valid(sku)
+    nabs_article_code::is_valid(sku)
         && revision.is_none_or(|revision| {
             (1..=32).contains(&revision.len())
                 && revision
@@ -113,7 +113,7 @@ impl Contract for ShipmentRecorded {
 
 /// The shipment event of a shipment by the verified actor; it starts a correlation.
 pub(super) fn recorded(
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     payload: ShipmentRecorded,
 ) -> Result<Envelope<ShipmentRecorded>, Error> {
     let message_id = Uuid::new_v4();
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn the_shipment_event_is_a_tenant_fact_of_the_shipping_actor() {
-        let scope = erp4us_identity::Scope {
+        let scope = nabs_identity::Scope {
             tenant: Uuid::from_u128(1),
             organization: Uuid::from_u128(2),
             actor: Uuid::from_u128(9),

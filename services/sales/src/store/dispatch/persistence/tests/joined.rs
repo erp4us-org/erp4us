@@ -1,6 +1,6 @@
 use super::{Client, DB_LIMIT, Uuid, fixture_options};
-use erp4us_messaging::{ConnectOptions, Connection, JetStream};
 use mongodb::Database;
+use nabs_messaging::{ConnectOptions, Connection, JetStream};
 use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroU16, path::PathBuf};
 use uuid::uuid;
@@ -11,7 +11,7 @@ pub(in crate::store::dispatch::persistence) const ORGANIZATION: Uuid =
     uuid!("3e793fb5-75a7-45f6-8f66-45a58fcec674");
 
 pub(in crate::store::dispatch::persistence) fn confirmation_path() -> PathBuf {
-    std::env::var_os("ERP4US_JOINED_DISPATCH_CONFIRMATION_FILE")
+    std::env::var_os("NABS_JOINED_DISPATCH_CONFIRMATION_FILE")
         .expect("path for the saved Sales confirmation")
         .into()
 }
@@ -50,7 +50,7 @@ pub(in crate::store::dispatch::persistence) struct BrokerAccess {
 impl BrokerAccess {
     pub(in crate::store::dispatch::persistence) fn load(roles: &[&str]) -> Self {
         let access: Self = serde_json::from_str(
-            &std::env::var("ERP4US_STOCK_BROKER_TEST_ACCESS")
+            &std::env::var("NABS_STOCK_BROKER_TEST_ACCESS")
                 .unwrap_or_else(|_| panic!("missing or invalid stock broker access")),
         )
         .unwrap_or_else(|_| panic!("invalid stock broker access JSON"));

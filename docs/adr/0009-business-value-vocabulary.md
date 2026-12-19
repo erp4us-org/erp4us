@@ -20,7 +20,7 @@ and its [pinned decision brief].
 
 ### Implementation
 
-The backend [pins](../../Cargo.toml) the [shared values library](https://github.com/erp4us-org/erp4us-sdk/tree/main/crates/erp4us-values).
+The backend [pins](../../Cargo.toml) the [shared values library](https://github.com/notbs-org/sdk/tree/main/crates/nabs-values).
 New [Sales amounts](../../services/sales/src/domain/offer.rs) and
 [purchase order lines](../../services/procurement/src/order_purchasing.rs) use
 commercial rounding (half-up). Saved amounts are not recalculated.
@@ -200,16 +200,16 @@ For planned invoicing work, see the [roadmap](../../ROADMAP.md#next-goals).
 For the exact purchasing examples see the [contract proposal](../../contracts/proposals/exact-planned-purchasing.md);
 the [published APIs](../../contracts/openapi/) determine supported operations.
 
-[#42]: https://github.com/erp4us-org/erp4us/issues/42
-[#56]: https://github.com/erp4us-org/erp4us/issues/56
-[#345]: https://github.com/erp4us-org/erp4us/issues/345
-[#354]: https://github.com/erp4us-org/erp4us/issues/354
-[#367]: https://github.com/erp4us-org/erp4us/issues/367
-[approval]: https://github.com/erp4us-org/erp4us/issues/354#issuecomment-7520124079
-[amendment-input]: https://github.com/erp4us-org/erp4us/issues/345#issuecomment-7528050248
-[SDK #99]: https://github.com/erp4us-org/erp4us-sdk/issues/99
-[merged SDK PR #100]: https://github.com/erp4us-org/erp4us-sdk/pull/100
+[#42]: https://github.com/notbs-org/core/issues/42
+[#56]: https://github.com/notbs-org/core/issues/56
+[#345]: https://github.com/notbs-org/core/issues/345
+[#354]: https://github.com/notbs-org/core/issues/354
+[#367]: https://github.com/notbs-org/core/issues/367
+[approval]: https://github.com/notbs-org/core/issues/354#issuecomment-7520124079
+[amendment-input]: https://github.com/notbs-org/core/issues/345#issuecomment-7528050248
+[SDK #99]: https://github.com/notbs-org/sdk/issues/99
+[merged SDK PR #100]: https://github.com/notbs-org/sdk/pull/100
 [peppol]: https://docs.peppol.eu/poacc/billing/3.0/bis/
 [peppol-category-vat]: https://docs.peppol.eu/poacc/billing/3.0/2026-Q4/rules/ubl-tc434/BR-CO-17/
-[pinned decision brief]: https://github.com/erp4us-org/erp4us-sdk/blob/51f914f8c81d83e7eac7f96a1993a9105c1e1d11/docs/compatibility/value-vocabulary-decision-brief.md
+[pinned decision brief]: https://github.com/notbs-org/sdk/blob/51f914f8c81d83e7eac7f96a1993a9105c1e1d11/docs/compatibility/value-vocabulary-decision-brief.md
 [procurement]: ../../contracts/openapi/procurement-v1.yaml

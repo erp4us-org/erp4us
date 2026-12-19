@@ -9,7 +9,7 @@ use axum::{
     extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
 };
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;

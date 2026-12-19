@@ -81,9 +81,9 @@ async fn answers_from_a_document_passage_and_cites_its_page() {
         json!({"query": "max torque SM-48", "limit": 5})
     );
     assert_eq!(request.headers["authorization"], BEARER);
-    assert_eq!(request.headers["x-erp4us-tenant"], TENANT.to_string());
+    assert_eq!(request.headers["x-nabs-tenant"], TENANT.to_string());
     assert_eq!(
-        request.headers["x-erp4us-organization"],
+        request.headers["x-nabs-organization"],
         ORGANIZATION.to_string()
     );
 }

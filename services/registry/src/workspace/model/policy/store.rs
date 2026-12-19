@@ -1,5 +1,4 @@
 use super::{Failure, Selection};
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, Database,
     bson::{DateTime, Document, doc},
@@ -9,6 +8,7 @@ use mongodb::{
         WriteConcern,
     },
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

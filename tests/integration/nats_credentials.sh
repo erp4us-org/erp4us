@@ -32,7 +32,7 @@ mkdir "$work/nsc" "$work/broker"
 "$nsc" -H "$work/nsc" add user --account delivery --name provisioner >/dev/null
 "$nsc" -H "$work/nsc" generate creds --account delivery --name provisioner --output-file "$work/user.creds" >/dev/null
 "$nsc" -H "$work/nsc" generate config --mem-resolver >"$work/broker/server.conf"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=ERP4US test CA' \
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=NABS test CA' \
     -addext 'basicConstraints=critical,CA:TRUE' -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
 openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' \
     -keyout "$work/broker/tls.key" -out "$work/tls.csr" 2>/dev/null
@@ -41,7 +41,7 @@ openssl x509 -req -in "$work/tls.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" \
     -set_serial 1 -days 1 -extfile "$work/tls.ext" -out "$work/broker/tls.crt" 2>/dev/null
 cat >"$work/broker/tls.conf" <<'EOF'
 include server.conf
-jetstream { store_dir: "/tmp/erp4us-credentials-proof" }
+jetstream { store_dir: "/tmp/nabs-credentials-proof" }
 tls { cert_file: "/fixture/tls.crt", key_file: "/fixture/tls.key" }
 EOF
 broker=$(docker --host unix:///var/run/docker.sock run -d --rm -p 127.0.0.1::4222 \

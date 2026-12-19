@@ -3,14 +3,14 @@
 use super::{Allocation, AllocationEvidence, JsonObject, StatusCode, Store, UNAVAILABLE};
 use crate::{Scope, owner_http::OWNER_TIMEOUT};
 use axum::http::{HeaderMap, HeaderValue, header};
-use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
+use nabs_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
 use tokio::{net::TcpStream, task::JoinSet, time::timeout};
 use uuid::Uuid;
 
-const PROCUREMENT_HEADER: &str = "x-erp4us-test-procurement";
+const PROCUREMENT_HEADER: &str = "x-nabs-test-procurement";
 const MAX_REPLY_BYTES: usize = 7 * 1024;
 
 #[derive(Clone, Copy)]

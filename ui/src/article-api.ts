@@ -227,8 +227,8 @@ export class ArticleApi {
     const scope = this.grant() ?? fixtureScope;
     return {
       ...this.bearerHeaders(),
-      'X-Erp4us-Tenant': scope.tenant_id,
-      'X-Erp4us-Organization': scope.organization_id,
+      'X-Nabs-Tenant': scope.tenant_id,
+      'X-Nabs-Organization': scope.organization_id,
     };
   }
   bearerHeaders() {

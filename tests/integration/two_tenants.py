@@ -54,7 +54,7 @@ def seed(company):
     result = subprocess.run(
         [sys.executable, str(SEED), "--base-url", MASTER_DATA, "--tenant", company.tenant,
          "--organization", ORGANIZATION, "--profile", "machine-builder", "--json"],
-        env={**os.environ, "ERP4US_SEED_TOKEN": token(subject=company.seeder)},
+        env={**os.environ, "NABS_SEED_TOKEN": token(subject=company.seeder)},
         capture_output=True, text=True, timeout=600, check=False)
     assert result.returncode == 0, (company.name, result.stderr)
     data = seed_master_data.generate("machine-builder")
@@ -271,7 +271,7 @@ def check_numbers():
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run the two-tenant scenario against a fresh, explicitly named test stack")
     for origin in (MASTER_DATA, SALES, PROCUREMENT, INVENTORY):
         wait_until_ready(origin)

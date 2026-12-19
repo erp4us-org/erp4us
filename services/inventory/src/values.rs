@@ -1,12 +1,12 @@
 //! Exact values (ADR 0009) as Inventory uses them.
 //!
-//! Quantities are `erp4us-values` types. The unit whole-piece stock is counted in is
+//! Quantities are `nabs-values` types. The unit whole-piece stock is counted in is
 //! configuration ([`COUNT_UNIT_VAR`], default `EA`), not a literal. Whole-piece stock and the
 //! v1 Sales and receipt wire still carry counts as integers or `pieces` text; [`whole_count`]
 //! is the one reader of that text and [`StockQuantity`] the one bridge between exact
 //! quantities and stored micro-unit pools.
 
-use erp4us_values::{Decimal, Quantity, UnitCode, ValueError};
+use nabs_values::{Decimal, Quantity, UnitCode, ValueError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::sync::OnceLock;
 
@@ -84,7 +84,7 @@ pub(crate) fn counted(quantity: &Quantity, max: i32) -> Option<i32> {
 
 /// Millionths of a unit: the representation of stored exact stock pools.
 pub(crate) const MICRO: u128 = 1_000_000;
-/// Pools stay below 10^18 units, the integer range of `erp4us-values`.
+/// Pools stay below 10^18 units, the integer range of `nabs-values`.
 pub(crate) const STOCK_LIMIT: u128 = 10_u128.pow(24);
 
 /// Exact stock arithmetic over [`Quantity`] in micro-units. Negative values have none.

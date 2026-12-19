@@ -24,7 +24,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
 };
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},

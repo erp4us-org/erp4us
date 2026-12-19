@@ -19,7 +19,6 @@ pub(crate) mod stock;
 pub(crate) mod timeline;
 
 use crate::{preview, sales_order, stock_admission, values::count_unit};
-use erp4us_values::{Decimal, Quantity};
 use futures_util::{FutureExt, TryStreamExt};
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
@@ -27,6 +26,7 @@ use mongodb::{
     error::{Error, Result},
     options::IndexOptions,
 };
+use nabs_values::{Decimal, Quantity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -811,7 +811,7 @@ fn waiting_lines(rows: &[Document], dates: &HashMap<Uuid, Option<String>>) -> Re
 async fn book(
     session: &mut ClientSession,
     db: &Database,
-    scope: erp4us_identity::Scope,
+    scope: nabs_identity::Scope,
     line: &ExpectedLine,
     actual: Option<&ArticleVersion>,
     initial: Option<&ArticleVersion>,
@@ -988,7 +988,7 @@ pub(crate) async fn serve(
 
 /// The command as the API receives it, validated.
 pub(crate) struct Command {
-    pub scope: erp4us_identity::Scope,
+    pub scope: nabs_identity::Scope,
     pub purchase_order_id: Uuid,
     pub receipt_id: Uuid,
     pub lines: Vec<ReceivedQuantity>,

@@ -208,7 +208,7 @@ class RuntimePromotionTest(unittest.TestCase):
         for name, statement in statements.items():
             json_file(runtime / name, statement)
         json_file(scan / "trivy.json", {
-            "SchemaVersion": 2, "ArtifactType": "container_image", "ArtifactName": f"erp4us-ci-{role}:latest",
+            "SchemaVersion": 2, "ArtifactType": "container_image", "ArtifactName": f"nabs-ci-{role}:latest",
             "Metadata": {"ImageID": config_digest, "DiffIDs": diff_ids}, "Results": [{"Class": "os-pkgs"}],
         })
         if ui:
@@ -217,7 +217,7 @@ class RuntimePromotionTest(unittest.TestCase):
                 (scan / name).write_bytes((runtime / name).read_bytes())
             (runtime / "archive.sha256").write_text(f"{backend.checksum(tar)}  {tar.name}\n")
             (root / "workflow-run.txt").write_text(
-                f"https://github.com/erp4us-org/erp4us-ui/actions/runs/{source['run_id']}/attempts/3\n")
+                f"https://github.com/notbs-org/ui/actions/runs/{source['run_id']}/attempts/3\n")
         else:
             json_file(runtime / backend.RECEIPT, backend.receipt(runtime, role, source))
 
@@ -467,7 +467,7 @@ class RuntimePromotionTest(unittest.TestCase):
             self.prepare_backend("backend", "registry")
         review = self.backend_review("backend")
         mapping = backend.read_json(self.destinations)
-        json_file(self.destinations, mapping | {"sales": "elsewhere.example.invalid/erp4us/sales"})
+        json_file(self.destinations, mapping | {"sales": "elsewhere.example.invalid/nabs/sales"})
         with self.assertRaisesRegex(ValueError, "outside the canonical"):
             publisher.prepare(review | {"destinations_digest": self.digest(self.destinations)},
                               self.destinations, self.root, self.root / "verified")
@@ -551,7 +551,7 @@ class RuntimeBuildInputsTest(unittest.TestCase):
             original = commit({
                 ".dockerignore": context,
                 "crates/transitive/src/lib.rs": "// transitive dependency",
-                "crates/erp4us-messaging/src/lib.rs": "// retained SDK snapshot",
+                "crates/nabs-messaging/src/lib.rs": "// retained SDK snapshot",
                 "Cargo.lock": "locked crates",
                 "Cargo.toml": "# workspace manifest",
                 "services/diagnostics/Cargo.toml": "# role manifest",
@@ -560,12 +560,12 @@ class RuntimeBuildInputsTest(unittest.TestCase):
                 "third-party/patch/lib.rs": "// local patch",
                 ".github/workflows/ci.yml": "# builder pin",
             })
-            exclusions = "crates/erp4us-identity\ncrates/erp4us-messaging\n"
+            exclusions = "crates/nabs-identity\ncrates/nabs-messaging\n"
             narrowed = commit({".dockerignore": context + exclusions})
             self.assertIsNone(runtime_inputs.matching_build_inputs(original, narrowed))
             snapshot_only = commit({
-                "crates/erp4us-identity/Cargo.toml": "# retained SDK snapshot",
-                "crates/erp4us-messaging/src/lib.rs": "// changed retained SDK snapshot",
+                "crates/nabs-identity/Cargo.toml": "# retained SDK snapshot",
+                "crates/nabs-messaging/src/lib.rs": "// changed retained SDK snapshot",
             })
             self.assertEqual(runtime_inputs.matching_build_inputs(narrowed, snapshot_only),
                              runtime_inputs.backend_build_inputs(narrowed))
@@ -582,7 +582,7 @@ class RuntimeBuildInputsTest(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertIsNone(runtime_inputs.matching_build_inputs(previous, selected))
                 previous = selected
-            reintroduced = commit({".dockerignore": context + exclusions + "!crates/erp4us-messaging/src/**\n"})
+            reintroduced = commit({".dockerignore": context + exclusions + "!crates/nabs-messaging/src/**\n"})
             self.assertIsNone(runtime_inputs.backend_build_inputs(reintroduced))
             recipe_ignore = commit({".dockerignore": context + exclusions,
                                     "services/diagnostics/Dockerfile.dockerignore": "**\n"})

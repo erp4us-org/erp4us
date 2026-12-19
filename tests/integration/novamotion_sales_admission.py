@@ -28,8 +28,8 @@ from smoke import base as MASTER_DATA
 from smoke import mongo_eval, request, wait_until_ready
 
 
-MANUFACTURING = f"http://127.0.0.1:{os.getenv('ERP4US_MANUFACTURING_PORT', '8090')}"
-SALES = f"http://127.0.0.1:{os.getenv('ERP4US_SALES_PORT', '8092')}"
+MANUFACTURING = f"http://127.0.0.1:{os.getenv('NABS_MANUFACTURING_PORT', '8090')}"
+SALES = f"http://127.0.0.1:{os.getenv('NABS_SALES_PORT', '8092')}"
 PRODUCTS = "/v1/manufacturing/products"
 BOMS = "/v1/manufacturing/bom-revisions"
 ORDERS = "/v1/sales/orders"
@@ -63,7 +63,7 @@ def call(origin, path, *, subject, scope, expected=200, body=None):
 def seed(organization, *, rejection=None):
     result = subprocess.run(
         ["docker", "compose", "run", "--rm", "-T", "--no-deps",
-         "-e", f"ERP4US_SEED_ORGANIZATION={organization}", "manufacturing-seed",
+         "-e", f"NABS_SEED_ORGANIZATION={organization}", "manufacturing-seed",
          "seed-preview-automation-product"],
         capture_output=True, text=True, timeout=40,
     )
@@ -502,7 +502,7 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
         if event["payload"]["receiptId"] != command["receipt_id"]:
             return None
         assert (event["sourceService"], event["tenantId"], event["organizationId"]) == (
-            "erp4us.inventory", *scope,
+            "nabs.inventory", *scope,
         )
         assert event["payload"] == {
             "receiptId": command["receipt_id"], "planId": plan_id, "purchaseOrderId": order_id,
@@ -607,14 +607,14 @@ def verify_receiving(proposal, purchase_path, order, line, scope, timber, legacy
         assert status() == complete
         if dispatch_enabled():
             verify_dispatch(plan, production, scope, timber, legacy, buyer)
-            if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
+            if os.getenv("NABS_TEST_SCOPED_DEMO") == "1":
                 verify_scoped_demo(plan, scope, timber, receiving_path, purchase_path, status_path)
 
 
 def verify_scoped_demo(plan, scope, timber, receiving_path, purchase_path, status_path):
     # Claims and browser headers must not become owner permissions.
     bearer = token(subject=SCOPED_DEMO_SUBJECT, roles=["admin"], realm_access={"roles": ["admin"]})
-    forged_headers = {"X-Erp4us-Role": "admin", "X-Erp4us-Permissions": "platform.service.restart"}
+    forged_headers = {"X-Nabs-Role": "admin", "X-Nabs-Permissions": "platform.service.restart"}
 
     def owner(origin, path, *, status=200, selectors=scope, body=None, credential=bearer):
         data = None if body is None else json.dumps(body).encode()
@@ -856,7 +856,7 @@ def approve_and_issue_shortage(proposal_path, proposal, quote, automation, scope
     # this disposable stack; the worker, broker, grants and data are retained.
     reload = [*AUTOMATION_COMPOSE, "up", "--no-build", "-d", "--no-deps", "--force-recreate", "procurement"]
     subprocess.run(reload, check=True, timeout=45,
-                   env={**os.environ, "ERP4US_PROCUREMENT_BUDGET_POLICY_FILE": str(AUTOMATION_POLICY.resolve())})
+                   env={**os.environ, "NABS_PROCUREMENT_BUDGET_POLICY_FILE": str(AUTOMATION_POLICY.resolve())})
     wait_until_ready(PROCUREMENT)
     call(PROCUREMENT, legacy_approval_path, **legacy, expected=503)
     assert call(PROCUREMENT, legacy_purchase_path, **legacy) == legacy_purchase
@@ -981,8 +981,8 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     subprocess.run([*AUTOMATION_COMPOSE, "stop", "procurement-worker"], check=True, timeout=45)
 
     for service, override, reason in (
-        ("inventory-plan-relay", "ERP4US_INVENTORY_AUTOMATION_PROOF=0", "explicit Automation proof opt-in"),
-        ("procurement-worker", "ERP4US_PROCUREMENT_AUTOMATION_PROOF=0", "Automation proof scope mismatch"),
+        ("inventory-plan-relay", "NABS_INVENTORY_AUTOMATION_PROOF=0", "explicit Automation proof opt-in"),
+        ("procurement-worker", "NABS_PROCUREMENT_AUTOMATION_PROOF=0", "Automation proof scope mismatch"),
         ("procurement-worker", f"PROCUREMENT_ORGANIZATION_ID={timber[1]}", "Automation proof scope mismatch"),
     ):
         result = subprocess.run(
@@ -1012,7 +1012,7 @@ def execute_handoff(plan, path, automation, scope, timber, legacy, planner, v1_p
     message = js_query("MSG.GET", {"last_by_subj": PLAN_SUBJECT})["message"]
     event = json.loads(base64.b64decode(message["data"]))
     expected_rows = [{"sku": COMPONENT, "revision": None, "unit": "EA", "pieces": "4"}]
-    assert event["messageId"] == pending["event_id"] and event["sourceService"] == "erp4us.inventory"
+    assert event["messageId"] == pending["event_id"] and event["sourceService"] == "nabs.inventory"
     assert (event["tenantId"], event["organizationId"]) == scope
     assert event["actor"] == {"id": str(uuid5(UUID(scope[1]), subject)), "kind": "user"}
     assert event["causationId"] == event["correlationId"] == plan["source_event_id"]
@@ -1095,7 +1095,7 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
     assert v1_plan["warehouse_id"] == WAREHOUSE
     legacy_stock = stock(legacy["scope"], WAREHOUSE)
     assert stock(scope) == {"balances": [], "movements": 0}
-    inventory_seed("ERP4US_INVENTORY_AUTOMATION_PROOF=0", rejection="explicit Automation proof opt-in")
+    inventory_seed("NABS_INVENTORY_AUTOMATION_PROOF=0", rejection="explicit Automation proof opt-in")
     for field in ("TENANT", "ORGANIZATION", "WAREHOUSE"):
         inventory_seed(f"INVENTORY_{field}_ID={uuid4()}", rejection="Automation proof warehouse mismatch")
     assert stock(scope) == {"balances": [], "movements": 0}
@@ -1197,12 +1197,12 @@ def execute_inventory(draft, automation, scope, timber, legacy, v1_order):
 
 
 def main():
-    if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise SystemExit("Use the disposable Compose test stack with assertions enabled")
     overlays = set(os.getenv("COMPOSE_FILE", "").split(":"))
     if not {"tests/integration/compose.novamotion-v2.yaml", "tests/integration/compose.automation-receipts.yaml"} <= overlays:
         raise SystemExit("This proof requires the disposable NovaMotion and Automation receipt Compose overlays")
-    if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1" and not dispatch_enabled():
+    if os.getenv("NABS_TEST_SCOPED_DEMO") == "1" and not dispatch_enabled():
         raise SystemExit("The scoped Demo proof requires the disposable dispatch overlay")
 
     companies = {company["prefix"]: company for company in company_catalog()["companies"]}

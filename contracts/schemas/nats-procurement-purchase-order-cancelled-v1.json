@@ -18,7 +18,7 @@
       "const": "1.0.0"
     },
     "sourceService": {
-      "const": "erp4us.procurement"
+      "const": "nabs.procurement"
     },
     "actor": {
       "properties": {

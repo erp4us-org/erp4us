@@ -33,7 +33,7 @@ def new_id():
 def configure_auth(directory, env):
     identity.DIRECTORY = Path(directory) / "identity"
     identity.KEY = identity.DIRECTORY / "issuer-test.key"
-    identity.AUDIENCE = "erp4us-inventory-kanban-test"
+    identity.AUDIENCE = "nabs-inventory-kanban-test"
     identity.initialize()
     policy_path = identity.DIRECTORY / "identity-policy.json"
     policy = json.loads(policy_path.read_text())
@@ -56,8 +56,8 @@ def configure_auth(directory, env):
         }
     policy_path.write_text(json.dumps(policy))
     return env | {
-        "ERP4US_IDENTITY_POLICY": str(policy_path),
-        "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+        "NABS_IDENTITY_POLICY": str(policy_path),
+        "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
         "INVENTORY_TENANT_ID": identity.TENANT,
         "INVENTORY_ORGANIZATION_ID": identity.ORGANIZATION,
     }, fulfiller
@@ -109,7 +109,7 @@ def discard_reply(port, path, method, command, subject):
     try:
         conn.request(method, "/v1/inventory" + path, json.dumps(command), {
             "Authorization": "Bearer " + identity.token(subject=subject),
-            "X-Erp4us-Tenant": identity.TENANT, "X-Erp4us-Organization": identity.ORGANIZATION,
+            "X-Nabs-Tenant": identity.TENANT, "X-Nabs-Organization": identity.ORGANIZATION,
             "Content-Type": "application/json",
         })
         conn.getresponse().close()

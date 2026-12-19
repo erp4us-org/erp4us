@@ -2,7 +2,7 @@
 //! the existing supplier confirmation command.
 use crate::{Scope, material_plan::canonical_id, owner_http};
 use axum::http::{HeaderValue, StatusCode};
-use erp4us_owner_http::hyper_transport::Peer;
+use nabs_owner_http::hyper_transport::Peer;
 use serde::{Deserialize, Serialize};
 use std::{env, io, sync::Arc};
 use tokio::sync::Semaphore;
@@ -100,7 +100,7 @@ pub(super) struct DocumentsOwner {
 
 impl DocumentsOwner {
     pub(super) fn from_env() -> io::Result<Option<Arc<Self>>> {
-        const SETTING: &str = "ERP4US_PROCUREMENT_DOCUMENTS_AUTHORITY";
+        const SETTING: &str = "NABS_PROCUREMENT_DOCUMENTS_AUTHORITY";
         let authority = match env::var(SETTING) {
             Ok(value) => value,
             Err(env::VarError::NotPresent) => return Ok(None),

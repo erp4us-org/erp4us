@@ -1,6 +1,6 @@
 //! Replays genuine HTTP exchanges from the pinned owner; the default run is offline.
 
-use erp4us_article_catalog::{
+use nabs_article_catalog::{
     BROWSE_PATH, Browse, BrowseOptions, BrowsePage, BrowseSort, ClassRevision, ClassifiedBrowse,
     ClassifiedFilter, ClassifiedPage, ClassifiedSearch, ClassifiedSearchPage, ClassifiedSort,
     Criterion, Decimal, Predicate, SEARCH_PATH, Search, SearchResults, ValidationError,
@@ -271,7 +271,7 @@ fn rejects_invalid_inputs_and_preserves_false_zero_and_exact_intervals() {
     assert!(request.path().ends_with("/revisions/7/articles:search"));
     assert_eq!(
         request.opt_in_header(),
-        Some(("X-Erp4us-Classification-Types", "boolean"))
+        Some(("X-Nabs-Classification-Types", "boolean"))
     );
     let payload = to_value(request).unwrap();
     assert_eq!(payload["criteria"][0]["value"], false);
@@ -301,7 +301,7 @@ fn rejects_invalid_inputs_and_preserves_false_zero_and_exact_intervals() {
     .unwrap();
     assert_eq!(
         list.opt_in_header(),
-        Some(("X-Erp4us-Classification-Multi-Select", "true"))
+        Some(("X-Nabs-Classification-Multi-Select", "true"))
     );
     assert_eq!(
         to_value(list.query()).unwrap(),
@@ -311,7 +311,7 @@ fn rejects_invalid_inputs_and_preserves_false_zero_and_exact_intervals() {
         ClassifiedBrowse::new(class, ClassifiedFilter::Criteria(vec![boolean]), None).unwrap();
     assert_eq!(
         list.opt_in_header(),
-        Some(("X-Erp4us-Classification-Types", "boolean"))
+        Some(("X-Nabs-Classification-Types", "boolean"))
     );
     assert_eq!(
         to_value(list.query()).unwrap(),

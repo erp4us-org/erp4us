@@ -12,7 +12,7 @@ from inventory_stock_threshold import inventory_http
 
 def find(port, expected, query, *, subject="synthetic-service-technician",
          organization=identity.ORGANIZATION):
-    headers = {"X-Erp4us-Tenant": identity.TENANT, "X-Erp4us-Organization": organization,
+    headers = {"X-Nabs-Tenant": identity.TENANT, "X-Nabs-Organization": organization,
                "Authorization": "Bearer " + identity.token(subject=subject)}
     conn = HTTPConnection("127.0.0.1", port, timeout=8)
     try:
@@ -55,11 +55,11 @@ def prove_instances(inventory, env, mongo, db):
     with TemporaryDirectory() as directory:
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
-        identity.AUDIENCE = "erp4us-inventory-instances-test"
+        identity.AUDIENCE = "nabs-inventory-instances-test"
         identity.initialize()
         env = env | {
-            "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
-            "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+            "NABS_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+            "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
         }
         with inventory_http(inventory, env) as port:
             found = find(port, 200, {"serial_number": "SN-2026-001"})["items"]

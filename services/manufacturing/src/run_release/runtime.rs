@@ -9,10 +9,10 @@ use super::{
 };
 use crate::required;
 use axum::Router;
-use erp4us_identity::{Auth, Scope};
-use erp4us_messaging::{ConnectOptions, Connection};
-use erp4us_service_runtime::lifecycle::ShutdownSignal;
 use mongodb::Database;
+use nabs_identity::{Auth, Scope};
+use nabs_messaging::{ConnectOptions, Connection};
+use nabs_service_runtime::lifecycle::ShutdownSignal;
 use std::{io, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -34,7 +34,7 @@ async fn open_store(db: Database) -> io::Result<Store> {
 fn check_inventory_peer(raw: &str) -> io::Result<()> {
     if raw != INVENTORY_PEER {
         return Err(io::Error::other(
-            "ERP4US_INVENTORY_PEER must match the isolated Inventory service",
+            "NABS_INVENTORY_PEER must match the isolated Inventory service",
         ));
     }
     Ok(())
@@ -47,7 +47,7 @@ fn completer(
     let actor = Uuid::try_parse(raw)
         .ok()
         .filter(|id| !id.is_nil() && id.to_string() == raw)
-        .ok_or_else(|| io::Error::other("Invalid ERP4US_MFG_COMPLETER_ACTOR_ID"))?;
+        .ok_or_else(|| io::Error::other("Invalid NABS_MFG_COMPLETER_ACTOR_ID"))?;
     Ok(CompletionActorBinding {
         scope: Scope {
             tenant,
@@ -59,8 +59,8 @@ fn completer(
 }
 
 pub(crate) async fn router(db: Database, auth: Auth, scope: (Uuid, Uuid)) -> io::Result<Router> {
-    check_inventory_peer(&required("ERP4US_INVENTORY_PEER")?)?;
-    let binding = completer(&required("ERP4US_MFG_COMPLETER_ACTOR_ID")?, scope)?;
+    check_inventory_peer(&required("NABS_INVENTORY_PEER")?)?;
+    let binding = completer(&required("NABS_MFG_COMPLETER_ACTOR_ID")?, scope)?;
     let store = open_store(db).await?;
     Ok(http::router(
         store,

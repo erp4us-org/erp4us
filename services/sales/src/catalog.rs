@@ -6,14 +6,14 @@
 //! quantity breaks, so a company that buys everything it sells needs no Manufacturing products.
 use crate::domain::{ArticleVersion, CreateDraft, Customer, PriceBreak, Product};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use erp4us_identity::Scope;
-use erp4us_owner_http::{
+use futures_util::{StreamExt, TryStreamExt, stream};
+use nabs_identity::Scope;
+use nabs_owner_http::{
     Method, Request, Scope as OwnerScope,
     hyper_transport::{JsonResponseError, Peer, check_no_store_json_response},
 };
-use erp4us_partner_catalog::{Partner, partner_path};
-use erp4us_values::{Decimal, UnitPrice};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use nabs_partner_catalog::{Partner, partner_path};
+use nabs_values::{Decimal, UnitPrice};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{collections::HashMap, time::Duration};
@@ -347,7 +347,7 @@ async fn get<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use axum::{Router, routing};
-    use erp4us_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
+    use nabs_identity::{ORGANIZATION_HEADER, TENANT_HEADER};
     use tokio::{net::TcpListener, task::JoinSet};
     use uuid::Uuid;
 
@@ -445,11 +445,9 @@ mod tests {
         per_hundred["commercial"]["sales_price"]["per"]["value"] = "100".into();
         let priced = decode(&per_hundred, "MCH-1001").unwrap().unwrap();
         assert_eq!(priced.article_version, product.article_version);
-        let line = crate::domain::Line::priced(
-            priced,
-            erp4us_values::Quantity::parse("250", "EA").unwrap(),
-        )
-        .unwrap();
+        let line =
+            crate::domain::Line::priced(priced, nabs_values::Quantity::parse("250", "EA").unwrap())
+                .unwrap();
         assert_eq!(line.unit_price().per.value.to_string(), "100");
         // A service sells per hour; an hourly price on goods, or a service per EA, does not.
         let mut service = article.clone();

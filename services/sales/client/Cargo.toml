@@ -1,5 +1,5 @@
 [package]
-name = "erp4us-sales"
+name = "nabs-sales"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -7,8 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-erp4us-owner-http.workspace = true
-erp4us-partner-catalog.workspace = true
+nabs-owner-http.workspace = true
+nabs-partner-catalog.workspace = true
 serde.workspace = true
 time = { version = "=0.3.55", features = ["parsing"] }
 uuid.workspace = true

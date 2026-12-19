@@ -28,9 +28,9 @@ use std::{
 use tokio::time::timeout;
 use uuid::Uuid;
 
-const PROJECT: &str = "ERP4US_DIAGNOSTICS_RUNTIME_PROJECT";
-const EVENTS: &str = "ERP4US_DIAGNOSTICS_EVENT_CATALOG_FILE";
-const ARTIFACT_PATH: &str = "/run/erp4us/runtime-observation/observation-v2.json";
+const PROJECT: &str = "NABS_DIAGNOSTICS_RUNTIME_PROJECT";
+const EVENTS: &str = "NABS_DIAGNOSTICS_EVENT_CATALOG_FILE";
+const ARTIFACT_PATH: &str = "/run/nabs/runtime-observation/observation-v2.json";
 
 pub(super) struct Observer {
     source: Arc<Source>,

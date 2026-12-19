@@ -1,5 +1,5 @@
 use super::*;
-use erp4us_messaging::{ConnectOptions, Connection, Envelope};
+use nabs_messaging::{ConnectOptions, Connection, Envelope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ pub(in crate::receipt::mongo) struct Access {
 
 impl Access {
     pub(in crate::receipt::mongo) fn from_environment() -> Self {
-        let access = std::env::var("ERP4US_STOCK_BROKER_TEST_ACCESS")
+        let access = std::env::var("NABS_STOCK_BROKER_TEST_ACCESS")
             .expect("disposable authenticated stock broker");
         serde_json::from_str(&access).expect("parse stock broker test access")
     }
@@ -63,13 +63,13 @@ fn live_durable_must_match_the_exact_filter_and_unlimited_broker_delivery() {
     for (intake, stream, durable, suffix) in [
         (
             Intake::Production,
-            "ERP4US_BUSINESS_EVENTS_V1",
+            "NABS_BUSINESS_EVENTS_V1",
             "inventory-production-v1",
             "manufacturing.event.production-run.completion-recorded.v1",
         ),
         (
             Intake::Dispatch,
-            "ERP4US_BUSINESS_COMMANDS_V1",
+            "NABS_BUSINESS_COMMANDS_V1",
             "inventory-dispatch-v1",
             "inventory.command.dispatch.ship-complete.v1",
         ),

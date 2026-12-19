@@ -2,14 +2,14 @@
 //! account settings and which invoices it holds, so its files can be downloaded again exactly
 //! and a period is not exported twice unnoticed. Nothing here is a posting.
 use super::{Store, duplicate_key, scoped};
-use erp4us_booking_batch::Settings;
-use erp4us_identity::Scope;
 use mongodb::{
     Collection, Database, IndexModel,
     bson::doc,
     error::Error,
     options::{CollectionOptions, IndexOptions, ReadConcern, WriteConcern},
 };
+use nabs_booking_batch::Settings;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

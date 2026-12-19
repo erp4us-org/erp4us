@@ -1,11 +1,11 @@
-# erp4us-sales
+# nabs-sales
 
 Transport-independent client for the Sales HTTP v1 API: orders (draft, confirm, read), the order
 directory and business-number lookup, quotations (create, issue, decide, convert), partial-delivery
 orders and the ship-complete dispatch preview. Pieces and EUR amounts stay exact wire strings.
 
 ```rust
-use erp4us_sales::{AsyncClient, AsyncScopedTransport, CombinedDirectoryQuery, DirectoryFilter, OrderNumber};
+use nabs_sales::{AsyncClient, AsyncScopedTransport, CombinedDirectoryQuery, DirectoryFilter, OrderNumber};
 
 let sales = AsyncClient::with_transport(AsyncScopedTransport::new(
     scope,

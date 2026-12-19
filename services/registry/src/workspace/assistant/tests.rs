@@ -8,7 +8,7 @@ use super::super::{
     router,
     usage::Ledger,
 };
-use erp4us_identity::Auth;
+use nabs_identity::Auth;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -291,8 +291,8 @@ impl Gateway {
             self.addr,
             &[
                 ("authorization", BEARER),
-                ("x-erp4us-tenant", &tenant),
-                ("x-erp4us-organization", &organization),
+                ("x-nabs-tenant", &tenant),
+                ("x-nabs-organization", &organization),
             ],
             body,
         )
@@ -370,9 +370,9 @@ async fn natural_language_request_selects_a_tool_runs_it_with_the_callers_scope_
     };
     assert_eq!(read.path, "/v1/articles:search");
     assert_eq!(read.headers["authorization"], BEARER);
-    assert_eq!(read.headers["x-erp4us-tenant"], TENANT.to_string());
+    assert_eq!(read.headers["x-nabs-tenant"], TENANT.to_string());
     assert_eq!(
-        read.headers["x-erp4us-organization"],
+        read.headers["x-nabs-organization"],
         ORGANIZATION.to_string()
     );
     assert_eq!(
@@ -468,8 +468,8 @@ async fn an_empty_search_says_what_was_searched_in_the_persons_language() {
         gateway.addr,
         &[
             ("authorization", BEARER),
-            ("x-erp4us-tenant", &tenant),
-            ("x-erp4us-organization", &organization),
+            ("x-nabs-tenant", &tenant),
+            ("x-nabs-organization", &organization),
             ("accept-language", "de-DE,de;q=0.9,en;q=0.8"),
         ],
         &goal,

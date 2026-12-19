@@ -5,7 +5,7 @@
 //! `DOCUMENTS_EMBEDDING_CONFIG`. The bearer token, when needed, is read from
 //! its own file; neither the token nor text is ever logged. Without the file,
 //! search ranks by keywords only.
-use erp4us_model_adapter::v1::{
+use nabs_model_adapter::v1::{
     CallBudget, ModelAdapter, ModelOutcome, ModelOutput, ModelRequest, OpenAiProvider, TrustedHttps,
 };
 use serde::Deserialize;

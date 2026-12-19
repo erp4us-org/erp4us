@@ -157,7 +157,7 @@
       "schemaVersion": "2.0.0",
       "serviceVersion": "0.1.0",
       "timestamp": "2026-11-28T08:00:00Z",
-      "sourceService": "erp4us.inventory",
+      "sourceService": "nabs.inventory",
       "tenantId": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
       "organizationId": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
       "actor": {"id": "142a290f-4bbc-438e-aefe-e3697a8bcd16", "kind": "user"},
@@ -175,15 +175,15 @@
       }
     },
     "headers": {
-      "Erp4us-Protocol-Version": "1.0.0",
-      "Erp4us-Schema-Version": "2.0.0",
-      "Erp4us-Service-Version": "0.1.0",
-      "Erp4us-Message-Id": "844a77a1-9a2c-4c09-97a1-d509ad7b602c",
-      "Erp4us-Correlation-Id": "ae27188c-c804-4b3c-a85a-678d1f570dba",
-      "Erp4us-Causation-Id": "ae27188c-c804-4b3c-a85a-678d1f570dba",
-      "Erp4us-Source": "erp4us.inventory",
-      "Erp4us-Tenant-Id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
-      "Erp4us-Organization-Id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
+      "Nabs-Protocol-Version": "1.0.0",
+      "Nabs-Schema-Version": "2.0.0",
+      "Nabs-Service-Version": "0.1.0",
+      "Nabs-Message-Id": "844a77a1-9a2c-4c09-97a1-d509ad7b602c",
+      "Nabs-Correlation-Id": "ae27188c-c804-4b3c-a85a-678d1f570dba",
+      "Nabs-Causation-Id": "ae27188c-c804-4b3c-a85a-678d1f570dba",
+      "Nabs-Source": "nabs.inventory",
+      "Nabs-Tenant-Id": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
+      "Nabs-Organization-Id": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
       "Content-Type": "application/json",
       "Nats-Msg-Id": "844a77a1-9a2c-4c09-97a1-d509ad7b602c"
     }

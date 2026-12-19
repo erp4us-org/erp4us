@@ -84,7 +84,7 @@
       "enum": ["2.0.0", "2.1.0"]
     },
     "sourceService": {
-      "const": "erp4us.sales"
+      "const": "nabs.sales"
     },
     "payload": {
       "type": "object",

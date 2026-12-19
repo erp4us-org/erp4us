@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: erp4us Procurement drafts
+  title: NABS Procurement drafts
   version: 1.24.0
   description: Save non-binding manual drafts, read shortage proposals, save non-binding terms, record configured budget approval stages and explicitly issue local purchase records. This API does not contact suppliers, reserve budget balances or receive goods.
 security:
@@ -8,8 +8,8 @@ security:
 paths:
   /v1/procurement/purchase-orders:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: listPurchaseOrders
       description: >
@@ -53,8 +53,8 @@ paths:
         '503': { description: 'Storage unavailable, capacity exhausted or stored evidence invalid.' }
   /v1/procurement/purchase-orders/{id}:
     parameters: &purchaseOrderByIdParameters
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getIssuedPurchaseOrder
@@ -110,8 +110,8 @@ paths:
         '503': { description: 'Storage unavailable, capacity exhausted, ambiguous or invalid stored evidence.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}/document-attach-check:
     parameters: &quoteAttachmentParameters
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: checkSupplierQuotationDocumentAttachment
@@ -131,8 +131,8 @@ paths:
       responses: *quoteAttachmentResponses
   /v1/procurement/proposals/by-plan/{plan_id}/configured-quote-drafts:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: findPlannedLineConfiguredQuoteDrafts
@@ -184,8 +184,8 @@ paths:
         '503': { description: 'Owner or persistence unavailable, capacity exhausted or stored evidence invalid.' }
   /v1/procurement/proposals/by-plan/{plan_id}/terms/configured-quote:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: plan_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: readPlannedLineConfiguredQuotes
@@ -242,8 +242,8 @@ paths:
         '503': { description: 'Owner or persistence unavailable, capacity exhausted or uncertain write; retry the identical command.' }
   /v1/procurement/supplier-quote-draft-preview:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     post:
       operationId: previewSupplierQuoteDraft
       description: >
@@ -271,8 +271,8 @@ paths:
         '503': { description: 'Owner unavailable, capacity exhausted or invalid owner response.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getSupplierQuoteDraft
@@ -313,8 +313,8 @@ paths:
         '503': { description: 'Owner or persistence unavailable, capacity exhausted or uncertain write; retry the identical command.' }
   /v1/procurement/supplier-quote-draft-preview/policy-versioned:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     post:
       operationId: previewPolicyVersionedSupplierQuoteDraft
       description: >
@@ -352,8 +352,8 @@ paths:
         '503': { description: 'Owner unavailable, capacity exhausted or invalid owner response.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getPolicyVersionedSupplierQuoteDraft
@@ -401,8 +401,8 @@ paths:
         '503': { description: 'First writes disabled, dependency unavailable, capacity exhausted or uncertain write; retry the identical command.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}/policy-versioned/preview:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     post:
       operationId: reviewPolicyVersionedSupplierQuoteDraft
@@ -433,8 +433,8 @@ paths:
         '503': { description: 'First writes disabled, owner unavailable, capacity exhausted or invalid owner response.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getConfiguredSupplierQuoteDraft
@@ -471,8 +471,8 @@ paths:
         '503': { description: 'First writes disabled, dependency unavailable or uncertain outcome; retry the identical command.' }
   /v1/procurement/supplier-quote-drafts/{draft_id}/configured-units/preview:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: draft_id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     post:
       operationId: reviewConfiguredSupplierQuoteDraft
@@ -511,8 +511,8 @@ paths:
         '503': { description: 'Review disabled, owner unavailable, capacity exhausted or invalid owner evidence.' }
   /v1/procurement/manual-draft-preview:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     post:
       operationId: previewManualPurchaseDraft
       description: >
@@ -544,8 +544,8 @@ paths:
         '503': { description: Preview capacity exhausted or Master Data unavailable or returned invalid evidence }
   /v1/procurement/manual-drafts/{draft_id}:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - in: path
         name: draft_id
         required: true
@@ -599,11 +599,11 @@ paths:
         No draft is created for plans with no buy shortages.
       parameters:
         - in: header
-          name: X-Erp4us-Tenant
+          name: X-Nabs-Tenant
           required: true
           schema: { type: string, format: uuid }
         - in: header
-          name: X-Erp4us-Organization
+          name: X-Nabs-Organization
           required: true
           schema: { type: string, format: uuid }
         - in: path
@@ -628,11 +628,11 @@ paths:
   /v1/procurement/proposals/by-plan/{plan_id}/terms:
     parameters:
       - in: header
-        name: X-Erp4us-Tenant
+        name: X-Nabs-Tenant
         required: true
         schema: { type: string, format: uuid }
       - in: header
-        name: X-Erp4us-Organization
+        name: X-Nabs-Organization
         required: true
         schema: { type: string, format: uuid }
       - in: path
@@ -705,11 +705,11 @@ paths:
   /v1/procurement/proposals/by-plan/{plan_id}/approval:
     parameters:
       - in: header
-        name: X-Erp4us-Tenant
+        name: X-Nabs-Tenant
         required: true
         schema: { type: string, format: uuid }
       - in: header
-        name: X-Erp4us-Organization
+        name: X-Nabs-Organization
         required: true
         schema: { type: string, format: uuid }
       - in: path
@@ -760,11 +760,11 @@ paths:
   /v1/procurement/proposals/by-plan/{plan_id}/purchase-orders:
     parameters:
       - in: header
-        name: X-Erp4us-Tenant
+        name: X-Nabs-Tenant
         required: true
         schema: { $ref: '#/components/schemas/CanonicalId' }
       - in: header
-        name: X-Erp4us-Organization
+        name: X-Nabs-Organization
         required: true
         schema: { $ref: '#/components/schemas/CanonicalId' }
       - in: path
@@ -1063,8 +1063,8 @@ paths:
         '503': { description: Procurement cannot safely read the issued line or its projection state }
   /v1/procurement/sales-orders/{order_id}/availability:
     parameters: &salesOrderParameters
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: order_id, required: true, description: Confirmed Sales order, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getSalesOrderAvailability
@@ -1140,8 +1140,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/delivery-date-proposal:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     post:
       operationId: proposeDeliveryDate
       description: >
@@ -1204,8 +1204,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: listOrderPurchaseOrders
       description: >
@@ -1281,8 +1281,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/reorder-proposal:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getReorderProposal
       description: >
@@ -1306,8 +1306,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/reorder-purchase-orders:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     post:
       operationId: createReorderPurchaseOrders
       description: >
@@ -1339,8 +1339,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders:other-version-lines:
     parameters:
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: query, name: sku, required: true, schema: { type: string, pattern: '^[A-Z0-9-]{1,32}$' } }
       - in: query
         name: version_id
@@ -1394,8 +1394,8 @@ paths:
         listOrderPurchaseOrders filters overdue=true and unconfirmed=true independently, in
         the verified scope. An open order may count in both. No paging or line limit.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       responses:
         '200':
           description: Both counts, including zeros.
@@ -1414,8 +1414,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/order-purchase-orders/{id}:
     parameters: &orderPurchaseParameters
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getOrderPurchaseOrder
@@ -1583,8 +1583,8 @@ paths:
         matched or exception invoices, oldest received first; both take no arguments and give the
         full count.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
       responses:
         '200':
           description: The tools.
@@ -1601,8 +1601,8 @@ paths:
         Runs one read tool with the caller's own credentials and the permission its catalog entry
         names. Arguments are checked against the tool's parameters; nothing is written.
       parameters:
-        - { in: header, name: X-Erp4us-Tenant, required: true, schema: { type: string, format: uuid } }
-        - { in: header, name: X-Erp4us-Organization, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Tenant, required: true, schema: { type: string, format: uuid } }
+        - { in: header, name: X-Nabs-Organization, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: name, required: true, schema: { $ref: '../schemas/assistant-tools-v1.json#/$defs/Name' } }
       requestBody:
         required: true
@@ -1623,8 +1623,8 @@ paths:
         '503': { description: Persistence unavailable. }
   /v1/procurement/supplier-invoices:
     parameters: &supplierInvoiceScope
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: listSupplierInvoices
       description: >
@@ -1797,8 +1797,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/supplier-invoice-exports/{id}:
     parameters: &supplierExportParameters
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getSupplierInvoiceExport
@@ -1869,8 +1869,8 @@ paths:
         '503': { $ref: '#/components/responses/OrderPurchaseProblem' }
   /v1/procurement/supplier-invoices/{id}:
     parameters: &supplierInvoiceParameters
-      - { in: header, name: X-Erp4us-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
-      - { in: header, name: X-Erp4us-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Tenant, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
+      - { in: header, name: X-Nabs-Organization, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
       - { in: path, name: id, required: true, schema: { $ref: '#/components/schemas/CanonicalId' } }
     get:
       operationId: getSupplierInvoice
@@ -1969,13 +1969,13 @@ components:
   parameters:
     ReceiptTenant:
       in: header
-      name: X-Erp4us-Tenant
+      name: X-Nabs-Tenant
       required: true
       description: Selects tenant; does not grant access.
       schema: { $ref: '#/components/schemas/CanonicalId' }
     ReceiptOrganization:
       in: header
-      name: X-Erp4us-Organization
+      name: X-Nabs-Organization
       required: true
       description: Selects organization; does not grant access.
       schema: { $ref: '#/components/schemas/CanonicalId' }

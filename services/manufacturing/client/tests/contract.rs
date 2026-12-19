@@ -1,5 +1,5 @@
-use erp4us_manufacturing::*;
-use erp4us_owner_http::{Request as HttpRequest, ResponseMetadata, ResponseWithMetadata};
+use nabs_manufacturing::*;
+use nabs_owner_http::{Request as HttpRequest, ResponseMetadata, ResponseWithMetadata};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -17,12 +17,12 @@ fn fixture() -> Value {
 
 fn scope(fixture: &Value) -> Scope {
     Scope {
-        tenant_id: fixture["headers"]["X-Erp4us-Tenant"]
+        tenant_id: fixture["headers"]["X-Nabs-Tenant"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap(),
-        organization_id: fixture["headers"]["X-Erp4us-Organization"]
+        organization_id: fixture["headers"]["X-Nabs-Organization"]
             .as_str()
             .unwrap()
             .parse()
@@ -549,7 +549,7 @@ fn where_used_rejects_malformed_completeness_and_oversized_responses() {
         Ok::<_, Infallible>(Response {
             status: 200,
             location: None,
-            body: vec![b' '; erp4us_manufacturing::MAX_RESPONSE_BYTES + 1],
+            body: vec![b' '; nabs_manufacturing::MAX_RESPONSE_BYTES + 1],
         })
     });
     assert!(matches!(

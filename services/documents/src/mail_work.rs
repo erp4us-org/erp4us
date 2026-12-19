@@ -6,7 +6,7 @@
 //! `GET /v1/documents/mail?reference=kind:id`. Every action is recorded in the mail's history
 //! with the actor and emits an event in the same write.
 //!
-//! Delete hides the mail in erp4us, moves it to the mailbox's trash folder over IMAP (retried
+//! Delete hides the mail in NABS, moves it to the mailbox's trash folder over IMAP (retried
 //! on every poll; the error stays visible) and removes its stored attachments unless another
 //! mail holds the same file. A mail that created a record (a supplier invoice from its
 //! e-invoice) can only be marked done.
@@ -34,12 +34,12 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use erp4us_identity::Scope;
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use mongodb::bson::{self, Bson, DateTime, Document, doc};
+use nabs_identity::Scope;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
@@ -752,17 +752,17 @@ pub(crate) struct Intake {
 }
 
 impl Intake {
-    /// `ERP4US_DOCUMENTS_PROCUREMENT_INTAKE` (host:port) and
-    /// `ERP4US_DOCUMENTS_PROCUREMENT_INTAKE_KEY_FILE` (32 bytes, the same file Procurement reads).
+    /// `NABS_DOCUMENTS_PROCUREMENT_INTAKE` (host:port) and
+    /// `NABS_DOCUMENTS_PROCUREMENT_INTAKE_KEY_FILE` (32 bytes, the same file Procurement reads).
     /// Without them e-invoices stay with the mail for a person to take over.
     pub(crate) fn from_env() -> io::Result<Option<Self>> {
         let (Some(authority), Some(path)) = (
-            std::env::var_os("ERP4US_DOCUMENTS_PROCUREMENT_INTAKE"),
-            std::env::var_os("ERP4US_DOCUMENTS_PROCUREMENT_INTAKE_KEY_FILE"),
+            std::env::var_os("NABS_DOCUMENTS_PROCUREMENT_INTAKE"),
+            std::env::var_os("NABS_DOCUMENTS_PROCUREMENT_INTAKE_KEY_FILE"),
         ) else {
             return Ok(None);
         };
-        let invalid = || io::Error::other("ERP4US_DOCUMENTS_PROCUREMENT_INTAKE must be host:port");
+        let invalid = || io::Error::other("NABS_DOCUMENTS_PROCUREMENT_INTAKE must be host:port");
         let authority = authority.into_string().map_err(|_| invalid())?;
         let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
         let port: u16 = port.parse().map_err(|_| invalid())?;
@@ -792,7 +792,7 @@ fn intake_message(
     index: u32,
     sha256: &str,
 ) -> String {
-    format!("erp4us-mail-intake-v1\n{tenant}\n{organization}\n{mail}\n{index}\n{sha256}")
+    format!("nabs-mail-intake-v1\n{tenant}\n{organization}\n{mail}\n{index}\n{sha256}")
 }
 
 enum Delivered {
@@ -837,7 +837,7 @@ async fn hand_over(
         .header(header::HOST, &intake.host)
         .header(header::CONNECTION, "close")
         .header(header::CONTENT_TYPE, "application/json")
-        .header("x-erp4us-mail-intake-signature", signature)
+        .header("x-nabs-mail-intake-signature", signature)
         .body(Full::new(hyper::body::Bytes::from(body.to_string())))
     else {
         return Delivered::Unreachable;
@@ -1124,12 +1124,12 @@ mod tests {
         let message = intake_message(&tenant, &organization, &mail, 0, &sha);
         assert_eq!(
             message,
-            format!("erp4us-mail-intake-v1\n{tenant}\n{organization}\n{mail}\n0\n{sha}")
+            format!("nabs-mail-intake-v1\n{tenant}\n{organization}\n{mail}\n0\n{sha}")
         );
         // The same vector as Procurement's verification test.
         assert_eq!(
             hex_encode(hmac::sign(&key, message.as_bytes()).as_ref()),
-            "e83066d49db2d4bcb413097df53044fcc3bfc35dcd8a46660393726ad2a94ace"
+            "30fae338151982328b46ea2601b0580749c1c09598d3f94d509ef43e46b7c352"
         );
     }
 

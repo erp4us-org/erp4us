@@ -5,12 +5,12 @@ use super::{
     Instruction, Intent, Item, MAX_INPUTS, MAX_PIECES, Observation, ReadinessFailure, Reject,
     Release, RunKey, instruct, recover,
 };
-use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
     bson::{Bson, DateTime, Document, doc},
     options::{Acknowledgment, CollectionOptions, IndexOptions, WriteConcern},
 };
+use nabs_identity::Scope;
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;

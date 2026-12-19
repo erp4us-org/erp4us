@@ -9,11 +9,11 @@ use crate::{
     supplier_quotes::exact_order::{Order, ReceiptSource},
     terms_store::{DB_TIMEOUT, majority_collection},
 };
-use erp4us_identity::Scope;
 use mongodb::{
     Database,
     bson::{self, Document, doc},
 };
+use nabs_identity::Scope;
 use std::collections::BTreeSet;
 use tokio::time::timeout;
 use uuid::Uuid;

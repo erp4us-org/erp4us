@@ -4,7 +4,7 @@
 
 use crate::netting::{Item, positive};
 use crate::values::count_unit;
-use erp4us_messaging::{Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope};
+use nabs_messaging::{Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -64,7 +64,7 @@ impl Contract for ShipComplete {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_COMMANDS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_COMMANDS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         if [
@@ -144,7 +144,7 @@ fn checked_command(
     let payload = event.payload;
     if event.tenant_id != Some(allowed.tenant)
         || event.organization_id != Some(allowed.organization)
-        || event.source_service != "erp4us.sales"
+        || event.source_service != "nabs.sales"
         || event.correlation_id != event.message_id
         || [payload.dispatch_id, payload.confirmation_event_id].contains(&event.message_id)
         || !OffsetDateTime::parse(&event.timestamp, &Rfc3339)

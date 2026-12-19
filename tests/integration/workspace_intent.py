@@ -446,7 +446,7 @@ def verify_article_retrieval(file, env, article):
     }
     file.write_text(json.dumps(fixture))
     body = {"text": ARTICLE_NAME, "mode": "article_evidence_v1", "allow_model": True}
-    with registry(env | {"ERP4US_ARTICLE_RETRIEVAL_FIXTURE": str(file)}) as (port, _):
+    with registry(env | {"NABS_ARTICLE_RETRIEVAL_FIXTURE": str(file)}) as (port, _):
         classical = call(port, (200,), GOAL, body=body | {"mode": "article_search_v1"})[1]
         result = call(port, (200,), GOAL, body=body)[1]
         assert result["kind"] == "article_evidence" and result["classical"] == classical, result
@@ -462,7 +462,7 @@ def verify_article_retrieval(file, env, article):
         assert reader["retrieval"] == {"coverage": "disabled", "items": []}
         call(port, (403,), GOAL, body=body, subject="synthetic-editor")
     file.write_text(json.dumps(fixture | {"endpoint": "https://outside.invalid"}))
-    with registry(env | {"ERP4US_ARTICLE_RETRIEVAL_FIXTURE": str(file)}) as (port, _):
+    with registry(env | {"NABS_ARTICLE_RETRIEVAL_FIXTURE": str(file)}) as (port, _):
         result = call(port, (200,), GOAL, body=body)[1]
         assert result["classical"] == classical
         assert result["retrieval"] == {"coverage": "disabled", "items": []}
@@ -488,7 +488,7 @@ def model_provider(tls=None, *, assistant=False, connection_test=False, pause_fi
             assert self.headers.get("Authorization") == (f"Bearer {TLS_TOKEN}" if tls else None)
             host = TLS_HOST if tls else "127.0.0.1"
             assert self.headers["Host"] == f"{host}:{self.server.server_port}"
-            assert not any(name.lower().startswith("x-erp4us-") for name in self.headers)
+            assert not any(name.lower().startswith("x-nabs-") for name in self.headers)
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert request["model"] == "synthetic-intent"
             if connection_test and request["messages"] == [{"role": "user", "content": PROBE_PROMPT}]:
@@ -622,8 +622,8 @@ def quote_owner_fixture(calculation):
             assert self.path == QUOTE_PREVIEW
             assert self.headers["Content-Type"] == "application/json"
             assert self.headers["Authorization"].startswith("Bearer ")
-            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
-            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            assert self.headers["X-Nabs-Tenant"] == identity.TENANT
+            assert self.headers["X-Nabs-Organization"] == identity.ORGANIZATION
             terms = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append(terms)
             if terms["article_id"] != calculation["terms"]["article_id"]:
@@ -735,8 +735,8 @@ def verify_saved_quotes(file, config, env):
         def do_GET(self):
             seen.append(self.path)
             assert self.headers["Authorization"] == bearer
-            assert self.headers["X-Erp4us-Tenant"] == identity.TENANT
-            assert self.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+            assert self.headers["X-Nabs-Tenant"] == identity.TENANT
+            assert self.headers["X-Nabs-Organization"] == identity.ORGANIZATION
             status, data = responses[self.path]
             body = json.dumps(data).encode() if data is not None else b""
             self.send_response(status)
@@ -884,7 +884,7 @@ def provision_ledger(env, file, *, ok=True):
     """The explicit, one-time creation of the budget ledger; it never overwrites one."""
     result = subprocess.run(
         [TARGET / "debug" / "registry", "provision-model-ledger"], check=False, timeout=30,
-        env=env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}, capture_output=True,
+        env=env | {"NABS_WORKSPACE_INTENT_CONFIG": str(file)}, capture_output=True,
     )
     assert (result.returncode == 0) == ok, result.stderr
 
@@ -1298,7 +1298,7 @@ def verify_https(file, config, env, article, by_name, stock_path):
             assert all(value not in json.dumps(status)
                        for value in (TLS_TOKEN, str(secret_file), TLS_HOST, vector_token, str(vector_secret)))
             call(port, (409,), f"{MODEL_STATUS}/fast/connection-test", method="POST")
-            if os.getenv("ERP4US_TEST_SCOPED_DEMO") == "1":
+            if os.getenv("NABS_TEST_SCOPED_DEMO") == "1":
                 verify_health(port, "configured", embedding_reason="adapter_unavailable",
                               subject=identity.SCOPED_DEMO_SUBJECT)
             assert not requests, "model health sent a provider request"
@@ -1356,7 +1356,7 @@ def verify_https(file, config, env, article, by_name, stock_path):
 
 
 def workspace_policy(env):
-    policy_path = Path(env["ERP4US_IDENTITY_POLICY"])
+    policy_path = Path(env["NABS_IDENTITY_POLICY"])
     policy = json.loads(policy_path.read_text())
     writer = policy["principals"]["synthetic-writer"]
     writer["platform_permissions"] = ["platform.health.read"]
@@ -1422,9 +1422,9 @@ def exercise(uris, mongo, internal, directory):
         subprocess.run(
             [TARGET / "debug" / "master-data", "seed-preview-catalog-v1"], check=True, timeout=30,
             env=env | {"MASTER_DATA_MONGODB_URI": uris["master_data"],
-                       "ERP4US_DISPOSABLE_CATALOG_SEED": "1", "ERP4US_NOVAMOTION_PROFILE": profile,
-                       "ERP4US_NOVAMOTION_ARTICLES": "24", "ERP4US_NOVAMOTION_CUSTOMERS": "6",
-                       "ERP4US_NOVAMOTION_SUPPLIERS": "6"},
+                       "NABS_DISPOSABLE_CATALOG_SEED": "1", "NABS_NOVAMOTION_PROFILE": profile,
+                       "NABS_NOVAMOTION_ARTICLES": "24", "NABS_NOVAMOTION_CUSTOMERS": "6",
+                       "NABS_NOVAMOTION_SUPPLIERS": "6"},
         )
     # Keep the legacy rows for the normal owner startup backfill rather than
     # consuming the seed command's deadline on that separate assertion.
@@ -1448,7 +1448,7 @@ def exercise(uris, mongo, internal, directory):
         file = directory / "workspace.json"
         config = {"master_data": f"127.0.0.1:{article_port}", "inventory": f"127.0.0.1:{stock_port}"}
         file.write_text(json.dumps(config))
-        workspace_env = env | {"ERP4US_WORKSPACE_INTENT_CONFIG": str(file)}
+        workspace_env = env | {"NABS_WORKSPACE_INTENT_CONFIG": str(file)}
         with registry(workspace_env) as (port, _):
             assert call(port, (200,), ARTICLE_LAYOUT)[1] == saved_layout
             verify_health(port, "disabled")

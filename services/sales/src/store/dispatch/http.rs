@@ -18,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use erp4us_identity::{Auth, Scope};
+use nabs_identity::{Auth, Scope};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc};
 use uuid::Uuid;

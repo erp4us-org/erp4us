@@ -4,7 +4,6 @@
 use super::{Basis, Pack, Quantity, Sourcing, View, frozen_stock};
 use crate::values::{MICRO, StockQuantity};
 use crate::{preview::scoped, stock_admission, stock_identity::CatalogStock};
-use erp4us_identity::Scope;
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Database, IndexModel,
@@ -12,6 +11,7 @@ use mongodb::{
     error::{Error, Result},
     options::IndexOptions,
 };
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 

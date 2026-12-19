@@ -13,7 +13,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const POLICY_FILE: &str = "ERP4US_PROCUREMENT_BUDGET_POLICY";
+const POLICY_FILE: &str = "NABS_PROCUREMENT_BUDGET_POLICY";
 const MAX_POLICY_BYTES: usize = 16 * 1024;
 
 pub(super) fn load_policy() -> io::Result<Option<Policy>> {

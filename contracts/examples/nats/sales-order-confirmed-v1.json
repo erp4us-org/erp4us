@@ -6,7 +6,7 @@
   "schemaVersion": "1.0.0",
   "serviceVersion": "0.1.0",
   "timestamp": "2026-11-27T09:00:00Z",
-  "sourceService": "erp4us.sales",
+  "sourceService": "nabs.sales",
   "tenantId": "ddcae139-c1e8-47d2-8b48-349cb6f30ce5",
   "organizationId": "3e793fb5-75a7-45f6-8f66-45a58fcec674",
   "actor": {"id": "142a290f-4bbc-438e-aefe-e3697a8bcd16", "kind": "user"},

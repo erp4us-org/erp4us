@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main():
     pin = json.loads((ROOT / "infrastructure/preview-identity-image.json").read_text())
-    if not re.fullmatch(r"ghcr\.io/erp4us-org/preview-keycloak@sha256:[0-9a-f]{64}", pin["image"]):
+    if not re.fullmatch(r"ghcr\.io/notbs-org/preview-keycloak@sha256:[0-9a-f]{64}", pin["image"]):
         raise ValueError("Invalid identity image reference")
     if not re.fullmatch(r"[0-9a-f]{40}", pin["source"]):
         raise ValueError("Invalid identity source revision")

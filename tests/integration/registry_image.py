@@ -75,7 +75,7 @@ def bearer(role):
 
 def request(path, status, *, method="GET", body=None, role="reader",
             tenant=identity.TENANT, organization=identity.ORGANIZATION):
-    headers = {"X-Erp4us-Tenant": tenant, "X-Erp4us-Organization": organization,
+    headers = {"X-Nabs-Tenant": tenant, "X-Nabs-Organization": organization,
                "Content-Type": "application/json"}
     if role:
         headers["Authorization"] = bearer(role)
@@ -137,8 +137,8 @@ def counterpart(port, method, response):
 def owner(request):
     assert request.path == ARTICLE
     assert request.headers["Authorization"] == bearer("reader")
-    assert request.headers["X-Erp4us-Tenant"] == identity.TENANT
-    assert request.headers["X-Erp4us-Organization"] == identity.ORGANIZATION
+    assert request.headers["X-Nabs-Tenant"] == identity.TENANT
+    assert request.headers["X-Nabs-Organization"] == identity.ORGANIZATION
     return RECORD
 
 

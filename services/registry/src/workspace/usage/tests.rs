@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("erp4us-usage-{}-{name}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("nabs-usage-{}-{name}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("ledger.json")
 }
@@ -536,7 +536,7 @@ fn metered_prices_must_be_positive_except_for_embedding_output() {
 
 mod metered {
     use super::*;
-    use erp4us_model_adapter::v1::{ProviderOutput, TokenUsage};
+    use nabs_model_adapter::v1::{ProviderOutput, TokenUsage};
     use std::sync::atomic::AtomicUsize;
 
     struct Provider {

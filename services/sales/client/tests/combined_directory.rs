@@ -1,5 +1,5 @@
-use erp4us_owner_http::{ResponseMetadata, ResponseWithMetadata};
-use erp4us_sales::{
+use nabs_owner_http::{ResponseMetadata, ResponseWithMetadata};
+use nabs_sales::{
     AsyncClient, AsyncScopedTransport, COMBINED_DIRECTORY_MAX_BYTES, COMBINED_DIRECTORY_PATH,
     CombinedDirectoryEntry, CombinedDirectoryQuery, DirectoryFilter, Error, Method, OrderState,
     PartialOrderState, Request, Response, Scope, ShipmentTerms, ValidationError,

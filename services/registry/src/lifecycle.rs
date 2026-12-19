@@ -1,4 +1,4 @@
-use erp4us_identity::Scope;
+use nabs_identity::Scope;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io, io::Read};
 use uuid::Uuid;

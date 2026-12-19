@@ -300,7 +300,7 @@ def check_explanation_disabled():
 
 
 if __name__ == "__main__":
-    if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if not __debug__ or os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise SystemExit("Use the disposable Compose test stack with assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expect-explanation-disabled", action="store_true")

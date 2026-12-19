@@ -13,17 +13,17 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
 };
-use erp4us_identity::Scope;
-use erp4us_manufacturing::{
-    GROSS_REQUIREMENTS_PATH, GrossRequirements, GrossRequirementsDemand, WholeEa,
-};
-use erp4us_owner_http::{Method, Request, Scope as OwnerScope};
 use futures_util::FutureExt;
 use mongodb::{
     ClientSession, Collection, Database,
     bson::{self, Bson, Document, doc},
     error::{Error, Result as MongoResult},
 };
+use nabs_identity::Scope;
+use nabs_manufacturing::{
+    GROSS_REQUIREMENTS_PATH, GrossRequirements, GrossRequirementsDemand, WholeEa,
+};
+use nabs_owner_http::{Method, Request, Scope as OwnerScope};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, num::NonZeroU64};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

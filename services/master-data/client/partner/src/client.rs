@@ -2,12 +2,12 @@ use crate::{
     BROWSE_PATH, Browse, BrowsePage, EditPartner, Partner, REGISTER_PATH, RegisterPartner,
     partner_path,
 };
-use erp4us_owner_http::{self as http, ExchangeError, ScopedTransport};
+use nabs_owner_http::{self as http, ExchangeError, ScopedTransport};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fmt;
 use uuid::Uuid;
 
-pub use erp4us_owner_http::{Response, Scope};
+pub use nabs_owner_http::{Response, Scope};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]

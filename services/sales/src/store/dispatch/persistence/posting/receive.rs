@@ -1,12 +1,12 @@
 //! Sales pull adapter for the scoped, pre-created result durable.
 
 use super::{DB_LIMIT, DispatchStore, PostingScope, ResultOutcome, ResultReject, StockPosted};
-use erp4us_messaging::{AckKind, Contract, Delivery, JetStream, Scope, consumer, stream};
 use futures_util::StreamExt;
 use mongodb::{
     bson::{DateTime, Document, doc},
     options::{Acknowledgment, WriteConcern},
 };
+use nabs_messaging::{AckKind, Contract, Delivery, JetStream, Scope, consumer, stream};
 use std::time::Duration;
 use tokio::time::timeout;
 #[cfg(feature = "preview-execution-proof")]

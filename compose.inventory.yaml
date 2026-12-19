@@ -1,5 +1,5 @@
 x-inventory: &inventory
-  image: ${COMPOSE_PROJECT_NAME:-erp4us}-inventory
+  image: ${COMPOSE_PROJECT_NAME:-nabs}-inventory
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
@@ -8,18 +8,18 @@ x-warehouse: &warehouse
   INVENTORY_ORGANIZATION_ID: 3e793fb5-75a7-45f6-8f66-45a58fcec674
   INVENTORY_WAREHOUSE_ID: 49e7372b-0b8d-4363-b610-99ce38348825
 x-inventory-env: &inventory-env
-  INVENTORY_MONGO_URI: mongodb://inventory_app:${DEV_INVENTORY_MONGO_PASSWORD:?Generate a local Inventory password}@mongo:27017/inventory?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+  INVENTORY_MONGO_URI: mongodb://inventory_app:${DEV_INVENTORY_MONGO_PASSWORD:?Generate a local Inventory password}@mongo:27017/inventory?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
 
 services:
   inventory-db-init:
     image: mongo:8.0.38@sha256:479e85ced54ffb8a40dade1dcde2da2a9ae858515b9415e9cc54bfb8f0575d01
-    entrypoint: ["/bin/sh", "/opt/erp4us/init-inventory-db.sh"]
+    entrypoint: ["/bin/sh", "/opt/nabs/init-inventory-db.sh"]
     environment:
       MONGO_INITDB_ROOT_USERNAME: dev_mongo_admin
       MONGO_INITDB_ROOT_PASSWORD: ${DEV_MONGO_ROOT_PASSWORD:?Run sh scripts/init-dev.sh first}
       DEV_INVENTORY_MONGO_PASSWORD: ${DEV_INVENTORY_MONGO_PASSWORD:?Generate a local Inventory password}
     volumes:
-      - ./infrastructure/compose/init-inventory-db.sh:/opt/erp4us/init-inventory-db.sh:ro
+      - ./infrastructure/compose/init-inventory-db.sh:/opt/nabs/init-inventory-db.sh:ro
     depends_on:
       mongo:
         condition: service_healthy
@@ -31,20 +31,20 @@ services:
     command: ["serve"]
     environment:
       <<: *inventory-env
-      ERP4US_BIND: 0.0.0.0:8093
-      ERP4US_IDENTITY_POLICY: /etc/erp4us/identity-policy.json
-      ERP4US_ISSUER_JWKS: /etc/erp4us/issuer-jwks.json
+      NABS_BIND: 0.0.0.0:8093
+      NABS_IDENTITY_POLICY: /etc/nabs/identity-policy.json
+      NABS_ISSUER_JWKS: /etc/nabs/issuer-jwks.json
     volumes:
       - type: bind
-        source: ${ERP4US_IDENTITY_DIR:-./.dev-auth}/identity-policy.json
-        target: /etc/erp4us/identity-policy.json
+        source: ${NABS_IDENTITY_DIR:-./.dev-auth}/identity-policy.json
+        target: /etc/nabs/identity-policy.json
         read_only: true
       - type: bind
-        source: ${ERP4US_IDENTITY_DIR:-./.dev-auth}/issuer-jwks.json
-        target: /etc/erp4us/issuer-jwks.json
+        source: ${NABS_IDENTITY_DIR:-./.dev-auth}/issuer-jwks.json
+        target: /etc/nabs/issuer-jwks.json
         read_only: true
     ports:
-      - "127.0.0.1:${ERP4US_INVENTORY_PORT:-8093}:8093"
+      - "127.0.0.1:${NABS_INVENTORY_PORT:-8093}:8093"
     depends_on:
       inventory-db-init:
         condition: service_completed_successfully

@@ -10,7 +10,6 @@ use crate::{
     material_plan::canonical_id,
     terms_store::{DB_TIMEOUT, ensure_collection, majority_collection},
 };
-use erp4us_values::Decimal;
 use futures_util::TryStreamExt;
 use mongodb::{
     Collection, Database, IndexModel,
@@ -18,6 +17,7 @@ use mongodb::{
     error::{ErrorKind, WriteFailure},
     options::IndexOptions,
 };
+use nabs_values::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, io};
 use uuid::Uuid;

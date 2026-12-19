@@ -2,8 +2,8 @@ use crate::{
     domain::{CreateDraft, Draft, from_v1_pieces},
     required,
 };
-use erp4us_identity::Scope;
-use erp4us_messaging::{ConnectOptions, Connection, JetStream};
+use nabs_identity::Scope;
+use nabs_messaging::{ConnectOptions, Connection, JetStream};
 use std::{env, io, time::Duration};
 use tokio::time::timeout;
 use uuid::{Uuid, uuid};
@@ -20,8 +20,8 @@ pub(crate) enum Execution {
 
 impl Execution {
     pub(crate) fn configured() -> io::Result<Option<Self>> {
-        let legacy = env::var("ERP4US_PREVIEW_EXECUTION").as_deref() == Ok("1");
-        match env::var("ERP4US_AUTOMATION_DISPATCH_PROOF").as_deref() {
+        let legacy = env::var("NABS_PREVIEW_EXECUTION").as_deref() == Ok("1");
+        match env::var("NABS_AUTOMATION_DISPATCH_PROOF").as_deref() {
             Err(env::VarError::NotPresent) | Ok("0") => Ok(legacy.then_some(Self::Legacy)),
             Ok("1") if !legacy => Ok(Some(Self::Automation)),
             _ => Err(io::Error::other(
@@ -66,11 +66,11 @@ impl Execution {
 }
 
 pub(crate) fn dispatcher(execution: Execution) -> io::Result<Scope> {
-    let actor = required("ERP4US_SALES_DISPATCHER_ACTOR_ID")?;
+    let actor = required("NABS_SALES_DISPATCHER_ACTOR_ID")?;
     let actor = Uuid::try_parse(&actor)
         .ok()
         .filter(|id| !id.is_nil() && id.to_string() == actor)
-        .ok_or_else(|| io::Error::other("Invalid ERP4US_SALES_DISPATCHER_ACTOR_ID"))?;
+        .ok_or_else(|| io::Error::other("Invalid NABS_SALES_DISPATCHER_ACTOR_ID"))?;
     Ok(Scope {
         tenant: TENANT,
         organization: execution.organization(),

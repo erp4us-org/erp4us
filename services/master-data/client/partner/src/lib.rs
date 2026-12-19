@@ -1,6 +1,6 @@
 //! Consumer types for the Master Data [partner catalog HTTP v1].
 //!
-//! [partner catalog HTTP v1]: https://github.com/erp4us-org/erp4us/blob/8b5351a7900d542a41fc4c6503615ba8a8aa1f6e/services/master-data/partner-catalog.md
+//! [partner catalog HTTP v1]: https://github.com/notbs-org/core/blob/8b5351a7900d542a41fc4c6503615ba8a8aa1f6e/services/master-data/partner-catalog.md
 
 mod browse;
 mod client;

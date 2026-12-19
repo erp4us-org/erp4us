@@ -1,6 +1,6 @@
 # ADR 0005: Versioned NATS transport and shared Rust adapter
 
-**Status:** implemented; background in [the transport RFC issue](https://github.com/erp4us-org/erp4us/issues/97).
+**Status:** implemented; background in [the transport RFC issue](https://github.com/notbs-org/core/issues/97).
 
 Use one broker per deployment environment, with `config`, `business` and `diagnostics` as logical layers, not deployment stages. All new application subjects use `v<protocol-major>.<layer>.<scope>.<domain>.<kind>.<resource>.<action>.v<schema-major>`. Full versions travel in headers and the envelope. These are independent version axes; service and library have their own versions. See the [wire specification](../specifications/nats-messaging.md) for the normative rules.
 

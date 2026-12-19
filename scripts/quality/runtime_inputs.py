@@ -8,7 +8,7 @@ import subprocess
 # A root not tracked by Git (for example .git) cannot be proven by a tree hash.
 CONTEXT_ROOTS = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "compose.yaml",
                  "third-party", "infrastructure", "crates", "services"}
-SDK_SNAPSHOT_EXCLUDES = ("crates/erp4us-identity", "crates/erp4us-messaging")
+SDK_SNAPSHOT_EXCLUDES = ("crates/nabs-identity", "crates/nabs-messaging")
 
 
 def git(*args):

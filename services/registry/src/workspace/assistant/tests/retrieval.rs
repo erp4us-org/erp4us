@@ -43,9 +43,9 @@ fn owner_article(id: u128, revision: u32) -> Value {
 async fn scoped_profiles_filter_before_lookup_and_owner_reauthorizes_each_reference() {
     let owner = support::serve(|request| {
         assert_eq!(request.headers["authorization"], BEARER);
-        assert_eq!(request.headers["x-erp4us-tenant"], TENANT.to_string());
+        assert_eq!(request.headers["x-nabs-tenant"], TENANT.to_string());
         assert_eq!(
-            request.headers["x-erp4us-organization"],
+            request.headers["x-nabs-organization"],
             ORGANIZATION.to_string()
         );
         if request.path == "/v1/articles:search" {
@@ -131,8 +131,8 @@ async fn denied_scope_or_grant_never_reaches_an_owner_and_other_actor_gets_class
             gateway.addr,
             &[
                 ("authorization", BEARER),
-                ("x-erp4us-tenant", &TENANT.to_string()),
-                ("x-erp4us-organization", &Uuid::from_u128(99).to_string()),
+                ("x-nabs-tenant", &TENANT.to_string()),
+                ("x-nabs-organization", &Uuid::from_u128(99).to_string()),
             ],
             &goal()
         )

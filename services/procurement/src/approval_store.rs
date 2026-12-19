@@ -130,7 +130,7 @@ impl Store {
         &self,
         terms: &terms_store::Store,
         policy: Option<&Policy>,
-        identity: erp4us_identity::Scope,
+        identity: nabs_identity::Scope,
         plan_id: Uuid,
         command: &Command,
         deadline: Instant,

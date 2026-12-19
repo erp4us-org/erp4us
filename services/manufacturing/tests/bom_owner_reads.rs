@@ -1,9 +1,9 @@
 use axum::http::HeaderValue;
-use erp4us_manufacturing::{
+use nabs_manufacturing::{
     ArticleStatus, AsyncClient, BomStatus, DetailInclude, DirectoryQuery, Error, ExplosionQuery,
     ProblemCode, Scope, Unit, WhereUsedItem, WhereUsedQuery, WholeEa,
 };
-use erp4us_owner_http::{AsyncScopedTransport, hyper_transport::Peer};
+use nabs_owner_http::{AsyncScopedTransport, hyper_transport::Peer};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},

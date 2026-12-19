@@ -1,5 +1,5 @@
 //! Stored evidence of the exact, unrounded line net (ADR 0009).
-use erp4us_values::ExactRatio;
+use nabs_values::ExactRatio;
 use num_bigint::BigUint;
 use num_integer::Integer;
 use serde::{Deserialize, Serialize};
@@ -64,12 +64,12 @@ fn terminating_decimal(numerator: &BigUint, denominator: &BigUint) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erp4us_values::{Quantity, UnitPrice, line_ratio};
+    use nabs_values::{Quantity, UnitPrice, line_ratio};
 
     fn net(quantity: &str, amount: &str, basis: &str) -> ExactNet {
         let price = UnitPrice::new(
             amount.parse().unwrap(),
-            erp4us_values::Currency::EUR,
+            nabs_values::Currency::EUR,
             Quantity::parse(basis, "EA").unwrap(),
         )
         .unwrap();

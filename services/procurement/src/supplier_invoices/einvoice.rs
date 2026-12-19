@@ -4,8 +4,8 @@
 //! The XML parser never reads a document type declaration, so no entity, internal or external,
 //! is ever expanded; such a file is refused like any malformed one. Only the fields the check
 //! needs are read; everything else in the file stays in the original, which is kept unchanged.
-use erp4us_values::Decimal;
 use jiff::civil::Date;
+use nabs_values::Decimal;
 use roxmltree::{Document, Node, ParsingOptions};
 use serde::{Deserialize, Serialize};
 

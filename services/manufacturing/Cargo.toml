@@ -8,19 +8,19 @@ publish = false
 
 [features]
 preview-execution-proof = [
-    "dep:erp4us-messaging",
+    "dep:nabs-messaging",
     "dep:time",
 ]
 
 [dependencies]
-erp4us-article-code.workspace = true
-erp4us-assistant-tools.workspace = true
+nabs-article-code.workspace = true
+nabs-assistant-tools.workspace = true
 axum = "=0.8.9"
-erp4us-article-catalog = { workspace = true, features = ["hyper-transport"] }
-erp4us-identity.workspace = true
-erp4us-messaging = { workspace = true, optional = true }
-erp4us-owner-http = { workspace = true, features = ["hyper-transport", "response-headers", "problem"] }
-erp4us-service-runtime.workspace = true
+nabs-article-catalog = { workspace = true, features = ["hyper-transport"] }
+nabs-identity.workspace = true
+nabs-messaging = { workspace = true, optional = true }
+nabs-owner-http = { workspace = true, features = ["hyper-transport", "response-headers", "problem"] }
+nabs-service-runtime.workspace = true
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
@@ -33,8 +33,8 @@ tracing = "=0.1.44"
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-erp4us-manufacturing.workspace = true
-erp4us-messaging.workspace = true
+nabs-manufacturing.workspace = true
+nabs-messaging.workspace = true
 time = { version = "=0.3.55", features = ["formatting"] }
 
 [lints]

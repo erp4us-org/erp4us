@@ -14,7 +14,7 @@ from sales_drafts import ORDERS, ORIGIN as SALES, post
 from smoke import env, mongo_eval, request, wait_until_ready
 
 
-INVENTORY = f"http://127.0.0.1:{os.getenv('ERP4US_INVENTORY_PORT', '8093')}"
+INVENTORY = f"http://127.0.0.1:{os.getenv('NABS_INVENTORY_PORT', '8093')}"
 COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.delivery.yaml",
            "-f", "compose.manufacturing.yaml", "-f", "compose.sales.yaml", "-f", "compose.sales-events.yaml",
            "-f", "compose.inventory.yaml"]
@@ -114,7 +114,7 @@ def check_wrong_organization():
               "Message-Id": "messageId", "Correlation-Id": "correlationId",
               "Tenant-Id": "tenantId", "Organization-Id": "organizationId"}
     headers = "NATS/1.0\r\nContent-Type: application/json\r\n" + "".join(
-        f"Erp4us-{header}: {event[field]}\r\n" for header, field in fields.items()
+        f"Nabs-{header}: {event[field]}\r\n" for header, field in fields.items()
     ) + f"Nats-Msg-Id: {event['messageId']}\r\n\r\n"
     inbox = f"_INBOX.inventory-scope-test.{uuid4().hex}"
     lines = broker_probe(COMPOSE, "provisioner", env["DEV_NATS_ADMIN_PASSWORD"], [
@@ -177,7 +177,7 @@ def check_change_and_cancel(order):
 
 
 def main():
-    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "erp4us", "erp4us-preview"):
+    if os.getenv("COMPOSE_PROJECT_NAME") in (None, "", "nabs", "nabs-preview"):
         raise RuntimeError("Run Inventory integration against a fresh, explicitly named test stack")
     wait_until_ready(INVENTORY)
     status, _, partners = request("/v1/partners?role=customer&after=BZ")

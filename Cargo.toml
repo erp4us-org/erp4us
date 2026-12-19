@@ -1,12 +1,12 @@
 [workspace]
 members = [
-    "crates/erp4us-article-code",
-    "crates/erp4us-assistant-tools",
-    "crates/erp4us-booking-batch",
-    "crates/erp4us-record-file",
-    "crates/erp4us-model-adapter",
-    "crates/erpctl",
-    "crates/erp4us-spreadsheet",
+    "crates/nabs-article-code",
+    "crates/nabs-assistant-tools",
+    "crates/nabs-booking-batch",
+    "crates/nabs-record-file",
+    "crates/nabs-model-adapter",
+    "crates/nabsctl",
+    "crates/nabs-spreadsheet",
     "services/master-data",
     "services/master-data/client/article",
     "services/master-data/client/partner",
@@ -31,24 +31,24 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace.dependencies]
-erp4us-article-code = { path = "crates/erp4us-article-code", version = "0.1.0" }
-erp4us-assistant-tools = { path = "crates/erp4us-assistant-tools", version = "0.1.0" }
-erp4us-booking-batch = { path = "crates/erp4us-booking-batch", version = "0.1.0" }
-erp4us-record-file = { path = "crates/erp4us-record-file", version = "0.1.0" }
-erp4us-spreadsheet = { path = "crates/erp4us-spreadsheet", version = "0.1.0" }
-erp4us-article-catalog = { path = "services/master-data/client/article", version = "0.1.0" }
-erp4us-identity = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.1.0" }
-erp4us-manufacturing = { path = "services/manufacturing/client", version = "0.1.0" }
-erp4us-messaging = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.1.0" }
-erp4us-notifications = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.1.0" }
-erp4us-owner-http = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.1.0" }
-erp4us-partner-catalog = { path = "services/master-data/client/partner", version = "0.1.0" }
-erp4us-procurement = { path = "services/procurement/client", version = "0.2.0" }
-erp4us-s3 = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.1.0" }
-erp4us-sales = { path = "services/sales/client", version = "0.1.0" }
-erp4us-service-runtime = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.2.0", features = ["json-tracing", "mongo", "version"] }
-erp4us-letter = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.1.0" }
-erp4us-values = { git = "https://github.com/erp4us-org/erp4us-sdk", rev = "4c13a3f66c509452b201869044b81f863d115fe6", version = "0.1.0" }
+nabs-article-code = { path = "crates/nabs-article-code", version = "0.1.0" }
+nabs-assistant-tools = { path = "crates/nabs-assistant-tools", version = "0.1.0" }
+nabs-booking-batch = { path = "crates/nabs-booking-batch", version = "0.1.0" }
+nabs-record-file = { path = "crates/nabs-record-file", version = "0.1.0" }
+nabs-spreadsheet = { path = "crates/nabs-spreadsheet", version = "0.1.0" }
+nabs-article-catalog = { path = "services/master-data/client/article", version = "0.1.0" }
+nabs-identity = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.1.0" }
+nabs-manufacturing = { path = "services/manufacturing/client", version = "0.1.0" }
+nabs-messaging = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.1.0" }
+nabs-notifications = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.1.0" }
+nabs-owner-http = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.1.0" }
+nabs-partner-catalog = { path = "services/master-data/client/partner", version = "0.1.0" }
+nabs-procurement = { path = "services/procurement/client", version = "0.2.0" }
+nabs-s3 = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.1.0" }
+nabs-sales = { path = "services/sales/client", version = "0.1.0" }
+nabs-service-runtime = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.2.0", features = ["json-tracing", "mongo", "version"] }
+nabs-letter = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.1.0" }
+nabs-values = { git = "https://github.com/notbs-org/sdk", rev = "b115b9104b1e7e0ab4ec0921d67b63d2a0f3047d", version = "0.1.0" }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.157"
 uuid = { version = "=1.29.3", features = ["serde"] }

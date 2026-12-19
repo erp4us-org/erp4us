@@ -3,10 +3,10 @@
 
 use super::{Command, MAX_BODY_BYTES, Posting, ShipComplete};
 use crate::values::count_unit;
-use erp4us_messaging::{
+use mongodb::bson::DateTime;
+use nabs_messaging::{
     Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
 };
-use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -37,7 +37,7 @@ impl Contract for StockPosted {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         if self.posting_id.is_nil()
@@ -105,7 +105,7 @@ fn event(
         schema_version: Version::new(1, 0, 0),
         service_version,
         timestamp: clock.format(&Rfc3339).map_err(|_| invalid())?,
-        source_service: "erp4us.inventory".into(),
+        source_service: "nabs.inventory".into(),
         tenant_id: Some(sales.scope.tenant),
         organization_id: Some(sales.scope.organization),
         actor: Some(Actor {

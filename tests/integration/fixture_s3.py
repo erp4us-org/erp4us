@@ -150,8 +150,8 @@ def fixture_s3(bucket="article-images"):
             run(*garage, "layout", "assign", "-z", "dc1", "-c", "1G", node)
             run(*garage, "layout", "apply", "--version", "1")
             run(*garage, "bucket", "create", bucket)
-            run(*garage, "key", "import", "--yes", "-n", "erp4us-fixture", access_key, secret_key)
-            run(*garage, "bucket", "allow", "--read", "--write", "--owner", bucket, "--key", "erp4us-fixture")
+            run(*garage, "key", "import", "--yes", "-n", "nabs-fixture", access_key, secret_key)
+            run(*garage, "bucket", "allow", "--read", "--write", "--owner", bucket, "--key", "nabs-fixture")
             store._wait()
             yield store
         finally:

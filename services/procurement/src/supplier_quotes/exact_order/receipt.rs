@@ -7,7 +7,7 @@ use crate::{
     material_plan::{canonical_id, canonical_uuid, required_revision, revision, sku},
     receipt_wire::MAX_BODY_BYTES,
 };
-use erp4us_messaging::{
+use nabs_messaging::{
     Contract, Delivery, Envelope, Error, HeaderMap, Kind, Layer, Route, Scope as SubjectScope,
 };
 use procurement::values::{is_multiple_of, least_common_multiple, microunits, times};
@@ -49,7 +49,7 @@ impl Contract for Posted {
     const SCHEMA_VERSION: &'static str = "2.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=2.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V2");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V2");
 
     fn validate(&self) -> Result<(), Error> {
         if !sku(&self.sku)
@@ -81,7 +81,7 @@ pub(crate) fn decode(
     let event = Envelope::<Posted>::decode(subject, headers, bytes)?;
     let fact = &event.payload;
     let raw: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    if event.source_service != "erp4us.inventory"
+    if event.source_service != "nabs.inventory"
         || event.tenant_id != Some(scope.tenant_id)
         || event.organization_id != Some(scope.organization_id)
         || event.message_id != event.correlation_id
@@ -215,7 +215,7 @@ mod tests {
             ("Organization-Id", "organizationId"),
         ] {
             headers.insert(
-                format!("Erp4us-{header}").as_str(),
+                format!("Nabs-{header}").as_str(),
                 event[field].as_str().unwrap(),
             );
         }

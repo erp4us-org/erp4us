@@ -7,8 +7,8 @@ use crate::{
     supplier_confirmation::Target,
 };
 use axum::http::StatusCode;
-use erp4us_messaging::Message;
 use mongodb::Database;
+use nabs_messaging::Message;
 use serde::Serialize;
 use std::{env, io};
 use uuid::Uuid;
@@ -18,7 +18,7 @@ pub(in crate::receipt_projection) fn unavailable() -> StatusCode {
 }
 
 pub(crate) fn enabled() -> io::Result<bool> {
-    match env::var("ERP4US_PROCUREMENT_AUTOMATION_RECEIPTS").as_deref() {
+    match env::var("NABS_PROCUREMENT_AUTOMATION_RECEIPTS").as_deref() {
         Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
         Ok("1") if configured_scope().ok() == Some(AUTOMATION_SCOPE) => Ok(true),
         _ => Err(io::Error::other(

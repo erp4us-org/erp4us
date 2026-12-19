@@ -18,8 +18,8 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use erp4us_identity::{Auth, Denial, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
-use erp4us_owner_http::problem::Problem;
+use nabs_identity::{Auth, Denial, ORGANIZATION_HEADER, Scope, TENANT_HEADER};
+use nabs_owner_http::problem::Problem;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -35,7 +35,7 @@ const LIFETIME: Duration = Duration::from_secs(15 * 60);
 const KEPT: Duration = Duration::from_secs(60 * 60);
 const MAX_PROPOSALS: usize = 4096;
 const MAX_PER_ACTOR: usize = 32;
-const PROBLEM: &str = "https://erp4us.org/problems/workspace-proposal";
+const PROBLEM: &str = "https://notbs.org/problems/workspace-proposal";
 
 #[derive(Clone)]
 enum Phase {
@@ -294,7 +294,7 @@ fn answered(id: Uuid, entry: &Entry, status: StatusCode, body: &Value, replayed:
     let mut response = (status, Json(problem)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(erp4us_owner_http::problem::CONTENT_TYPE),
+        HeaderValue::from_static(nabs_owner_http::problem::CONTENT_TYPE),
     );
     response
 }

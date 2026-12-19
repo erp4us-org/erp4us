@@ -7,7 +7,7 @@ x-runtime-worker: &runtime-worker
   <<: *worker
   restart: on-failure
 x-broker: &broker
-  ERP4US_PREVIEW_EXECUTION: "1"
+  NABS_PREVIEW_EXECUTION: "1"
   NATS_URL: nats://nats:4222
 x-warehouse: &warehouse
   INVENTORY_TENANT_ID: ddcae139-c1e8-47d2-8b48-349cb6f30ce5
@@ -15,10 +15,10 @@ x-warehouse: &warehouse
   INVENTORY_WAREHOUSE_ID: 49e7372b-0b8d-4363-b610-99ce38348825
 x-inventory: &inventory
   <<: [*broker, *warehouse]
-  INVENTORY_MONGO_URI: mongodb://inventory_app:${DEV_INVENTORY_MONGO_PASSWORD:?Generate an isolated Inventory password}@mongo:27017/inventory?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+  INVENTORY_MONGO_URI: mongodb://inventory_app:${DEV_INVENTORY_MONGO_PASSWORD:?Generate an isolated Inventory password}@mongo:27017/inventory?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
 x-sales: &sales
   <<: *broker
-  SALES_MONGODB_URI: mongodb://sales_app:${DEV_SALES_MONGO_PASSWORD:?Generate an isolated Sales password}@mongo:27017/sales?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
+  SALES_MONGODB_URI: mongodb://sales_app:${DEV_SALES_MONGO_PASSWORD:?Generate an isolated Sales password}@mongo:27017/sales?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
 
 services:
   preview-identity:
@@ -32,40 +32,40 @@ services:
       - --https-certificate-key-file=/opt/keycloak/preview/localhost.key
     volumes: !override
       - preview-identity-data:/opt/keycloak/data
-      - ${ERP4US_IDENTITY_DIR:?Create an isolated identity directory}/provider:/opt/keycloak/preview:ro
-      - ${ERP4US_IDENTITY_DIR:?Create an isolated identity directory}/realm:/opt/keycloak/data/import:ro
+      - ${NABS_IDENTITY_DIR:?Create an isolated identity directory}/provider:/opt/keycloak/preview:ro
+      - ${NABS_IDENTITY_DIR:?Create an isolated identity directory}/realm:/opt/keycloak/data/import:ro
     ports: !override
       - "127.0.0.1:19443:8443"
   nats:
     volumes:
-      - ${ERP4US_EXECUTION_NATS_CONFIG:?Create the isolated broker config}:/etc/nats/article-nats.conf:ro
+      - ${NABS_EXECUTION_NATS_CONFIG:?Create the isolated broker config}:/etc/nats/article-nats.conf:ro
   inventory:
     build:
       args:
-        ERP4US_EXECUTION_PROOF_BUILD: "1"
-        ERP4US_INVENTORY_RECEIVING_PROOF_BUILD: "1"
+        NABS_EXECUTION_PROOF_BUILD: "1"
+        NABS_INVENTORY_RECEIVING_PROOF_BUILD: "1"
     environment:
       <<: *warehouse
-      ERP4US_PREVIEW_EXECUTION: "1"
-      ERP4US_INVENTORY_RECEIVING_PROOF: "1"
+      NABS_PREVIEW_EXECUTION: "1"
+      NABS_INVENTORY_RECEIVING_PROOF: "1"
   inventory-seed:
     environment:
-      ERP4US_PREVIEW_EXECUTION: "1"
+      NABS_PREVIEW_EXECUTION: "1"
   manufacturing:
     build:
       args:
-        ERP4US_EXECUTION_PROOF_BUILD: "1"
+        NABS_EXECUTION_PROOF_BUILD: "1"
     environment:
-      ERP4US_PREVIEW_EXECUTION: "1"
-      ERP4US_INVENTORY_PEER: inventory:8093
-      ERP4US_MFG_COMPLETER_ACTOR_ID: ${ERP4US_MFG_COMPLETER_ACTOR_ID:?Bind the execution completer}
+      NABS_PREVIEW_EXECUTION: "1"
+      NABS_INVENTORY_PEER: inventory:8093
+      NABS_MFG_COMPLETER_ACTOR_ID: ${NABS_MFG_COMPLETER_ACTOR_ID:?Bind the execution completer}
   sales:
     build:
       args:
-        ERP4US_EXECUTION_PROOF_BUILD: "1"
+        NABS_EXECUTION_PROOF_BUILD: "1"
     environment:
-      ERP4US_PREVIEW_EXECUTION: "1"
-      ERP4US_SALES_DISPATCHER_ACTOR_ID: ${ERP4US_SALES_DISPATCHER_ACTOR_ID:?Bind the execution dispatcher}
+      NABS_PREVIEW_EXECUTION: "1"
+      NABS_SALES_DISPATCHER_ACTOR_ID: ${NABS_SALES_DISPATCHER_ACTOR_ID:?Bind the execution dispatcher}
 
   inventory-execution-init:
     <<: *worker
@@ -93,8 +93,8 @@ services:
     command: ["completion-relay"]
     environment:
       <<: *broker
-      MANUFACTURING_MONGODB_URI: mongodb://manufacturing_app:${DEV_MANUFACTURING_MONGO_PASSWORD:?Generate an isolated Manufacturing password}@mongo:27017/manufacturing?replicaSet=erp4us&serverSelectionTimeoutMS=3000&w=majority
-      NATS_PASSWORD: ${ERP4US_NATS_MANUFACTURING_COMPLETION_RELAY:?Generate a scoped relay password}
+      MANUFACTURING_MONGODB_URI: mongodb://manufacturing_app:${DEV_MANUFACTURING_MONGO_PASSWORD:?Generate an isolated Manufacturing password}@mongo:27017/manufacturing?replicaSet=nabs&serverSelectionTimeoutMS=3000&w=majority
+      NATS_PASSWORD: ${NABS_NATS_MANUFACTURING_COMPLETION_RELAY:?Generate a scoped relay password}
     depends_on:
       manufacturing-db-init:
         condition: service_completed_successfully
@@ -106,7 +106,7 @@ services:
     command: ["production-worker"]
     environment:
       <<: *inventory
-      NATS_PASSWORD: ${ERP4US_NATS_INVENTORY_PRODUCTION:?Generate a scoped worker password}
+      NATS_PASSWORD: ${NABS_NATS_INVENTORY_PRODUCTION:?Generate a scoped worker password}
     depends_on:
       inventory-db-init:
         condition: service_completed_successfully
@@ -118,7 +118,7 @@ services:
     command: ["dispatch-relay"]
     environment:
       <<: *sales
-      NATS_PASSWORD: ${ERP4US_NATS_SALES_DISPATCH_RELAY:?Generate a scoped relay password}
+      NATS_PASSWORD: ${NABS_NATS_SALES_DISPATCH_RELAY:?Generate a scoped relay password}
     depends_on:
       sales-db-init:
         condition: service_completed_successfully
@@ -130,7 +130,7 @@ services:
     command: ["dispatch-worker"]
     environment:
       <<: *inventory
-      NATS_PASSWORD: ${ERP4US_NATS_INVENTORY_DISPATCH:?Generate a scoped worker password}
+      NATS_PASSWORD: ${NABS_NATS_INVENTORY_DISPATCH:?Generate a scoped worker password}
     depends_on:
       inventory-db-init:
         condition: service_completed_successfully
@@ -142,7 +142,7 @@ services:
     command: ["dispatch-result-relay"]
     environment:
       <<: *inventory
-      NATS_PASSWORD: ${ERP4US_NATS_INVENTORY_DISPATCH_RELAY:?Generate a scoped relay password}
+      NATS_PASSWORD: ${NABS_NATS_INVENTORY_DISPATCH_RELAY:?Generate a scoped relay password}
     depends_on:
       inventory-db-init:
         condition: service_completed_successfully
@@ -154,7 +154,7 @@ services:
     command: ["dispatch-result-worker"]
     environment:
       <<: *sales
-      NATS_PASSWORD: ${ERP4US_NATS_SALES_DISPATCH:?Generate a scoped worker password}
+      NATS_PASSWORD: ${NABS_NATS_SALES_DISPATCH:?Generate a scoped worker password}
     depends_on:
       sales-db-init:
         condition: service_completed_successfully

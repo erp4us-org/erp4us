@@ -6,7 +6,7 @@ use crate::{
     receipt::{line_path, purchase_path},
     sku,
 };
-use erp4us_owner_http::{
+use nabs_owner_http::{
     AsyncScopedTransport, DecodeError, MetadataError, NoStoreJsonError, ResponseWithMetadata,
 };
 use serde::{Serialize, de::DeserializeOwned};

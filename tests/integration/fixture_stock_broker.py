@@ -27,8 +27,8 @@ def stock_credentials():
 
 def stock_users(passwords):
     nova = "ddcae139-c1e8-47d2-8b48-349cb6f30ce5"
-    event_stream = "ERP4US_BUSINESS_EVENTS_V1"
-    command_stream = "ERP4US_BUSINESS_COMMANDS_V1"
+    event_stream = "NABS_BUSINESS_EVENTS_V1"
+    command_stream = "NABS_BUSINESS_COMMANDS_V1"
     publishers = {
         "manufacturing_completion_relay": f"v1.business.{nova}.manufacturing.event.production-run.completion-recorded.v1",
         "sales_dispatch_relay": f"v1.business.{nova}.inventory.command.dispatch.ship-complete.v1",
@@ -64,10 +64,10 @@ def stock_users(passwords):
 def restartable_stock_broker():
     passwords = dict(stock_credentials(), provisioner=secrets.token_hex(24))
     users = [{"user": "provisioner", "password": passwords["provisioner"]}, *stock_users(passwords)]
-    with TemporaryDirectory(prefix="erp4us-stock-broker-") as directory:
+    with TemporaryDirectory(prefix="nabs-stock-broker-") as directory:
         config = Path(directory, "nats.conf")
         config.write_text(
-            'max_payload: 8192\njetstream { store_dir: "/tmp/erp4us-stock-jetstream" }\n'
+            'max_payload: 8192\njetstream { store_dir: "/tmp/nabs-stock-jetstream" }\n'
             "authorization {\nusers: " + json.dumps(users) + "\n}\n"
         )
         # The owner-only parent protects the ephemeral credentials on the
@@ -81,7 +81,7 @@ def restartable_stock_broker():
 def restartable_exact_plan_broker(tenant):
     subject = f"v1.business.{tenant}.inventory.event.material-plan.netted.v2"
     receipt = f"v1.business.{tenant}.inventory.event.purchase-receipt.posted.v2"
-    stream = "ERP4US_BUSINESS_EVENTS_V2"
+    stream = "NABS_BUSINESS_EVENTS_V2"
     durable = "procurement-material-plans-v2"
     identifier = f"{stream}.{durable}"
     receipt_identifier = f"{stream}.procurement-purchase-receipts-v2"
@@ -115,10 +115,10 @@ def restartable_exact_plan_broker(tenant):
          "permissions": {"publish": subjects, "subscribe": [f"_INBOX.{role}.>"]}}
         for role, subjects in grants.items()
     ]
-    with TemporaryDirectory(prefix="erp4us-exact-plan-broker-") as directory:
+    with TemporaryDirectory(prefix="nabs-exact-plan-broker-") as directory:
         config = Path(directory, "nats.conf")
         config.write_text(
-            'max_payload: 8192\njetstream { store_dir: "/tmp/erp4us-exact-jetstream" }\n'
+            'max_payload: 8192\njetstream { store_dir: "/tmp/nabs-exact-jetstream" }\n'
             "authorization {\nusers: " + json.dumps(users) + "\n}\n"
         )
         config.chmod(0o444)

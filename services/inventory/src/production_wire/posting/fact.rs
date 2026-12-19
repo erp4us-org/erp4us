@@ -7,15 +7,15 @@ use crate::{
     netting::{Item, positive},
     production_wire::MAX_BODY_BYTES,
 };
-use erp4us_messaging::{
+use mongodb::bson::DateTime;
+use nabs_messaging::{
     Actor, Contract, Delivery, Envelope, Error, Kind, Layer, Route, Scope, Version,
 };
-use mongodb::bson::DateTime;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-const SOURCE: &str = "erp4us.inventory";
+const SOURCE: &str = "nabs.inventory";
 
 #[derive(Clone, Copy)]
 pub(crate) struct Stamp {
@@ -62,7 +62,7 @@ impl Contract for StockPosted {
     const SCHEMA_VERSION: &'static str = "1.0.0";
     const PROTOCOL_SUPPORT: &'static str = "=1.0.0";
     const SCHEMA_SUPPORT: &'static str = "=1.0.0";
-    const DELIVERY: Delivery = Delivery::JetStream("ERP4US_BUSINESS_EVENTS_V1");
+    const DELIVERY: Delivery = Delivery::JetStream("NABS_BUSINESS_EVENTS_V1");
 
     fn validate(&self) -> Result<(), Error> {
         let output = Item {

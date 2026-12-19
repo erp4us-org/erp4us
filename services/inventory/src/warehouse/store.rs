@@ -1,6 +1,5 @@
 use super::{Layout, Location, Reject, Warehouse};
 use crate::{preview, stock_admission};
-use erp4us_identity::Scope;
 use futures_util::{FutureExt, TryStreamExt};
 use mongodb::{
     ClientSession, Collection, Database, IndexModel,
@@ -8,6 +7,7 @@ use mongodb::{
     error::{Error, ErrorKind, Result, WriteFailure},
     options::{Hint, IndexOptions},
 };
+use nabs_identity::Scope;
 use std::{collections::HashMap, io, time::Duration};
 use uuid::Uuid;
 

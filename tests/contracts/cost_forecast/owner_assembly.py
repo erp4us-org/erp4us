@@ -87,8 +87,8 @@ def _read_batch(port: int, pin: PurchasePin, bearer: str | None) -> tuple[bytes,
     # config, fallback credentials, caching or retries. Keep bearer out of argv.
     headers = [
         "Accept: application/json",
-        f"X-Erp4us-Tenant: {pin.tenant_id}",
-        f"X-Erp4us-Organization: {pin.organization_id}",
+        f"X-Nabs-Tenant: {pin.tenant_id}",
+        f"X-Nabs-Organization: {pin.organization_id}",
     ]
     if bearer is not None:
         headers.append(f"Authorization: Bearer {bearer}")

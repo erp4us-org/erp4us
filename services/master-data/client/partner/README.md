@@ -1,10 +1,10 @@
-# erp4us-partner-catalog
+# nabs-partner-catalog
 
 Client for the Master Data partner catalog (HTTP v1): browse, detail, register and edit customers
 and suppliers. Transport-agnostic: you pass a blocking exchange function.
 
 ```rust
-use erp4us_partner_catalog::{Browse, BrowseOptions, Client, Request, Response, Role, Scope};
+use nabs_partner_catalog::{Browse, BrowseOptions, Client, Request, Response, Role, Scope};
 
 let mut client = Client::new(scope, |scope: Scope, request: Request| -> Result<Response, MyError> {
     adapter.send(scope, request) // bearer, scope headers, JSON body, deadline, size cap

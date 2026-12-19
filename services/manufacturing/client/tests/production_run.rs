@@ -1,5 +1,5 @@
-use erp4us_manufacturing::*;
-use erp4us_owner_http::{Method, Request, ResponseMetadata, ResponseWithMetadata, Uuid};
+use nabs_manufacturing::*;
+use nabs_owner_http::{Method, Request, ResponseMetadata, ResponseWithMetadata, Uuid};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,

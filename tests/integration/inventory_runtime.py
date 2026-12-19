@@ -30,11 +30,11 @@ def prove_runtime(inventory, env):
     with TemporaryDirectory() as directory:
         identity.DIRECTORY = Path(directory) / "identity"
         identity.KEY = identity.DIRECTORY / "issuer-test.key"
-        identity.AUDIENCE = "erp4us-inventory-runtime-test"
+        identity.AUDIENCE = "nabs-inventory-runtime-test"
         identity.initialize()
         env = env | {
-            "ERP4US_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
-            "ERP4US_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
+            "NABS_IDENTITY_POLICY": str(identity.DIRECTORY / "identity-policy.json"),
+            "NABS_ISSUER_JWKS": str(identity.DIRECTORY / "issuer-jwks.json"),
         }
         broken = subprocess.run(
             [inventory, "serve"], timeout=8, capture_output=True, text=True,

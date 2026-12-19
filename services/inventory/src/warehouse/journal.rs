@@ -1,12 +1,12 @@
 use super::{Reject, stock, stock_run, store};
 use crate::values::count_unit;
-use erp4us_identity::Scope;
 use mongodb::{
     ClientSession, Database, IndexModel,
     bson::{self, Bson, DateTime, Document, doc},
     error::{Error, Result},
     options::{Hint, IndexOptions},
 };
+use nabs_identity::Scope;
 use serde::Serialize;
 use std::{collections::VecDeque, fmt::Write};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};

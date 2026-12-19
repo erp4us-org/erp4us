@@ -2,7 +2,7 @@
 //! `EUR 5,380.00`. One formatter for every answer sentence, so a German answer never shows
 //! `5380.00 EUR`. The exact decimal is kept; only grouping and separators change.
 use super::process::Language;
-use erp4us_values::Money;
+use nabs_values::Money;
 use serde_json::Value;
 
 /// `amount` is a plain decimal such as `5380.00` or `-12.5`; anything else is shown as given.
