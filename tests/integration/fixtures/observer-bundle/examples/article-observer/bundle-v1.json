@@ -6,8 +6,8 @@
     "examples/article-observer/health.openapi.json": "0c64439ae3dd9677b509d4355a3551c96d9a5696cf1d85c09cbbf9313faf7a74",
     "examples/article-observer/manifest.json": "49df64cd7c0df4d3bb646a5aefc9d09091e1ef20441abae6c2fce7fa01d05d68",
     "examples/article-observer/service-manifest-v1.schema.json": "95c8049085101f7822dc8eca1b1b31e4110677410190d49428e511f75b186d97",
-    "examples/nats/article-registered-v1.json": "c82e174cd7e8b6176e966082b81720eab53a2c14f2c31054521cf66e79434245",
-    "schemas/nats-article-registered-v1.json": "ee89d81666c6288db759a1e4837d05449fea25d81ee6db37e9e064a13f978960",
+    "examples/nats/article-registered-v1.json": "2985fcffa7d43440a0680c07f55b9c4b5c22059af2c239ea7c9a5fdc29fb7661",
+    "schemas/nats-article-registered-v1.json": "bf51803e286d7ed577e41cae17dc21a5a319a71783aeac5bf6e02e49c766462a",
     "schemas/nats-envelope-v1.json": "ec56ac2f3e14bb92d4e36d38f46c8afd8ac7c43942a8bdda38c817634d25eeb3"
   }
 }

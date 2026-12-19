@@ -53,7 +53,7 @@ def prepare(directory):
         "policy.json": json.dumps(policy),
         "approval.json": json.dumps({
             "publisherId": "synthetic:sdk-publisher",
-            "bundleSha256": "2a1d0ad7b8ab85dd26e00d6f8123eedf2fedf7f39501bc9f2298a64be491e65f",
+            "bundleSha256": "6fb0e873737e7b680753891a7f805288de5b5bdd78c04d3e57434e6037f017bb",
             "tenantId": identity.TENANT, "organizationId": identity.ORGANIZATION,
             "operatorActorId": identity.ACTOR,
         }),
