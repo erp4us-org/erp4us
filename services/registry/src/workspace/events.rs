@@ -4,7 +4,10 @@ use super::{Workspace, evaluate_goal};
 use axum::{
     extract::Request,
     http::{HeaderMap, header},
-    response::{IntoResponse, Response, Sse, sse::Event},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
 };
 use futures_util::{FutureExt, stream};
 use nabs_owner_http::problem::Problem;
@@ -62,7 +65,10 @@ pub(super) fn stream(workspace: Arc<Workspace>, request: Request) -> Response {
             next.map(|message| (Ok::<_, Infallible>(message), (work, receiver)))
         },
     );
-    Sse::new(body).into_response()
+    // Comments while the model thinks keep idle-timing proxies from closing the stream.
+    Sse::new(body)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[derive(Default)]
