@@ -39,7 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILDER_IMAGE: ghcr.io/notbs-org/builder-java@sha256:2abe6da68a6bf796bbe94684f405589faf7eb6b670fd9a7de1b1c9b2ee212fd3
-          BUILDER_SOURCE: 003d1d1d865b5f655993987dcbd449b3d074a3c3
+          BUILDER_SOURCE: f9cc5a5cc1236dc16356a514416c3d4debc25502
         run: |
           set -euo pipefail
           gh version
@@ -86,7 +86,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILDER_IMAGE: ghcr.io/notbs-org/builder-java@sha256:2abe6da68a6bf796bbe94684f405589faf7eb6b670fd9a7de1b1c9b2ee212fd3
-          BUILDER_SOURCE: 003d1d1d865b5f655993987dcbd449b3d074a3c3
+          BUILDER_SOURCE: f9cc5a5cc1236dc16356a514416c3d4debc25502
         run: |
           set -euo pipefail
           gh version
