@@ -38,7 +38,7 @@ jobs:
       - name: Verify builder digest and producer identity
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BUILDER_IMAGE: ghcr.io/notbs-org/builder-java@sha256:3136b51f2ac5a04861df7bab5b66f74e96ede4481bc082065fa18cec9a765d36
+          BUILDER_IMAGE: ghcr.io/notbs-org/builder-java@sha256:2abe6da68a6bf796bbe94684f405589faf7eb6b670fd9a7de1b1c9b2ee212fd3
           BUILDER_SOURCE: 003d1d1d865b5f655993987dcbd449b3d074a3c3
         run: |
           set -euo pipefail
@@ -56,7 +56,7 @@ jobs:
           context: infrastructure/preview-identity
           platforms: linux/amd64
           build-args: |
-            IDENTITY_BUILDER=ghcr.io/notbs-org/builder-java@sha256:3136b51f2ac5a04861df7bab5b66f74e96ede4481bc082065fa18cec9a765d36
+            IDENTITY_BUILDER=ghcr.io/notbs-org/builder-java@sha256:2abe6da68a6bf796bbe94684f405589faf7eb6b670fd9a7de1b1c9b2ee212fd3
           tags: ghcr.io/notbs-org/preview-keycloak:source-${{ github.sha }}
           labels: org.opencontainers.image.source=https://github.com/notbs-org/core
           load: true
@@ -85,7 +85,7 @@ jobs:
       - name: Verify builder digest and producer identity
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BUILDER_IMAGE: ghcr.io/notbs-org/builder-java@sha256:3136b51f2ac5a04861df7bab5b66f74e96ede4481bc082065fa18cec9a765d36
+          BUILDER_IMAGE: ghcr.io/notbs-org/builder-java@sha256:2abe6da68a6bf796bbe94684f405589faf7eb6b670fd9a7de1b1c9b2ee212fd3
           BUILDER_SOURCE: 003d1d1d865b5f655993987dcbd449b3d074a3c3
         run: |
           set -euo pipefail
@@ -103,7 +103,7 @@ jobs:
           context: infrastructure/preview-identity
           platforms: linux/amd64
           build-args: |
-            IDENTITY_BUILDER=ghcr.io/notbs-org/builder-java@sha256:3136b51f2ac5a04861df7bab5b66f74e96ede4481bc082065fa18cec9a765d36
+            IDENTITY_BUILDER=ghcr.io/notbs-org/builder-java@sha256:2abe6da68a6bf796bbe94684f405589faf7eb6b670fd9a7de1b1c9b2ee212fd3
           tags: ghcr.io/notbs-org/preview-keycloak:source-${{ github.sha }}
           labels: org.opencontainers.image.source=https://github.com/notbs-org/core
           load: true
