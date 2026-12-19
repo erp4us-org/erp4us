@@ -49,6 +49,6 @@ ENV JAVA_HOME=/opt/build-jdk \
     NODE_OPTIONS=--max-old-space-size=1096
 ENV PATH=/opt/apache-maven-3.9.16/bin:$PATH
 RUN java -version && mvn --version
-LABEL org.opencontainers.image.source="https://github.com/erp4us-org/erp4us" \
-      org.opencontainers.image.title="ERP4US Java Maven CI builder" \
+LABEL org.opencontainers.image.source="https://github.com/notbs-org/core" \
+      org.opencontainers.image.title="NABS Java Maven CI builder" \
       org.opencontainers.image.version="jdk21.0.13.1_2-maven3.9.16-guava33.8.0"
