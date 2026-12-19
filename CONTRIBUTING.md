@@ -11,3 +11,7 @@ translations, bug reports.
 
 Contributions are licensed under [Apache-2.0](LICENSE). Please follow the
 [Code of Conduct](CODE_OF_CONDUCT.md).
+
+[Manifest](https://github.com/erp4us-org/.github/blob/main/MANIFESTO.md) · [Vision](https://github.com/erp4us-org/.github/blob/main/VISION.md) · [English manifesto](https://github.com/erp4us-org/.github/blob/main/MANIFESTO.en.md) · [English vision](https://github.com/erp4us-org/.github/blob/main/VISION.en.md)
+
+For product ideas, a fictional example of a repeated step or a missed decision is welcome in German or English.

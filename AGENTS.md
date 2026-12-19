@@ -43,3 +43,9 @@ Small and focused. Say what changed and how you checked it. User-visible changes
 Do not add process documents, evidence files, run logs or per-issue docs to the repository — put
 that in the PR description.
 Keep READMEs short; code and tests are the documentation of behavior.
+
+## Product principles
+
+[Manifest](https://github.com/erp4us-org/.github/blob/main/MANIFESTO.md) · [Vision](https://github.com/erp4us-org/.github/blob/main/VISION.md) · [English manifesto](https://github.com/erp4us-org/.github/blob/main/MANIFESTO.en.md) · [English vision](https://github.com/erp4us-org/.github/blob/main/VISION.en.md)
+
+Before adding a field or approval, trace the order from quotation to shipment. Can the owning service supply the fact once so purchasing and sales do not re-enter it? Preserve authorization, audit evidence and explicit confirmation.
